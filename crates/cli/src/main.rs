@@ -104,6 +104,35 @@ enum Cmd {
         #[command(subcommand)]
         cmd: EngineCmd,
     },
+    /// 维护：检查已收录 mod 的本地文件和创意工坊状态；原文变了就增量导入并用 TM 预翻译
+    Sync {
+        /// 只检查这个 mod
+        mod_id: Option<i64>,
+        /// 不查询 Steam Web API
+        #[arg(long)]
+        offline: bool,
+        /// 原文变化后不自动用 TM 预翻译
+        #[arg(long)]
+        no_tm: bool,
+    },
+    /// 持续维护：每隔一段时间运行一次 sync（可同时维护个人汉化包）。在前台运行，Ctrl+C 结束
+    Watch {
+        /// 检查间隔（分钟）
+        #[arg(long, default_value_t = 30)]
+        every: u64,
+        #[arg(long)]
+        offline: bool,
+        /// 每轮同时为这个游戏更新个人汉化包（例如 barotrauma）
+        #[arg(long)]
+        play: Option<String>,
+        #[arg(long)]
+        game_dir: Option<PathBuf>,
+    },
+    /// 个人模式：只汉化当前游戏启用的 mod，自动打成一个汉化包并加入加载列表
+    Play {
+        #[command(subcommand)]
+        cmd: PlayCmd,
+    },
     /// 术语库
     Term {
         /// 源语言
@@ -444,6 +473,52 @@ fn run(cli: Cli) -> Result<ExitCode> {
             );
         }
         Cmd::Engine { cmd } => run_engine(cli.db, cli.engines, cmd)?,
+        Cmd::Sync {
+            mod_id,
+            offline,
+            no_tm,
+        } => {
+            let mut store = open_store(cli.db)?;
+            run_sync(&mut store, &reg, mod_id, offline, no_tm)?;
+        }
+        Cmd::Watch {
+            every,
+            offline,
+            play,
+            game_dir,
+        } => {
+            let mut store = open_store(cli.db)?;
+            println!("每 {every} 分钟检查一次；Ctrl+C 结束。");
+            loop {
+                let t = unilang_mt::engines::utc_date(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0),
+                );
+                println!("── {t} ──");
+                if let Err(e) = run_sync(&mut store, &reg, None, offline, false) {
+                    println!("本轮维护出错：{e:#}");
+                }
+                if let Some(g) = &play {
+                    let cmd = PlayCmd::Sync {
+                        game: g.clone(),
+                        game_dir: game_dir.clone(),
+                        dry_run: false,
+                        no_engines: false,
+                        limit: None,
+                    };
+                    if let Err(e) = run_play(&mut store, &reg, cli.engines.clone(), cmd) {
+                        println!("个人汉化包本轮未更新：{e:#}");
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(every.max(1) * 60));
+            }
+        }
+        Cmd::Play { cmd } => {
+            let mut store = open_store(cli.db)?;
+            return run_play(&mut store, &reg, cli.engines, cmd);
+        }
         Cmd::Pretranslate { mod_id } => {
             let mut store = open_store(cli.db)?;
             let r = ops::tm::pretranslate(&mut store, mod_id)?;
@@ -486,6 +561,39 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Subcommand)]
+enum PlayCmd {
+    /// 汉化当前启用的 mod 并安装汉化包（游戏运行时拒绝写入）
+    Sync {
+        /// 游戏配置 id
+        game: String,
+        /// 游戏目录（默认从 Steam 库里找）
+        #[arg(long)]
+        game_dir: Option<PathBuf>,
+        /// 只列出每个 mod 要翻多少条，不写任何文件
+        #[arg(long)]
+        dry_run: bool,
+        /// 不调用翻译引擎，只用 TM 和已有汉化
+        #[arg(long)]
+        no_engines: bool,
+        /// 每个 mod 最多机翻多少条
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// 卸载汉化包并从加载列表移除
+    Remove {
+        game: String,
+        #[arg(long)]
+        game_dir: Option<PathBuf>,
+    },
+    /// 列出当前启用的 mod 及其文本语言
+    Mods {
+        game: String,
+        #[arg(long)]
+        game_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -616,8 +724,6 @@ fn run_translate(
     pick: (Option<Vec<String>>, Option<String>, bool, bool),
     opts: ops::translate::Options,
 ) -> Result<ExitCode> {
-    use unilang_mt::Built;
-    use unilang_mt::config::Kind;
     let (mt_ids, llm_id, no_llm, no_mt) = pick;
     let m = store
         .get_mod(mod_id)?
@@ -627,6 +733,43 @@ fn run_translate(
         (Vec::new(), None)
     } else {
         let (_, cfg) = load_engines(engines)?;
+        let (mt, llm) = select_engines(&cfg, (mt_ids, llm_id, no_llm, no_mt))?;
+        if mt.is_empty() && llm.is_none() {
+            anyhow::bail!("没有可用的引擎：运行 `unilang engine list` 查看密钥和启用状态");
+        }
+        (mt, llm)
+    };
+    print_translate_header(&mt, llm.as_ref(), opts.dry_run);
+    let r = ops::translate::translate(store, profile, mod_id, &mt, llm.as_ref(), &opts)?;
+    if opts.dry_run {
+        println!(
+            "待翻译 {} 条，共 {} 字符（未调用任何引擎）",
+            r.considered, r.chars
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    print_translate_report(&r);
+    Ok(if r.failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+type EnginePick = (Option<Vec<String>>, Option<String>, bool, bool);
+
+/// 按命令行选择与配置里的启用状态挑出引擎。密钥缺失的机翻引擎跳过并提示。
+fn select_engines(
+    cfg: &unilang_mt::EnginesConfig,
+    pick: EnginePick,
+) -> Result<(
+    Vec<ops::translate::MtEngine>,
+    Option<ops::translate::LlmEngine>,
+)> {
+    use unilang_mt::Built;
+    use unilang_mt::config::Kind;
+    let (mt_ids, llm_id, no_llm, no_mt) = pick;
+    {
         let mt_ids: Vec<String> = if no_mt {
             Vec::new()
         } else {
@@ -677,31 +820,31 @@ fn run_translate(
             }
             None => None,
         };
-        if mt.is_empty() && llm.is_none() {
-            anyhow::bail!("没有可用的引擎：运行 `unilang engine list` 查看密钥和启用状态");
-        }
-        (mt, llm)
-    };
+        Ok((mt, llm))
+    }
+}
+
+fn print_translate_header(
+    mt: &[ops::translate::MtEngine],
+    llm: Option<&ops::translate::LlmEngine>,
+    dry_run: bool,
+) {
+    if dry_run {
+        return;
+    }
     let names: Vec<&str> = mt.iter().map(|e| e.config.id.as_str()).collect();
-    if !opts.dry_run {
-        println!(
-            "机翻：{}；精修：{}",
-            if names.is_empty() {
-                "无".into()
-            } else {
-                names.join(" → ")
-            },
-            llm.as_ref().map_or("无", |l| l.config.id.as_str())
-        );
-    }
-    let r = ops::translate::translate(store, profile, mod_id, &mt, llm.as_ref(), &opts)?;
-    if opts.dry_run {
-        println!(
-            "待翻译 {} 条，共 {} 字符（未调用任何引擎）",
-            r.considered, r.chars
-        );
-        return Ok(ExitCode::SUCCESS);
-    }
+    println!(
+        "机翻：{}；精修：{}",
+        if names.is_empty() {
+            "无".into()
+        } else {
+            names.join(" → ")
+        },
+        llm.map_or("无", |l| l.config.id.as_str())
+    );
+}
+
+fn print_translate_report(r: &ops::translate::Report) {
     println!(
         "待翻译 {} 条：机翻写入 {}，大模型写入 {}；其中有疑问 {}；缓存命中 {}",
         r.considered, r.mt_filled, r.llm_filled, r.doubtful, r.cache_hits
@@ -718,11 +861,190 @@ fn run_translate(
             println!("    {k}：{why}");
         }
     }
-    Ok(if r.failed.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    })
+}
+
+fn backup_dir() -> Result<PathBuf> {
+    Ok(default_db()?.with_file_name("backups"))
+}
+
+fn open_game(game: &str, game_dir: Option<PathBuf>) -> Result<Box<dyn unilang_games::Game>> {
+    let dir = match game_dir {
+        Some(d) => d,
+        None => ops::personal::locate_game(game, None)?,
+    };
+    Ok(unilang_games::open(game, dir)?)
+}
+
+fn change_line(c: &ops::maintain::Change) -> String {
+    use ops::maintain::Change;
+    match c {
+        Change::Tracked => "开始跟踪".into(),
+        Change::Reimported(r) => format!(
+            "原文更新：新增 {}，修改 {}，删除 {}",
+            r.added, r.changed, r.removed
+        ),
+        Change::RemoteNewer { local, remote } => format!(
+            "创意工坊有新版本（本地 {} → 远程 {}），等 Steam 下载后自动处理",
+            local.map_or("未知".into(), fmt_time),
+            fmt_time(*remote)
+        ),
+        Change::RemoteMissing => "创意工坊上已找不到".into(),
+        Change::LocalMissing => "本地目录不见了".into(),
+    }
+}
+
+fn fmt_time(ts: i64) -> String {
+    unilang_mt::engines::utc_date(ts)
+}
+
+fn run_sync(
+    store: &mut Store,
+    reg: &Registry,
+    mod_id: Option<i64>,
+    offline: bool,
+    no_tm: bool,
+) -> Result<()> {
+    let opts = ops::maintain::Options {
+        remote: !offline,
+        pretranslate: !no_tm,
+        ..Default::default()
+    };
+    let r = ops::maintain::check(store, reg, mod_id, &opts)?;
+    if let Some(e) = &r.remote_error {
+        println!("创意工坊查询失败（本地检查照常完成）：{e}");
+    }
+    if r.mods.is_empty() {
+        println!("检查了 {} 个 mod，没有变化。", r.checked);
+    }
+    for m in &r.mods {
+        for c in &m.changes {
+            println!("#{:<3} {}：{}", m.mod_id, m.name, change_line(c));
+        }
+        if m.filled_from_tm > 0 {
+            println!(
+                "#{:<3} {}：TM 预翻译 {} 条",
+                m.mod_id, m.name, m.filled_from_tm
+            );
+        }
+    }
+    Ok(())
+}
+
+fn print_personal(r: &ops::personal::Report, dry_run: bool) {
+    for m in &r.mods {
+        if dry_run {
+            println!(
+                "{:>3}. {:<32} {} 条：已有中文 {}，需要翻译 {}",
+                m.order, m.name, m.source_keys, m.covered, m.missing
+            );
+        } else {
+            println!(
+                "{:>3}. {:<32} {} 条：已有中文 {}，汉化包 {}，仍缺 {}",
+                m.order, m.name, m.source_keys, m.covered, m.packed, m.missing
+            );
+        }
+    }
+    for (n, why) in &r.skipped {
+        println!("     跳过 {n}：{why}");
+    }
+    if dry_run {
+        return;
+    }
+    if r.tm_filled > 0 {
+        println!("TM 预翻译 {} 条", r.tm_filled);
+    }
+    if let Some(t) = &r.translate {
+        print_translate_report(t);
+    }
+    match &r.install {
+        Some(i) => {
+            println!("汉化包：{}（{} 个文件）", i.pack_dir.display(), i.files);
+            if i.enabled_now {
+                println!(
+                    "已加入加载列表；原配置备份在 {}",
+                    i.backup
+                        .as_ref()
+                        .map_or("-".into(), |b| b.display().to_string())
+                );
+            }
+        }
+        None if r.removed_pack => println!("没有可写的译文，已移除旧的汉化包。"),
+        None => println!("没有可写的译文：先配置翻译引擎，或用 TM / 术语库积累译文。"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_play(
+    store: &mut Store,
+    reg: &Registry,
+    engines: Option<PathBuf>,
+    cmd: PlayCmd,
+) -> Result<ExitCode> {
+    match cmd {
+        PlayCmd::Sync {
+            game,
+            game_dir,
+            dry_run,
+            no_engines,
+            limit,
+        } => {
+            let g = open_game(&game, game_dir)?;
+            let profile = reg.get(&game)?;
+            let path = engines_path(engines)?;
+            let (mt, llm) = if dry_run || no_engines || !path.exists() {
+                (Vec::new(), None)
+            } else {
+                let (_, cfg) = load_engines(Some(path))?;
+                select_engines(&cfg, (None, None, false, false))?
+            };
+            print_translate_header(
+                &mt,
+                llm.as_ref(),
+                dry_run || (mt.is_empty() && llm.is_none()),
+            );
+            let opts = ops::personal::Options {
+                dry_run,
+                backup_dir: backup_dir()?.join(&game),
+                translate: ops::translate::Options {
+                    limit,
+                    ..Default::default()
+                },
+            };
+            let r = ops::personal::sync(store, profile, g.as_ref(), &mt, llm.as_ref(), &opts)?;
+            print_personal(&r, dry_run);
+        }
+        PlayCmd::Remove { game, game_dir } => {
+            let g = open_game(&game, game_dir)?;
+            let changed = ops::personal::remove(g.as_ref(), &backup_dir()?.join(&game))?;
+            println!(
+                "{}",
+                if changed {
+                    "已卸载汉化包，并从加载列表移除。"
+                } else {
+                    "没有安装过汉化包。"
+                }
+            );
+        }
+        PlayCmd::Mods { game, game_dir } => {
+            let g = open_game(&game, game_dir)?;
+            println!("游戏目录：{}", g.game_dir().display());
+            for m in g.enabled_mods()? {
+                let langs: Vec<&str> = m.texts.iter().map(|t| t.lang.as_str()).collect();
+                let ws = m
+                    .workshop_id
+                    .map(|w| format!("  创意工坊 {w}"))
+                    .unwrap_or_default();
+                let kind = if m.core { "本体" } else { "mod" };
+                println!(
+                    "{:>3}. [{kind}] {}{ws}  语言：{}",
+                    m.order,
+                    m.name,
+                    langs.join(" ")
+                );
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_tm(store: &mut Store, cmd: TmCmd) -> Result<()> {

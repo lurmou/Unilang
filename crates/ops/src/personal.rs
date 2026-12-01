@@ -1,0 +1,328 @@
+//! 个人模式（架构文档 §12）：只翻译当前游戏已启用的 mod，合成一个汉化包并自动加入加载列表。
+//!
+//! 与工作室模式共用内核：同一个数据库、同一批 mod 行、同一个 TM 和术语库。
+//! 差别只在编排：
+//! - 范围：游戏当前启用的 mod（按游戏自己的清单列文本文件）；
+//! - 跳过：任何已启用的包（含游戏本体）已经提供了中文的 key；
+//! - 输出：一个汉化包（不改原 mod 的任何文件），改加载列表前先备份；
+//! - 游戏运行时拒绝写入。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use unilang_core::{Event, Origin, State};
+use unilang_formats::FormatKind;
+use unilang_games::{EnabledMod, Game, InstallReport, PackFile};
+use unilang_profiles::{Discovered, Profile};
+use unilang_store::{EventRec, ModSource, Store};
+
+use crate::translate::{self, LlmEngine, MtEngine};
+use crate::{canonical_root, import_found, rel_path};
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub dry_run: bool,
+    /// 加载列表等游戏文件的备份目录。
+    pub backup_dir: PathBuf,
+    /// 传给机翻流水线。
+    pub translate: translate::Options,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ModPlan {
+    pub name: String,
+    pub order: usize,
+    pub mod_id: Option<i64>,
+    pub source_keys: usize,
+    /// 别的包（或本 mod 自带的中文）已经提供的 key 数。
+    pub covered: usize,
+    /// 写进汉化包的条数。
+    pub packed: usize,
+    /// 还没有译文的条数。
+    pub missing: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Report {
+    pub mods: Vec<ModPlan>,
+    pub skipped: Vec<(String, String)>,
+    pub tm_filled: usize,
+    pub translate: Option<translate::Report>,
+    pub install: Option<InstallReport>,
+    /// 没有可写的译文，汉化包被移除。
+    pub removed_pack: bool,
+}
+
+fn parse_keyed(path: &Path) -> Option<Vec<(String, String)>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let p = unilang_formats::parse(FormatKind::XmlKeyed, &text).ok()?;
+    Some(p.entries.into_iter().map(|e| (e.key, e.value)).collect())
+}
+
+/// 所有启用的包（含本体）里已有的目标语言 key → (译文, 提供者)。先出现的优先。
+fn existing_target(mods: &[EnabledMod], lang: &str) -> HashMap<String, (String, String)> {
+    let mut out = HashMap::new();
+    for m in mods {
+        for t in m.texts.iter().filter(|t| t.lang == lang) {
+            if let Some(entries) = parse_keyed(&rel_path(&m.root, &t.rel)) {
+                for (k, v) in entries {
+                    if !v.trim().is_empty() {
+                        out.entry(k).or_insert_with(|| (v, m.name.clone()));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn source_files(m: &EnabledMod, source_lang: &str) -> Vec<String> {
+    m.texts
+        .iter()
+        .filter(|t| t.lang == source_lang)
+        .map(|t| t.rel.clone())
+        .collect()
+}
+
+/// 跑一次个人模式同步。`engines` 为空时只用 TM。
+pub fn sync(
+    store: &mut Store,
+    profile: &Profile,
+    game: &dyn Game,
+    mt: &[MtEngine],
+    llm: Option<&LlmEngine>,
+    opts: &Options,
+) -> Result<Report> {
+    if !opts.dry_run {
+        unilang_games::guard(game)?;
+    }
+    let rule = profile.rules.first().context("游戏配置没有资源规则")?;
+    let (sl, tl) = (
+        unilang_core::lang::canonical(&rule.source_lang),
+        unilang_core::lang::canonical(&rule.target_lang),
+    );
+    let mods = game.enabled_mods()?;
+    let existing = existing_target(&mods, &tl);
+    let mut rep = Report::default();
+
+    // ① 导入每个启用 mod 的原文（同一目录与工作室模式共用一条 mod 记录）。
+    let mut tracked: Vec<(EnabledMod, i64, PathBuf, Vec<String>)> = Vec::new();
+    for m in mods.iter().filter(|m| !m.core) {
+        let files = source_files(m, &sl);
+        if files.is_empty() {
+            rep.skipped.push((m.name.clone(), "没有英文文本".into()));
+            continue;
+        }
+        if opts.dry_run {
+            let mut seen = std::collections::HashSet::new();
+            let keys: Vec<String> = files
+                .iter()
+                .filter_map(|f| parse_keyed(&rel_path(&m.root, f)))
+                .flatten()
+                .map(|(k, _)| k)
+                .filter(|k| seen.insert(k.clone()))
+                .collect();
+            let covered = keys.iter().filter(|k| existing.contains_key(*k)).count();
+            rep.mods.push(ModPlan {
+                name: m.name.clone(),
+                order: m.order,
+                source_keys: keys.len(),
+                covered,
+                missing: keys.len() - covered,
+                ..Default::default()
+            });
+            continue;
+        }
+        let root = canonical_root(&m.root)?;
+        let found: Vec<Discovered> = files
+            .iter()
+            .map(|f| Discovered {
+                rule: 0,
+                source_rel: f.clone(),
+                target_rel: f.replace(&rule.rename_from, &rule.rename_to),
+            })
+            .filter(|d| d.target_rel != d.source_rel)
+            .collect();
+        if found.is_empty() {
+            rep.skipped
+                .push((m.name.clone(), "原文文件名无法推导译文路径".into()));
+            continue;
+        }
+        let r = import_found(store, profile, &root, Some(&m.name), &found)?;
+        // 记录来源与指纹，维护引擎据此判断以后是否变化。
+        let fp = unilang_sync::fingerprint(&root, &files)
+            .with_context(|| format!("读取 {}", root.display()))?;
+        let mut src = store.mod_source(r.mod_id)?.unwrap_or(ModSource {
+            mod_id: r.mod_id,
+            ..Default::default()
+        });
+        src.workshop_id = src
+            .workshop_id
+            .or(m.workshop_id)
+            .or_else(|| crate::maintain::workshop_id_from_path(&root));
+        src.appid = src.appid.or(profile.steam_appid);
+        src.title = src.title.or_else(|| Some(m.name.clone()));
+        if src.fingerprint.as_deref() != Some(fp.as_str()) {
+            store.add_mod_version(
+                r.mod_id,
+                &fp,
+                src.local_time_updated,
+                (r.added, r.changed, r.removed),
+            )?;
+            src.fingerprint = Some(fp);
+        }
+        store.put_mod_source(&src)?;
+        tracked.push((m.clone(), r.mod_id, root, files));
+    }
+    if opts.dry_run {
+        return Ok(rep);
+    }
+
+    // ② 别的包已提供的中文：作为现成译文导入（进 TM，也就不会再拿去机翻）。
+    for (_, mod_id, _, _) in &tracked {
+        let resources = store.resources(*mod_id)?;
+        store.with_tx(|s| -> Result<()> {
+            for r in &resources {
+                for u in s.units_with_translation(r.id, &r.target_lang)? {
+                    let Some((text, from)) = existing.get(&u.key) else {
+                        continue;
+                    };
+                    let status =
+                        u.tr.as_ref()
+                            .map_or(unilang_core::Status::NEW, |t| t.status);
+                    if status.state != State::Untranslated {
+                        continue;
+                    }
+                    let next = status.apply(Event::Import)?;
+                    s.put_translation(
+                        u.unit_id,
+                        &r.target_lang,
+                        Some(text),
+                        next,
+                        Some(Origin::Import),
+                    )?;
+                    s.log_event(EventRec {
+                        unit_id: Some(u.unit_id),
+                        lang: Some(&r.target_lang),
+                        kind: "import_external",
+                        actor: &format!("package:{from}"),
+                        old_text: None,
+                        new_text: Some(text),
+                    })?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    crate::tm::harvest(store, None)?;
+
+    // ③ TM 预翻译，④ 机翻 / 大模型。
+    for (_, mod_id, _, _) in &tracked {
+        rep.tm_filled += crate::tm::pretranslate(store, *mod_id)?.filled;
+    }
+    if !mt.is_empty() || llm.is_some() {
+        let mut total = translate::Report::default();
+        for (_, mod_id, _, _) in &tracked {
+            let r = translate::translate(store, profile, *mod_id, mt, llm, &opts.translate)?;
+            total.considered += r.considered;
+            total.chars += r.chars;
+            total.mt_filled += r.mt_filled;
+            total.llm_filled += r.llm_filled;
+            total.doubtful += r.doubtful;
+            total.cache_hits += r.cache_hits;
+            for (k, v) in r.sent {
+                *total.sent.entry(k).or_insert(0) += v;
+            }
+            for (e, why) in r.skipped {
+                if !total.skipped.iter().any(|(x, _)| *x == e) {
+                    total.skipped.push((e, why));
+                }
+            }
+            total.failed.extend(r.failed);
+        }
+        rep.translate = Some(total);
+    }
+
+    // ⑤ 合成汉化包：只放「没有任何包提供中文」的 key。
+    let mut files: Vec<PackFile> = Vec::new();
+    let mut packed_mods: Vec<(i64, String)> = Vec::new();
+    for (m, mod_id, _, _) in &tracked {
+        let mut plan = ModPlan {
+            name: m.name.clone(),
+            order: m.order,
+            mod_id: Some(*mod_id),
+            ..Default::default()
+        };
+        for r in store.resources(*mod_id)? {
+            let units = store.units_with_translation(r.id, &r.target_lang)?;
+            plan.source_keys += units.len();
+            plan.covered += units
+                .iter()
+                .filter(|u| existing.contains_key(&u.key))
+                .count();
+            let entries: Vec<(String, String)> = store
+                .exportable(r.id, &r.target_lang)?
+                .into_iter()
+                .filter(|(k, _, _)| !existing.contains_key(k))
+                .map(|(k, t, _)| (k, t))
+                .collect();
+            plan.packed += entries.len();
+            if entries.is_empty() {
+                continue;
+            }
+            let out = unilang_formats::write(FormatKind::XmlKeyed, game.text_template(), &entries)
+                .with_context(|| format!("生成 {} 的汉化文本", m.name))?;
+            files.push(PackFile {
+                rel: game.pack_text_path(m, &r.source_path),
+                content: out.text,
+            });
+        }
+        plan.missing = plan.source_keys - plan.covered - plan.packed;
+        if plan.packed > 0
+            && let Some(fp) = store.mod_source(*mod_id)?.and_then(|s| s.fingerprint)
+        {
+            packed_mods.push((*mod_id, fp));
+        }
+        rep.mods.push(plan);
+    }
+
+    unilang_games::guard(game)?;
+    if files.is_empty() {
+        rep.removed_pack = game.uninstall(&opts.backup_dir)?;
+        return Ok(rep);
+    }
+    let text_paths: Vec<String> = files.iter().map(|f| f.rel.clone()).collect();
+    files.extend(game.pack_manifest(&text_paths));
+    let inst = game.install(&files, &opts.backup_dir)?;
+    for (mod_id, fp) in packed_mods {
+        store.set_published(mod_id, &fp, "personal-pack")?;
+    }
+    rep.install = Some(inst);
+    Ok(rep)
+}
+
+/// 卸载个人汉化包。
+pub fn remove(game: &dyn Game, backup_dir: &Path) -> Result<bool> {
+    unilang_games::guard(game)?;
+    Ok(game.uninstall(backup_dir)?)
+}
+
+/// 用 Steam 找到游戏目录。
+pub fn locate_game(game_id: &str, steam_root: Option<&Path>) -> Result<PathBuf> {
+    let Some(&(_, appid)) = unilang_games::SUPPORTED.iter().find(|(g, _)| *g == game_id) else {
+        bail!("个人模式暂不支持 `{game_id}`")
+    };
+    let root = match steam_root {
+        Some(r) => r.to_path_buf(),
+        None => unilang_sync::steam::steam_root()?,
+    };
+    let libs = unilang_sync::steam::libraries(&root)?;
+    let app = unilang_sync::steam::find_app(&libs, appid)?
+        .with_context(|| format!("在 Steam 库里没找到 appid {appid}；可以用 --game-dir 指定"))?;
+    Ok(app.install_dir)
+}
+
+#[cfg(test)]
+#[path = "personal_tests.rs"]
+mod tests;

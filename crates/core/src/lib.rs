@@ -8,5 +8,5 @@ pub mod model;
 pub mod state;
 
 pub use hash::source_hash;
-pub use model::{ModStatus, Origin, StateCounts};
+pub use model::{ModStatus, Origin, Signals, StateCounts};
 pub use state::{Event, State, Status, TransitionError};

@@ -154,7 +154,47 @@ CREATE TABLE mt_cache (
     created_at INTEGER NOT NULL
 ) STRICT;
 "#,
+    r#"
+-- 维护引擎：每个 mod 的来源与最近一次检查结果。
+CREATE TABLE mod_source (
+    mod_id              INTEGER PRIMARY KEY REFERENCES mod(id) ON DELETE CASCADE,
+    workshop_id         INTEGER,
+    appid               INTEGER,
+    title               TEXT,
+    -- 本地已下载版本的更新时间（Steam 清单）与远程最新更新时间（Web API）。
+    local_time_updated  INTEGER,
+    remote_time_updated INTEGER,
+    remote_missing      INTEGER NOT NULL DEFAULT 0,
+    -- 最近一次导入时原文文件的指纹。
+    fingerprint         TEXT,
+    last_checked        INTEGER
+) STRICT;
+
+-- 每次检测到原文变化记一个版本。
+CREATE TABLE mod_version (
+    id           INTEGER PRIMARY KEY,
+    mod_id       INTEGER NOT NULL REFERENCES mod(id) ON DELETE CASCADE,
+    fingerprint  TEXT NOT NULL,
+    time_updated INTEGER,
+    detected_at  INTEGER NOT NULL,
+    added        INTEGER NOT NULL,
+    changed      INTEGER NOT NULL,
+    removed      INTEGER NOT NULL
+) STRICT;
+CREATE INDEX mod_version_mod ON mod_version(mod_id, id);
+
+-- 最近一次导出 / 打包时对应的原文指纹，用于判断「已发布」。
+CREATE TABLE mod_publish (
+    mod_id       INTEGER PRIMARY KEY REFERENCES mod(id) ON DELETE CASCADE,
+    fingerprint  TEXT NOT NULL,
+    published_at INTEGER NOT NULL,
+    target       TEXT NOT NULL
+) STRICT;
+"#,
 ];
+
+mod tracking;
+pub use tracking::{ModSource, ModVersion};
 
 mod usage;
 pub use usage::Usage;

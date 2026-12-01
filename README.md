@@ -45,6 +45,28 @@ $u = ".\target\release\unilang.exe"
 
 密钥不会写进配置文件。某个引擎本月额度用完会自动换下一个。
 
+## 自动维护
+
+```powershell
+& $u sync                     # 检查全部 mod：原文变了就增量导入 + TM 预翻译；创意工坊有新版本就标「有更新」
+& $u sync --offline           # 不查 Steam Web API
+& $u watch --every 30         # 前台循环，每 30 分钟一次；Ctrl+C 结束
+```
+
+## 个人模式（目前支持 Barotrauma）
+
+只汉化当前启用的 mod，合成一个「Unilang 自动汉化」包并加到加载列表末尾。不改任何原 mod 文件。
+
+```powershell
+& $u play mods barotrauma             # 当前启用了哪些 mod、各有哪些语言
+& $u play sync barotrauma --dry-run   # 每个 mod 还缺多少条中文
+& $u play sync barotrauma             # 翻译并安装汉化包（要先退出游戏）
+& $u play remove barotrauma           # 卸载，加载列表恢复原样
+& $u watch --play barotrauma          # 持续维护，mod 更新后自动重打汉化包
+```
+
+已有中文的 key（游戏本体、mod 自带、别人的汉化包）一律跳过。修改加载列表前会备份到 `%APPDATA%\Unilang\backups`。
+
 内置配置：`barotrauma`、`minecraft`、`app-json`（i18next 风格 `locales/en.json`）。
 
 设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。

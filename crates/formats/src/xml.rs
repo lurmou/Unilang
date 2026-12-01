@@ -22,8 +22,16 @@ struct XSpan {
     self_closing: bool,
 }
 
+/// 透明容器：它们的子元素按条目处理，容器本身不是条目。
+/// Barotrauma 用 `<Override>` 包住要覆盖本体的文本。
+fn is_container(name: &str) -> bool {
+    name.eq_ignore_ascii_case("override")
+}
+
 struct Open {
     key: String,
+    /// 打开这个条目时元素栈的深度（含自身）。
+    depth: usize,
     tag_start: usize,
     inner_start: usize,
     nested: bool,
@@ -44,9 +52,12 @@ pub(crate) fn parse(text: &str) -> Result<XmlDoc, FormatError> {
     let mut parsed = Parsed::default();
     let mut spans = Vec::new();
     let mut root_end = None;
-    let mut depth = 0usize;
+    // 元素栈：true 表示透明容器（或根）。
+    let mut stack: Vec<bool> = Vec::new();
     let mut open: Option<Open> = None;
     let mut seen = HashSet::new();
+    // 当前位置能否开始一个条目：在根里、且根到这里之间全是透明容器。
+    let entry_level = |stack: &[bool]| !stack.is_empty() && stack.iter().all(|c| *c);
 
     let syntax = |pos: usize, msg: String| FormatError::Syntax {
         line: line_of(text, pos + off),
@@ -61,24 +72,35 @@ pub(crate) fn parse(text: &str) -> Result<XmlDoc, FormatError> {
         let after = reader.buffer_position() as usize;
         match ev {
             Event::Start(e) => {
-                depth += 1;
-                if depth == 2 {
+                let name = e.name().into_inner();
+                if let Some(o) = open.as_mut() {
+                    o.nested = true;
+                    stack.push(false);
+                } else if stack.is_empty() || (entry_level(&stack) && is_container(name)) {
+                    // 根元素，或根下的透明容器。
+                    stack.push(true);
+                } else if entry_level(&stack) {
+                    stack.push(false);
                     open = Some(Open {
-                        key: e.name().into_inner().to_owned(),
+                        key: name.to_owned(),
+                        depth: stack.len(),
                         tag_start: before,
                         inner_start: after,
                         nested: false,
                         comment: false,
                     });
-                } else if depth > 2
-                    && let Some(o) = open.as_mut()
-                {
-                    o.nested = true;
+                } else {
+                    stack.push(false);
                 }
             }
             Event::End(_) => {
-                if depth == 2 {
-                    if let Some(o) = open.take() {
+                let closing_entry = open.as_ref().is_some_and(|o| o.depth == stack.len());
+                stack.pop();
+                if stack.is_empty() {
+                    root_end = Some(before + off);
+                }
+                if closing_entry && let Some(o) = open.take() {
+                    {
                         let line = line_of(text, o.tag_start + off);
                         if o.nested || o.comment {
                             parsed.skipped.push(Skipped {
@@ -110,13 +132,12 @@ pub(crate) fn parse(text: &str) -> Result<XmlDoc, FormatError> {
                             );
                         }
                     }
-                } else if depth == 1 {
-                    root_end = Some(before + off);
                 }
-                depth = depth.saturating_sub(1);
             }
             Event::Empty(e) => {
-                if depth == 1 {
+                if let Some(o) = open.as_mut() {
+                    o.nested = true;
+                } else if entry_level(&stack) && !is_container(e.name().into_inner()) {
                     let key = e.name().into_inner().to_owned();
                     let line = line_of(text, before + off);
                     push(
@@ -134,15 +155,11 @@ pub(crate) fn parse(text: &str) -> Result<XmlDoc, FormatError> {
                             self_closing: true,
                         },
                     );
-                } else if depth >= 2
-                    && let Some(o) = open.as_mut()
-                {
-                    o.nested = true;
                 }
             }
             Event::Comment(_) => {
-                if depth == 2
-                    && let Some(o) = open.as_mut()
+                if let Some(o) = open.as_mut()
+                    && o.depth == stack.len()
                 {
                     o.comment = true;
                 }
@@ -387,5 +404,53 @@ mod tests {
     fn reports_syntax_line() {
         let err = parse("<r>\n<a>x</b>\n</r>").err().unwrap();
         assert!(matches!(err, FormatError::Syntax { line: 2, .. }), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod override_tests {
+    use super::*;
+
+    const OV: &str = "<infotexts language=\"English\">\n  <Override>\n    <!-- Items -->\n    <entityname.a>Acid Tank</entityname.a>\n    <entityname.b/>\n  </Override>\n  <plain.c>Plain</plain.c>\n</infotexts>\n";
+
+    #[test]
+    fn entries_inside_override_are_read_and_written_losslessly() {
+        let d = parse(OV).unwrap();
+        let keys: Vec<_> = d
+            .parsed
+            .entries
+            .iter()
+            .map(|e| (e.key.as_str(), e.value.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("entityname.a", "Acid Tank"),
+                ("entityname.b", ""),
+                ("plain.c", "Plain")
+            ]
+        );
+        assert!(d.parsed.skipped.is_empty());
+        let ups: Vec<_> = d
+            .parsed
+            .entries
+            .iter()
+            .map(|e| (e.key.clone(), e.value.clone()))
+            .collect();
+        assert_eq!(write(OV, &ups).unwrap().text, OV);
+        let out = write(
+            OV,
+            &[
+                ("entityname.a".into(), "硫酸罐".into()),
+                ("new.k".into(), "新".into()),
+            ],
+        )
+        .unwrap();
+        assert!(out.text.contains("<entityname.a>硫酸罐</entityname.a>"));
+        assert!(
+            out.text.contains("  <new.k>新</new.k>\n</infotexts>"),
+            "{}",
+            out.text
+        );
     }
 }

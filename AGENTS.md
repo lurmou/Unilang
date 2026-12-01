@@ -7,6 +7,7 @@
 3. 状态转换只能经 `unilang_core::state::apply`；存储层不得自行改状态。
 4. 格式层写回必须无损：未改动字节逐字节不变。新增格式要带「恒等写回 == 原文」测试。
 5. 不得修改用户 mod 目录里的原文文件；验证时用 `export --out` 写到临时目录。
+6. 个人模式只写汉化包目录（带 `.unilang-pack` 标记）和加载列表；写加载列表前必须备份，游戏运行时必须拒绝。在真实游戏目录上验证之前，先在复制出来的目录上跑（`--game-dir`）。
 
 ## 结构
 
@@ -18,7 +19,9 @@ crates/qa        规则检查（含术语）
 crates/tm        翻译记忆：归一化、匹配度、TMX
 crates/termbase  术语：匹配、分层、候选提取、CSV/TBX
 crates/mt        翻译引擎：遮罩、机翻与大模型实现、配置与密钥（不碰数据库）
-crates/store     SQLite 存储、迁移、事件日志、TM、术语、配额账本、翻译缓存
+crates/sync      维护信号：Steam 库/清单解析、创意工坊 Web API、文件指纹（只读）
+crates/games     游戏适配：启用列表读取、汉化包安装/卸载、进程检查（个人模式）
+crates/store     SQLite 存储、迁移、事件日志、TM、术语、配额账本、翻译缓存、mod 来源与版本
 crates/ops       用例：scan / check / import / export / status / tm / terms
 crates/cli       `unilang` 命令行
 ```

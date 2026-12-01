@@ -162,7 +162,7 @@ Kenshi `.mod` 二进制格式；CometKiwi 非商用；免费额度变化；网�
 |---|---|---|
 | M1 | core、store、XML/JSON 无损读写、Barotrauma/MC/应用 JSON 配置、状态机、QA 基础、CLI 导入导出 | **基础完成**（见下） |
 | M2 | TM、术语库、引擎池、LLM、QA 扩展 | **完成**（未接真实服务实测，见下）；本地离线引擎、质量打分待做 |
-| M3 | 维护引擎、mod 级自动状态、个人模式 | 未开始 |
+| M3 | 维护引擎、mod 级自动状态、个人模式 | **完成**（Barotrauma）；启动前包装、其他游戏的个人模式待做 |
 | M4 | 守护进程 + Tauri 界面 | 未开始 |
 | M5 | WASM 插件、协作、PZ/Kenshi/RimWorld | 未开始 |
 
@@ -187,3 +187,14 @@ M2 第二部分（2026-12-01）：
 - `ops::translate` 流水线：机翻链按顺序尝试，额度用完或出错的引擎在本次运行中停用并换下一个；大模型拿到机翻候选、命中术语、TM 近似译文和机翻的术语问题做精修；占位符丢失或术语违规时带原因重试一次；挑选顺序为「合规大模型 > 合规机翻 > 大模型 > 机翻」，不合规但写入的标「有疑问」。每批立即写库，中断可续。
 - 实测范围：全部逻辑在 mock 服务上验证；**还没有对任何真实翻译服务跑过**（本机没有密钥，Ollama 未运行）。Xeno 全量 496 条共 15260 字符。
 - 待做：本地离线引擎（Bergamot/Opus-MT via ort）、质量打分分流（嵌入相似度、回译、LLM 评审）、网页 AI 人工中继。
+
+M3（2026-12-01）：
+
+- `crates/sync`：Valve KeyValues 解析；Steam 根目录（`UNILANG_STEAM_ROOT` → 注册表只读查询 → 常见路径）、库目录、`appmanifest`、`appworkshop` 清单；`GetPublishedFileDetails` 批量查询（每次最多 100 个，免 key）；文件内容指纹（blake3）。
+- store 迁移 v4：`mod_source`（创意工坊 id、本地/远程更新时间、原文指纹）、`mod_version`（每次原文变化一条，带增删改计数）、`mod_publish`（最近一次导出或打包对应的指纹）。
+- mod 级状态改为由信号推导：新增「已发布」（打包对应当前原文且无未翻译）、「已删除」（创意工坊找不到）；远程有新版本或有需复核条目时为「有更新」。
+- `ops::maintain`（`unilang sync` / `unilang watch`）：本地指纹变化 → 增量导入 → 记版本 → TM 预翻译；远程较新 → 标记有更新（等 Steam 下载）；Web API 失败不影响本地检查。`watch` 在前台按间隔循环，进程结束即停止；常驻守护进程留到 M4。
+- `crates/games` + `ops::personal`（`unilang play sync/remove/mods`）：Barotrauma 适配。读 `config_player.xml` 的启用列表和各包 `filelist.xml`，按 `<infotexts language>` 判断语言。Barotrauma 的文本 key 在所有包之间是全局的，所以**任一启用的包（含本体和别人的汉化包）已有中文的 key 都跳过**，这些现成译文同时收进 TM。汉化包放在 `LocalMods/UnilangAutoCN/`，带标记文件，只删除带标记的目录；内容不变时不重写；加入加载列表前备份到数据目录（保留 10 份）；游戏运行时拒绝写入；卸载后加载列表逐字节恢复。
+- 格式层：`<Override>` 视为透明容器（Baroverhaul 的英文文本整体包在里面）。
+- 实测（游戏目录副本，真实目录未改动）：识别出 Vanilla、XenoEnergistics、Baroverhaul（创意工坊 3279470465）、Baroverhaul 汉化包；Baroverhaul 1939 条全部由汉化包覆盖而跳过；去掉 Xeno 的中文后，514 条由 TM 填充并打包，加载列表只新增 3 行，卸载后逐字节恢复。
+- 未做：Steam 启动项包装（`%command%` 在 Windows 上的行为未验证）；Kenshi / RimWorld / Minecraft / Zomboid 的个人模式适配。

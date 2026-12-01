@@ -14,6 +14,8 @@ use unilang_profiles::{Discovered, Profile, Rule};
 use unilang_qa::{Finding, Options as QaOptions};
 use unilang_store::{EventRec, Store, StoreError};
 
+pub mod maintain;
+pub mod personal;
 pub mod terms;
 pub mod tm;
 pub mod translate;
@@ -29,7 +31,7 @@ fn parse_file(kind: FormatKind, path: &Path) -> Result<Parsed> {
     unilang_formats::parse(kind, &text).with_context(|| format!("解析 {}", path.display()))
 }
 
-fn rel_path(root: &Path, rel: &str) -> PathBuf {
+pub(crate) fn rel_path(root: &Path, rel: &str) -> PathBuf {
     rel.split('/')
         .fold(root.to_path_buf(), |p, seg| p.join(seg))
 }
@@ -178,8 +180,7 @@ pub fn import(
     root: &Path,
     name: Option<&str>,
 ) -> Result<ImportReport> {
-    let root =
-        std::fs::canonicalize(root).with_context(|| format!("找不到目录 {}", root.display()))?;
+    let root = canonical_root(root)?;
     let found = profile.discover(&root)?;
     if found.is_empty() {
         bail!(
@@ -188,9 +189,27 @@ pub fn import(
             profile.id
         );
     }
+    import_found(store, profile, &root, name, &found)
+}
+
+/// mod 根目录的规范形式（数据库里用它识别同一个 mod）。
+pub fn canonical_root(root: &Path) -> Result<PathBuf> {
+    std::fs::canonicalize(root).with_context(|| format!("找不到目录 {}", root.display()))
+}
+
+/// 导入一份明确给出的原文文件清单（个人模式按游戏自己的清单列文件，不走通配符发现）。
+/// `root` 须已是 [`canonical_root`] 的结果。
+pub fn import_found(
+    store: &mut Store,
+    profile: &Profile,
+    root: &Path,
+    name: Option<&str>,
+    found: &[Discovered],
+) -> Result<ImportReport> {
+    let root = root.to_path_buf();
     // 先在事务外解析全部文件：解析失败时数据库不受影响。
     let mut parsed = Vec::new();
-    for d in &found {
+    for d in found {
         let rule = &profile.rules[d.rule];
         let src = parse_file(rule.format, &rel_path(&root, &d.source_rel))?;
         let tpath = rel_path(&root, &d.target_rel);
@@ -419,12 +438,23 @@ pub struct ModSummary {
     pub status: ModStatus,
 }
 
+/// 维护引擎记录的信号 → mod 级状态的输入。
+pub fn signals(store: &Store, mod_id: i64) -> Result<unilang_core::Signals> {
+    let src = store.mod_source(mod_id)?;
+    let published = store.published_fingerprint(mod_id)?;
+    Ok(unilang_core::Signals {
+        pending_update: src.as_ref().is_some_and(|s| s.remote_newer()),
+        published_current: matches!((&published, src.as_ref().and_then(|s| s.fingerprint.as_ref())), (Some(p), Some(f)) if p == f),
+        remote_missing: src.as_ref().is_some_and(|s| s.remote_missing),
+    })
+}
+
 pub fn status(store: &Store) -> Result<Vec<ModSummary>> {
     let mut out = Vec::new();
     for m in store.mods()? {
         let counts = store.counts(m.id)?;
         out.push(ModSummary {
-            status: ModStatus::derive(&counts, false),
+            status: ModStatus::derive(&counts, signals(store, m.id)?),
             id: m.id,
             game_id: m.game_id,
             name: m.name,
