@@ -161,7 +161,7 @@ Kenshi `.mod` 二进制格式；CometKiwi 非商用；免费额度变化；网�
 | 期 | 内容 | 状态 |
 |---|---|---|
 | M1 | core、store、XML/JSON 无损读写、Barotrauma/MC/应用 JSON 配置、状态机、QA 基础、CLI 导入导出 | **基础完成**（见下） |
-| M2 | TM、术语库、引擎池、LLM、QA 扩展 | **TM 与术语库完成**；引擎池、LLM 未开始 |
+| M2 | TM、术语库、引擎池、LLM、QA 扩展 | **完成**（未接真实服务实测，见下）；本地离线引擎、质量打分待做 |
 | M3 | 维护引擎、mod 级自动状态、个人模式 | 未开始 |
 | M4 | 守护进程 + Tauri 界面 | 未开始 |
 | M5 | WASM 插件、协作、PZ/Kenshi/RimWorld | 未开始 |
@@ -177,3 +177,13 @@ M2 第一部分（2026-12-01）：
 - 语言标签统一用 `unilang_core::lang::canonical`（`zh_cn`、`zh`、`Simplified Chinese` → `zh-Hans`），TM 与术语库因此能跨游戏共享。
 - 实测：XenoEnergistics 导入后 TM 收录 489 条（去重）；把它的英文复制成新 mod，`pretranslate` 填充 496/496；近似句模糊匹配 88 分；TMX 导出 489 条。
 - 已知不足：候选术语会提到单个大写 UI 词（Copy、Empty），需人工确认，这是设计上的；长度差异大的句子匹配度低，与 CAT 工具行为一致。
+
+M2 第二部分（2026-12-01）：
+
+- `crates/mt`：占位符遮罩（`⟦n⟧` 给腾讯/百度/大模型，`<x id="n"/>` 给支持标签处理的 DeepL/微软/Google，还原时校验每个占位符恰好用回一次）；引擎接口与错误分类（额度 / 限流 / 鉴权 / 服务端 / 客户端 / 网络）；带退避的重试。
+- 引擎：DeepL、微软、Google v2、腾讯 TMT（TC3-HMAC-SHA256 签名，已用独立 Python 实现交叉验证）、百度；OpenAI 兼容大模型（DeepSeek、Gemini、OpenRouter、硅基流动、Ollama 等共用一份实现）。请求格式与错误映射都有 wiremock 测试。
+- 配置：`engines.toml`，密钥只从环境变量或系统钥匙串读取，配置里写明文会被拒绝。`unilang engine init/list/set-key/test`。
+- store 迁移 v3：`engine_usage`（按 UTC 自然月累计字符；收到额度错误本月标记用尽）、`mt_cache`。
+- `ops::translate` 流水线：机翻链按顺序尝试，额度用完或出错的引擎在本次运行中停用并换下一个；大模型拿到机翻候选、命中术语、TM 近似译文和机翻的术语问题做精修；占位符丢失或术语违规时带原因重试一次；挑选顺序为「合规大模型 > 合规机翻 > 大模型 > 机翻」，不合规但写入的标「有疑问」。每批立即写库，中断可续。
+- 实测范围：全部逻辑在 mock 服务上验证；**还没有对任何真实翻译服务跑过**（本机没有密钥，Ollama 未运行）。Xeno 全量 496 条共 15260 字符。
+- 待做：本地离线引擎（Bergamot/Opus-MT via ort）、质量打分分流（嵌入相似度、回译、LLM 评审）、网页 AI 人工中继。

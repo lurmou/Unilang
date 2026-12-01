@@ -16,6 +16,7 @@ use unilang_store::{EventRec, Store, StoreError};
 
 pub mod terms;
 pub mod tm;
+pub mod translate;
 
 const ACTOR_IMPORT: &str = "import";
 

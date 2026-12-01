@@ -17,7 +17,8 @@ crates/profiles  TOML 游戏配置与文件发现；内置配置在 profiles/*.t
 crates/qa        规则检查（含术语）
 crates/tm        翻译记忆：归一化、匹配度、TMX
 crates/termbase  术语：匹配、分层、候选提取、CSV/TBX
-crates/store     SQLite 存储、迁移、事件日志、TM 与术语表
+crates/mt        翻译引擎：遮罩、机翻与大模型实现、配置与密钥（不碰数据库）
+crates/store     SQLite 存储、迁移、事件日志、TM、术语、配额账本、翻译缓存
 crates/ops       用例：scan / check / import / export / status / tm / terms
 crates/cli       `unilang` 命令行
 ```

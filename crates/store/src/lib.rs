@@ -134,7 +134,30 @@ CREATE TABLE term (
     UNIQUE (scope, source_lang, target_lang, source_key)
 ) STRICT;
 "#,
+    r#"
+-- 引擎配额账本：按自然月（UTC，YYYY-MM）累计字符数；收到额度错误后本月标记用尽。
+CREATE TABLE engine_usage (
+    engine    TEXT NOT NULL,
+    month     TEXT NOT NULL,
+    chars     INTEGER NOT NULL DEFAULT 0,
+    requests  INTEGER NOT NULL DEFAULT 0,
+    exhausted INTEGER NOT NULL DEFAULT 0,
+    note      TEXT,
+    PRIMARY KEY (engine, month)
+) STRICT;
+
+-- 翻译缓存：键 = (遮罩后原文, 语言对, 引擎指纹, 术语库版本, 提示词版本) 的哈希。
+CREATE TABLE mt_cache (
+    key        TEXT PRIMARY KEY,
+    engine     TEXT NOT NULL,
+    text       TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+) STRICT;
+"#,
 ];
+
+mod usage;
+pub use usage::Usage;
 
 mod tmterm;
 pub use tmterm::{HarvestRow, TermRow, TmHit, TmNew, UnitWithTranslation};

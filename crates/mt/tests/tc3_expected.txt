@@ -1,0 +1,1 @@
+TC3-HMAC-SHA256 Credential=unilang-test-secret-id/2019-02-25/tmt/tc3_request, SignedHeaders=content-type;host;x-tc-action, Signature=e1a05ecae0132e6ac14a1e6e4a1cb26c8f465de8ecf2e5abcb607a5ae4ea27fe

@@ -1,0 +1,844 @@
+//! 传统机翻引擎：DeepL、微软、Google、腾讯、百度。
+//!
+//! 每个引擎的 `base_url` 可配置（测试时指向本地 mock 服务）。
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use hmac::{Hmac, KeyInit, Mac};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::engine::{Batch, Engine, EngineError, EngineKind, classify};
+use crate::mask::{MaskStyle, html_unescape};
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .user_agent(concat!("Unilang/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("HTTP 客户端构建失败")
+}
+
+fn bad(msg: impl Into<String>) -> EngineError {
+    EngineError::BadResponse(msg.into())
+}
+
+// ───────────────────────────── DeepL ─────────────────────────────
+
+pub struct DeepL {
+    pub id: String,
+    pub key: String,
+    pub base_url: String,
+    http: reqwest::Client,
+}
+
+impl DeepL {
+    /// 免费版密钥以 `:fx` 结尾，默认走 api-free 域名。
+    pub fn new(id: &str, key: String, base_url: Option<String>) -> DeepL {
+        let base = base_url.unwrap_or_else(|| {
+            if key.ends_with(":fx") {
+                "https://api-free.deepl.com".into()
+            } else {
+                "https://api.deepl.com".into()
+            }
+        });
+        DeepL {
+            id: id.into(),
+            key,
+            base_url: base,
+            http: client(),
+        }
+    }
+
+    fn lang(tag: &str, target: bool) -> String {
+        match tag {
+            "zh-Hans" if target => "ZH-HANS".into(),
+            "zh-Hant" if target => "ZH-HANT".into(),
+            "zh-Hans" | "zh-Hant" => "ZH".into(),
+            "en" if target => "EN-US".into(),
+            t => t.split('-').next().unwrap_or(t).to_ascii_uppercase(),
+        }
+    }
+}
+
+#[async_trait(?Send)]
+impl Engine for DeepL {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn kind(&self) -> EngineKind {
+        EngineKind::Mt
+    }
+    fn mask_style(&self) -> MaskStyle {
+        MaskStyle::XmlTag
+    }
+    fn fingerprint(&self) -> String {
+        "deepl".into()
+    }
+    async fn translate(&self, b: &Batch) -> Result<Vec<String>, EngineError> {
+        let body = json!({
+            "text": b.texts,
+            "source_lang": Self::lang(&b.source_lang, false),
+            "target_lang": Self::lang(&b.target_lang, true),
+            "tag_handling": "xml",
+            "tag_handling_version": "v2",
+        });
+        let resp = self
+            .http
+            .post(format!("{}/v2/translate", self.base_url))
+            .header("Authorization", format!("DeepL-Auth-Key {}", self.key))
+            .json(&body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(classify(resp, &[456]).await);
+        }
+        let v: Value = resp.json().await?;
+        v["translations"]
+            .as_array()
+            .ok_or_else(|| bad("缺少 translations"))?
+            .iter()
+            .map(|t| {
+                t["text"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| bad("缺少 text"))
+            })
+            .collect()
+    }
+}
+
+// ───────────────────────────── 微软 ─────────────────────────────
+
+pub struct Microsoft {
+    pub id: String,
+    pub key: String,
+    pub region: Option<String>,
+    pub base_url: String,
+    http: reqwest::Client,
+}
+
+impl Microsoft {
+    pub fn new(
+        id: &str,
+        key: String,
+        region: Option<String>,
+        base_url: Option<String>,
+    ) -> Microsoft {
+        Microsoft {
+            id: id.into(),
+            key,
+            region,
+            base_url: base_url
+                .unwrap_or_else(|| "https://api.cognitive.microsofttranslator.com".into()),
+            http: client(),
+        }
+    }
+}
+
+#[async_trait(?Send)]
+impl Engine for Microsoft {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn kind(&self) -> EngineKind {
+        EngineKind::Mt
+    }
+    fn mask_style(&self) -> MaskStyle {
+        MaskStyle::XmlTag
+    }
+    fn fingerprint(&self) -> String {
+        "microsoft".into()
+    }
+    fn max_batch(&self) -> usize {
+        100
+    }
+    async fn translate(&self, b: &Batch) -> Result<Vec<String>, EngineError> {
+        let body: Vec<Value> = b.texts.iter().map(|t| json!({ "Text": t })).collect();
+        let mut req = self
+            .http
+            .post(format!("{}/translate", self.base_url))
+            .query(&[
+                ("api-version", "3.0"),
+                ("from", &b.source_lang),
+                ("to", &b.target_lang),
+                ("textType", "html"),
+            ])
+            .header("Ocp-Apim-Subscription-Key", &self.key)
+            .json(&body);
+        if let Some(r) = &self.region {
+            req = req.header("Ocp-Apim-Subscription-Region", r);
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            // 微软的免费层额度用完返回 403（错误码 403001），与鉴权失败同码：看正文区分。
+            let status = resp.status().as_u16();
+            let e = classify(resp, &[]).await;
+            if let EngineError::Auth(body) = &e
+                && status == 403
+                && (body.contains("403001") || body.to_lowercase().contains("quota"))
+            {
+                return Err(EngineError::Quota(body.clone()));
+            }
+            return Err(e);
+        }
+        let v: Value = resp.json().await?;
+        v.as_array()
+            .ok_or_else(|| bad("返回不是数组"))?
+            .iter()
+            .map(|item| {
+                item["translations"][0]["text"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| bad("缺少 translations[0].text"))
+            })
+            .collect()
+    }
+}
+
+// ───────────────────────────── Google ─────────────────────────────
+
+pub struct Google {
+    pub id: String,
+    pub key: String,
+    pub base_url: String,
+    http: reqwest::Client,
+}
+
+impl Google {
+    pub fn new(id: &str, key: String, base_url: Option<String>) -> Google {
+        Google {
+            id: id.into(),
+            key,
+            base_url: base_url.unwrap_or_else(|| "https://translation.googleapis.com".into()),
+            http: client(),
+        }
+    }
+
+    fn lang(tag: &str) -> &str {
+        match tag {
+            "zh-Hans" => "zh-CN",
+            "zh-Hant" => "zh-TW",
+            t => t,
+        }
+    }
+}
+
+#[async_trait(?Send)]
+impl Engine for Google {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn kind(&self) -> EngineKind {
+        EngineKind::Mt
+    }
+    fn mask_style(&self) -> MaskStyle {
+        MaskStyle::XmlTag
+    }
+    fn fingerprint(&self) -> String {
+        "google-v2".into()
+    }
+    fn max_batch(&self) -> usize {
+        100
+    }
+    async fn translate(&self, b: &Batch) -> Result<Vec<String>, EngineError> {
+        let body = json!({
+            "q": b.texts,
+            "source": Self::lang(&b.source_lang),
+            "target": Self::lang(&b.target_lang),
+            "format": "html",
+        });
+        let resp = self
+            .http
+            .post(format!("{}/language/translate/v2", self.base_url))
+            .query(&[("key", &self.key)])
+            .json(&body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let e = classify(resp, &[]).await;
+            let body = body_of(&e);
+            if ["dailyLimitExceeded", "quotaExceeded", "Limit Exceeded"]
+                .iter()
+                .any(|k| body.contains(k))
+            {
+                return Err(EngineError::Quota(body));
+            }
+            return Err(e);
+        }
+        let v: Value = resp.json().await?;
+        v["data"]["translations"]
+            .as_array()
+            .ok_or_else(|| bad("缺少 data.translations"))?
+            .iter()
+            .map(|t| {
+                // HTML 模式下 Google 会把文本里的引号等转成实体；遮罩还原时统一反转义。
+                t["translatedText"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| bad("缺少 translatedText"))
+            })
+            .collect()
+    }
+}
+
+fn body_of(e: &EngineError) -> String {
+    match e {
+        EngineError::Auth(b) | EngineError::Quota(b) => b.clone(),
+        EngineError::Server { body, .. } | EngineError::Client { body, .. } => body.clone(),
+        _ => String::new(),
+    }
+}
+
+// ───────────────────────────── 腾讯 ─────────────────────────────
+
+pub struct Tencent {
+    pub id: String,
+    pub secret_id: String,
+    pub secret_key: String,
+    pub region: String,
+    pub base_url: String,
+    host: String,
+    http: reqwest::Client,
+}
+
+type HmacSha256 = Hmac<Sha256>;
+
+fn hmac(key: &[u8], msg: &str) -> Vec<u8> {
+    let mut m = HmacSha256::new_from_slice(key).expect("HMAC 接受任意长度密钥");
+    m.update(msg.as_bytes());
+    m.finalize().into_bytes().to_vec()
+}
+
+fn sha256_hex(s: &str) -> String {
+    hex::encode(Sha256::digest(s.as_bytes()))
+}
+
+/// 当前 UTC 月份 `YYYY-MM`，配额账本按它分月。
+pub fn utc_month_now() -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    utc_date(ts)[..7].to_owned()
+}
+
+/// Unix 时间戳 → UTC 日期 `YYYY-MM-DD`（Howard Hinnant 的 civil_from_days）。
+pub fn utc_date(ts: i64) -> String {
+    let z = ts.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// 腾讯云 API 3.0 的 TC3-HMAC-SHA256 签名，返回 Authorization 头。
+pub fn tc3_authorization(
+    secret_id: &str,
+    secret_key: &str,
+    host: &str,
+    action: &str,
+    payload: &str,
+    ts: i64,
+) -> String {
+    let service = "tmt";
+    let canonical_headers = format!(
+        "content-type:application/json; charset=utf-8\nhost:{host}\nx-tc-action:{}\n",
+        action.to_ascii_lowercase()
+    );
+    let signed_headers = "content-type;host;x-tc-action";
+    let canonical_request = format!(
+        "POST\n/\n\n{canonical_headers}\n{signed_headers}\n{}",
+        sha256_hex(payload)
+    );
+    let date = utc_date(ts);
+    let scope = format!("{date}/{service}/tc3_request");
+    let to_sign = format!(
+        "TC3-HMAC-SHA256\n{ts}\n{scope}\n{}",
+        sha256_hex(&canonical_request)
+    );
+    let k_date = hmac(format!("TC3{secret_key}").as_bytes(), &date);
+    let k_service = hmac(&k_date, service);
+    let k_signing = hmac(&k_service, "tc3_request");
+    let signature = hex::encode(hmac(&k_signing, &to_sign));
+    format!(
+        "TC3-HMAC-SHA256 Credential={secret_id}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    )
+}
+
+impl Tencent {
+    pub fn new(
+        id: &str,
+        secret_id: String,
+        secret_key: String,
+        region: Option<String>,
+        base_url: Option<String>,
+    ) -> Tencent {
+        let base = base_url.unwrap_or_else(|| "https://tmt.tencentcloudapi.com".into());
+        let host = base
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_owned();
+        Tencent {
+            id: id.into(),
+            secret_id,
+            secret_key,
+            region: region.unwrap_or_else(|| "ap-guangzhou".into()),
+            base_url: base,
+            host,
+            http: client(),
+        }
+    }
+
+    fn lang(tag: &str) -> &str {
+        match tag {
+            "zh-Hans" => "zh",
+            "zh-Hant" => "zh-TW",
+            t => t,
+        }
+    }
+}
+
+#[async_trait(?Send)]
+impl Engine for Tencent {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn kind(&self) -> EngineKind {
+        EngineKind::Mt
+    }
+    fn mask_style(&self) -> MaskStyle {
+        MaskStyle::Brackets
+    }
+    fn fingerprint(&self) -> String {
+        "tencent-tmt".into()
+    }
+    fn max_batch(&self) -> usize {
+        30
+    }
+    async fn translate(&self, b: &Batch) -> Result<Vec<String>, EngineError> {
+        let action = "TextTranslateBatch";
+        let payload = json!({
+            "Source": Self::lang(&b.source_lang),
+            "Target": Self::lang(&b.target_lang),
+            "ProjectId": 0,
+            "SourceTextList": b.texts,
+        })
+        .to_string();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let auth = tc3_authorization(
+            &self.secret_id,
+            &self.secret_key,
+            &self.host,
+            action,
+            &payload,
+            ts,
+        );
+        let resp = self
+            .http
+            .post(&self.base_url)
+            .header("Authorization", auth)
+            .header("Content-Type", "application/json; charset=utf-8")
+            .header("Host", &self.host)
+            .header("X-TC-Action", action)
+            .header("X-TC-Version", "2018-03-21")
+            .header("X-TC-Timestamp", ts.to_string())
+            .header("X-TC-Region", &self.region)
+            .body(payload)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(classify(resp, &[]).await);
+        }
+        let v: Value = resp.json().await?;
+        let r = &v["Response"];
+        if let Some(err) = r.get("Error") {
+            let code = err["Code"].as_str().unwrap_or("");
+            let msg = format!("{code}: {}", err["Message"].as_str().unwrap_or(""));
+            return Err(match code {
+                c if c.contains("NoFreeAmount")
+                    || c.contains("ServiceIsolate")
+                    || c.contains("NoBalance") =>
+                {
+                    EngineError::Quota(msg)
+                }
+                c if c.starts_with("RequestLimitExceeded") || c.starts_with("LimitExceeded") => {
+                    EngineError::RateLimited { retry_after: None }
+                }
+                c if c.starts_with("AuthFailure") || c.contains("UnauthorizedOperation") => {
+                    EngineError::Auth(msg)
+                }
+                c if c.starts_with("InternalError") => EngineError::Server {
+                    status: 500,
+                    body: msg,
+                },
+                _ => EngineError::Client {
+                    status: 400,
+                    body: msg,
+                },
+            });
+        }
+        r["TargetTextList"]
+            .as_array()
+            .ok_or_else(|| bad("缺少 Response.TargetTextList"))?
+            .iter()
+            .map(|t| {
+                t.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| bad("TargetTextList 含非字符串"))
+            })
+            .collect()
+    }
+}
+
+// ───────────────────────────── 百度 ─────────────────────────────
+
+pub struct Baidu {
+    pub id: String,
+    pub appid: String,
+    pub key: String,
+    pub base_url: String,
+    http: reqwest::Client,
+}
+
+impl Baidu {
+    pub fn new(id: &str, appid: String, key: String, base_url: Option<String>) -> Baidu {
+        Baidu {
+            id: id.into(),
+            appid,
+            key,
+            base_url: base_url.unwrap_or_else(|| "https://fanyi-api.baidu.com".into()),
+            http: client(),
+        }
+    }
+
+    fn lang(tag: &str) -> &str {
+        match tag {
+            "zh-Hans" => "zh",
+            "zh-Hant" => "cht",
+            "ja" => "jp",
+            "ko" => "kor",
+            t => t,
+        }
+    }
+
+    /// 百度按换行切分多段；文本自带换行时会错位，所以这种文本单独请求。
+    async fn call(&self, q: &str, b: &Batch) -> Result<Vec<String>, EngineError> {
+        let salt = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+            .to_string();
+        let sign = hex::encode(md5::Md5::digest(
+            format!("{}{q}{salt}{}", self.appid, self.key).as_bytes(),
+        ));
+        let resp = self
+            .http
+            .post(format!("{}/api/trans/vip/translate", self.base_url))
+            .form(&[
+                ("q", q),
+                ("from", Self::lang(&b.source_lang)),
+                ("to", Self::lang(&b.target_lang)),
+                ("appid", &self.appid),
+                ("salt", &salt),
+                ("sign", &sign),
+            ])
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(classify(resp, &[]).await);
+        }
+        let v: Value = resp.json().await?;
+        if let Some(code) = v.get("error_code").and_then(|c| {
+            c.as_str()
+                .map(str::to_owned)
+                .or(c.as_i64().map(|n| n.to_string()))
+        }) {
+            let msg = format!("{code}: {}", v["error_msg"].as_str().unwrap_or(""));
+            return Err(match code.as_str() {
+                "52000" => return Ok(Vec::new()),
+                "54004" | "58002" => EngineError::Quota(msg),
+                "54003" => EngineError::RateLimited {
+                    retry_after: Some(std::time::Duration::from_secs(1)),
+                },
+                "52003" | "54001" | "58000" | "90107" => EngineError::Auth(msg),
+                "52001" | "52002" => EngineError::Server {
+                    status: 500,
+                    body: msg,
+                },
+                _ => EngineError::Client {
+                    status: 400,
+                    body: msg,
+                },
+            });
+        }
+        v["trans_result"]
+            .as_array()
+            .ok_or_else(|| bad("缺少 trans_result"))?
+            .iter()
+            .map(|t| {
+                t["dst"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| bad("缺少 dst"))
+            })
+            .collect()
+    }
+}
+
+#[async_trait(?Send)]
+impl Engine for Baidu {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn kind(&self) -> EngineKind {
+        EngineKind::Mt
+    }
+    fn mask_style(&self) -> MaskStyle {
+        MaskStyle::Brackets
+    }
+    fn fingerprint(&self) -> String {
+        "baidu".into()
+    }
+    fn max_batch(&self) -> usize {
+        20
+    }
+    async fn translate(&self, b: &Batch) -> Result<Vec<String>, EngineError> {
+        let mut out = vec![String::new(); b.texts.len()];
+        let simple: Vec<usize> = (0..b.texts.len())
+            .filter(|&i| !b.texts[i].contains('\n'))
+            .collect();
+        if !simple.is_empty() {
+            let q = simple
+                .iter()
+                .map(|&i| b.texts[i].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let got = self.call(&q, b).await?;
+            if got.len() != simple.len() {
+                return Err(bad(format!(
+                    "百度返回 {} 段，期望 {}",
+                    got.len(),
+                    simple.len()
+                )));
+            }
+            for (i, t) in simple.into_iter().zip(got) {
+                out[i] = t;
+            }
+        }
+        for (slot, text) in out.iter_mut().zip(&b.texts) {
+            if text.contains('\n') {
+                *slot = self.call(text, b).await?.join("\n");
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// HTML 模式引擎的输出在还原遮罩时统一反转义；这里导出给调用方单独用。
+pub fn unescape_html(s: &str) -> String {
+    html_unescape(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{body_json, header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn batch(texts: &[&str]) -> Batch {
+        Batch {
+            texts: texts.iter().map(|s| s.to_string()).collect(),
+            source_lang: "en".into(),
+            target_lang: "zh-Hans".into(),
+        }
+    }
+
+    #[test]
+    fn utc_date_known_values() {
+        assert_eq!(utc_date(0), "1970-01-01");
+        assert_eq!(utc_date(1_551_113_065), "2019-02-25");
+        assert_eq!(utc_date(1_796_126_017), "2026-12-01");
+    }
+
+    #[test]
+    fn tc3_signature_matches_reference() {
+        // 期望值由独立的 Python hmac/hashlib 实现按腾讯云文档的步骤算出。
+        let auth = tc3_authorization(
+            "unilang-test-secret-id",
+            "unilang-test-secret-key",
+            "tmt.tencentcloudapi.com",
+            "TextTranslateBatch",
+            r#"{"Source":"en","Target":"zh","ProjectId":0,"SourceTextList":["Hello"]}"#,
+            1_551_113_065,
+        );
+        assert_eq!(auth, include_str!("../tests/tc3_expected.txt").trim());
+    }
+
+    #[tokio::test]
+    async fn deepl_wire_format_and_quota() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v2/translate"))
+            .and(header("Authorization", "DeepL-Auth-Key k:fx"))
+            .and(body_json(json!({
+                "text": ["Hi <x id=\"0\"/>"],
+                "source_lang": "EN",
+                "target_lang": "ZH-HANS",
+                "tag_handling": "xml",
+                "tag_handling_version": "v2",
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"translations": [{"text": "你好 <x id=\"0\"/>"}]})),
+            )
+            .up_to_n_times(1)
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(456).set_body_string("Quota exceeded"))
+            .mount(&s)
+            .await;
+        let e = DeepL::new("deepl", "k:fx".into(), Some(s.uri()));
+        assert_eq!(
+            e.translate(&batch(&["Hi <x id=\"0\"/>"])).await.unwrap(),
+            vec!["你好 <x id=\"0\"/>"]
+        );
+        assert!(matches!(
+            e.translate(&batch(&["x"])).await,
+            Err(EngineError::Quota(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn microsoft_wire_format_and_quota_403() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/translate"))
+            .and(query_param("to", "zh-Hans"))
+            .and(query_param("textType", "html"))
+            .and(header("Ocp-Apim-Subscription-Region", "eastasia"))
+            .and(body_json(json!([{"Text": "a"}, {"Text": "b"}])))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"translations": [{"text": "甲", "to": "zh-Hans"}]},
+                {"translations": [{"text": "乙", "to": "zh-Hans"}]}
+            ])))
+            .up_to_n_times(1)
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(403).set_body_string(
+                r#"{"error":{"code":403001,"message":"Out of call volume quota"}}"#,
+            ))
+            .mount(&s)
+            .await;
+        let e = Microsoft::new("ms", "k".into(), Some("eastasia".into()), Some(s.uri()));
+        assert_eq!(
+            e.translate(&batch(&["a", "b"])).await.unwrap(),
+            vec!["甲", "乙"]
+        );
+        assert!(matches!(
+            e.translate(&batch(&["a"])).await,
+            Err(EngineError::Quota(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn google_wire_format() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/language/translate/v2"))
+            .and(query_param("key", "gk"))
+            .and(body_json(
+                json!({"q": ["a"], "source": "en", "target": "zh-CN", "format": "html"}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"data": {"translations": [{"translatedText": "甲&#39;"}]}}),
+                ),
+            )
+            .mount(&s)
+            .await;
+        let e = Google::new("g", "gk".into(), Some(s.uri()));
+        assert_eq!(e.translate(&batch(&["a"])).await.unwrap(), vec!["甲&#39;"]);
+    }
+
+    #[tokio::test]
+    async fn tencent_wire_format_and_errors() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(header("X-TC-Action", "TextTranslateBatch"))
+            .and(header("X-TC-Version", "2018-03-21"))
+            .and(body_json(json!({"Source": "en", "Target": "zh", "ProjectId": 0, "SourceTextList": ["a", "b"]})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Response": {"TargetTextList": ["甲", "乙"], "RequestId": "r"}})))
+            .up_to_n_times(1)
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Response": {"Error": {"Code": "FailedOperation.NoFreeAmount", "Message": "free amount used up"}}})))
+            .mount(&s)
+            .await;
+        let e = Tencent::new("tx", "id".into(), "key".into(), None, Some(s.uri()));
+        assert_eq!(
+            e.translate(&batch(&["a", "b"])).await.unwrap(),
+            vec!["甲", "乙"]
+        );
+        assert!(matches!(
+            e.translate(&batch(&["a"])).await,
+            Err(EngineError::Quota(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn baidu_splits_multiline_and_maps_errors() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/trans/vip/translate"))
+            .and(wiremock::matchers::body_string_contains("q=a%0Ab"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"trans_result": [{"src": "a", "dst": "甲"}, {"src": "b", "dst": "乙"}]}),
+            ))
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::body_string_contains("q=line1%0Aline2"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"trans_result": [{"dst": "行1"}, {"dst": "行2"}]})),
+            )
+            .mount(&s)
+            .await;
+        let e = Baidu::new("bd", "app".into(), "k".into(), Some(s.uri()));
+        assert_eq!(
+            e.translate(&batch(&["a", "line1\nline2", "b"]))
+                .await
+                .unwrap(),
+            vec!["甲", "行1\n行2", "乙"]
+        );
+
+        let s2 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"error_code": "54004", "error_msg": "Please recharge"})),
+            )
+            .mount(&s2)
+            .await;
+        let e2 = Baidu::new("bd", "app".into(), "k".into(), Some(s2.uri()));
+        assert!(matches!(
+            e2.translate(&batch(&["a"])).await,
+            Err(EngineError::Quota(_))
+        ));
+    }
+}

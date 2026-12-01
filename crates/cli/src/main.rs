@@ -19,6 +19,9 @@ struct Cli {
     /// 额外的游戏配置目录（同 id 覆盖内置配置）
     #[arg(long, global = true, env = "UNILANG_PROFILES")]
     profiles: Option<PathBuf>,
+    /// 引擎配置文件（默认：系统数据目录/Unilang/engines.toml，可用 UNILANG_ENGINES 覆盖）
+    #[arg(long, global = true, env = "UNILANG_ENGINES")]
+    engines: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -72,6 +75,35 @@ enum Cmd {
     },
     /// 用 TM 精确匹配填充未翻译 / 需复核的条目（结果为草稿）
     Pretranslate { mod_id: i64 },
+    /// 用机翻引擎 + 大模型批量翻译未翻译 / 需复核的条目（结果为草稿）
+    Translate {
+        mod_id: i64,
+        /// 机翻引擎，按顺序尝试（逗号分隔）；默认用配置里所有已启用的机翻引擎
+        #[arg(long, value_delimiter = ',')]
+        mt: Option<Vec<String>>,
+        /// 精修用的大模型；默认用配置里第一个已启用的大模型
+        #[arg(long)]
+        llm: Option<String>,
+        /// 不用大模型
+        #[arg(long, conflicts_with = "llm")]
+        no_llm: bool,
+        /// 不用机翻，只用大模型直接翻译
+        #[arg(long, conflicts_with = "mt")]
+        no_mt: bool,
+        #[arg(long, default_value_t = 20)]
+        batch: usize,
+        /// 最多处理多少条
+        #[arg(long)]
+        limit: Option<usize>,
+        /// 只统计条数和字符数，不调用引擎
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// 翻译引擎配置、密钥与用量
+    Engine {
+        #[command(subcommand)]
+        cmd: EngineCmd,
+    },
     /// 术语库
     Term {
         /// 源语言
@@ -386,6 +418,32 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let mut store = open_store(cli.db)?;
             run_tm(&mut store, cmd)?;
         }
+        Cmd::Translate {
+            mod_id,
+            mt,
+            llm,
+            no_llm,
+            no_mt,
+            batch,
+            limit,
+            dry_run,
+        } => {
+            let mut store = open_store(cli.db)?;
+            let opts = ops::translate::Options {
+                batch,
+                limit,
+                dry_run,
+            };
+            return run_translate(
+                &mut store,
+                &reg,
+                cli.engines,
+                mod_id,
+                (mt, llm, no_llm, no_mt),
+                opts,
+            );
+        }
+        Cmd::Engine { cmd } => run_engine(cli.db, cli.engines, cmd)?,
         Cmd::Pretranslate { mod_id } => {
             let mut store = open_store(cli.db)?;
             let r = ops::tm::pretranslate(&mut store, mod_id)?;
@@ -428,6 +486,243 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Subcommand)]
+enum EngineCmd {
+    /// 写出带全部引擎的配置模板（默认都关闭）
+    Init {
+        /// 覆盖已有配置
+        #[arg(long)]
+        force: bool,
+    },
+    /// 列出引擎、密钥状态和本月用量
+    List,
+    /// 把密钥存进系统钥匙串（名字对应配置里的 keyring = "..."）
+    SetKey { name: String },
+    /// 用一句话测试某个引擎
+    Test {
+        id: String,
+        #[arg(default_value = "Connect the Storage Bus to the Power Core.")]
+        text: String,
+        #[arg(long, default_value = "zh-Hans")]
+        tgt: String,
+    },
+}
+
+fn engines_path(p: Option<PathBuf>) -> Result<PathBuf> {
+    match p {
+        Some(p) => Ok(p),
+        None => Ok(default_db()?.with_file_name("engines.toml")),
+    }
+}
+
+fn load_engines(p: Option<PathBuf>) -> Result<(PathBuf, unilang_mt::EnginesConfig)> {
+    let path = engines_path(p)?;
+    let text = std::fs::read_to_string(&path).with_context(|| {
+        format!(
+            "读取引擎配置 {}（先运行 `unilang engine init`）",
+            path.display()
+        )
+    })?;
+    let cfg = unilang_mt::EnginesConfig::from_toml(&text)
+        .map_err(|e| anyhow::anyhow!("引擎配置 {} 无效：{e}", path.display()))?;
+    Ok((path, cfg))
+}
+
+fn run_engine(cli_db: Option<PathBuf>, engines: Option<PathBuf>, cmd: EngineCmd) -> Result<()> {
+    use unilang_mt::config::{Kind, TEMPLATE, store_secret};
+    match cmd {
+        EngineCmd::Init { force } => {
+            let path = engines_path(engines)?;
+            if path.exists() && !force {
+                anyhow::bail!("{} 已存在；要覆盖请加 --force", path.display());
+            }
+            std::fs::write(&path, TEMPLATE).with_context(|| format!("写入 {}", path.display()))?;
+            println!(
+                "已写出 {}。填好密钥后把要用的引擎改成 enabled = true。",
+                path.display()
+            );
+        }
+        EngineCmd::List => {
+            let (path, cfg) = load_engines(engines)?;
+            let store = open_store(cli_db)?;
+            let month = unilang_mt::engines::utc_month_now();
+            println!("配置：{}    月份：{month}", path.display());
+            for e in &cfg.engines {
+                let key = match e.build() {
+                    Ok(_) => "就绪".to_owned(),
+                    Err(err) => format!("{err}"),
+                };
+                let u = store.usage(&e.id, &month)?;
+                let quota = match e.monthly_chars {
+                    Some(l) => format!("{} / {l}", u.chars),
+                    None => format!("{} / 不限", u.chars),
+                };
+                let flag = if u.exhausted {
+                    "  [本月已用尽]"
+                } else {
+                    ""
+                };
+                let kind = if e.kind == Kind::Openai {
+                    "大模型"
+                } else {
+                    "机翻"
+                };
+                let on = if e.enabled { "启用" } else { "关闭" };
+                println!("{:<12} {kind:<4} {on}  用量 {quota}{flag}  {key}", e.id);
+            }
+        }
+        EngineCmd::SetKey { name } => {
+            let v = rpassword::prompt_password(format!("输入 `{name}` 的密钥（不回显）："))?;
+            if v.trim().is_empty() {
+                anyhow::bail!("密钥为空，未保存");
+            }
+            store_secret(&name, v.trim())?;
+            println!("已存入系统钥匙串：unilang / {name}");
+        }
+        EngineCmd::Test { id, text, tgt } => {
+            let (_, cfg) = load_engines(engines)?;
+            let e = cfg
+                .get(&id)
+                .with_context(|| format!("配置里没有引擎 `{id}`"))?;
+            let built = e.build()?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let engine = built.engine();
+            let batch = unilang_mt::Batch {
+                texts: vec![text.clone()],
+                source_lang: "en".into(),
+                target_lang: unilang_core::lang::canonical(&tgt),
+            };
+            let t0 = std::time::Instant::now();
+            let out = rt.block_on(unilang_mt::translate_with_retry(engine.as_ref(), &batch, 1))?;
+            let shown = match engine.mask_style() {
+                unilang_mt::MaskStyle::XmlTag => unilang_mt::mask::html_unescape(&out[0]),
+                unilang_mt::MaskStyle::Brackets => out[0].clone(),
+            };
+            println!("{text}\n→ {shown}\n（{} ms）", t0.elapsed().as_millis());
+        }
+    }
+    Ok(())
+}
+
+fn run_translate(
+    store: &mut Store,
+    reg: &Registry,
+    engines: Option<PathBuf>,
+    mod_id: i64,
+    pick: (Option<Vec<String>>, Option<String>, bool, bool),
+    opts: ops::translate::Options,
+) -> Result<ExitCode> {
+    use unilang_mt::Built;
+    use unilang_mt::config::Kind;
+    let (mt_ids, llm_id, no_llm, no_mt) = pick;
+    let m = store
+        .get_mod(mod_id)?
+        .with_context(|| format!("没有 id 为 {mod_id} 的 mod"))?;
+    let profile = reg.get(&m.game_id)?;
+    let (mt, llm) = if opts.dry_run {
+        (Vec::new(), None)
+    } else {
+        let (_, cfg) = load_engines(engines)?;
+        let mt_ids: Vec<String> = if no_mt {
+            Vec::new()
+        } else {
+            mt_ids.unwrap_or_else(|| {
+                cfg.engines
+                    .iter()
+                    .filter(|e| e.enabled && e.kind != Kind::Openai)
+                    .map(|e| e.id.clone())
+                    .collect()
+            })
+        };
+        let mut mt = Vec::new();
+        for id in &mt_ids {
+            let c = cfg
+                .get(id)
+                .with_context(|| format!("配置里没有引擎 `{id}`"))?;
+            match c.build() {
+                Ok(Built::Mt(e)) => mt.push(ops::translate::MtEngine {
+                    config: c.clone(),
+                    engine: e,
+                }),
+                Ok(Built::Llm(_)) => anyhow::bail!("`{id}` 是大模型，请用 --llm 指定"),
+                Err(e) => println!("跳过 {id}：{e}"),
+            }
+        }
+        let llm_id = if no_llm {
+            None
+        } else {
+            llm_id.or_else(|| {
+                cfg.engines
+                    .iter()
+                    .find(|e| e.enabled && e.kind == Kind::Openai)
+                    .map(|e| e.id.clone())
+            })
+        };
+        let llm = match llm_id {
+            Some(id) => {
+                let c = cfg
+                    .get(&id)
+                    .with_context(|| format!("配置里没有引擎 `{id}`"))?;
+                match c.build()? {
+                    Built::Llm(e) => Some(ops::translate::LlmEngine {
+                        config: c.clone(),
+                        engine: e,
+                    }),
+                    Built::Mt(_) => anyhow::bail!("`{id}` 不是大模型"),
+                }
+            }
+            None => None,
+        };
+        if mt.is_empty() && llm.is_none() {
+            anyhow::bail!("没有可用的引擎：运行 `unilang engine list` 查看密钥和启用状态");
+        }
+        (mt, llm)
+    };
+    let names: Vec<&str> = mt.iter().map(|e| e.config.id.as_str()).collect();
+    if !opts.dry_run {
+        println!(
+            "机翻：{}；精修：{}",
+            if names.is_empty() {
+                "无".into()
+            } else {
+                names.join(" → ")
+            },
+            llm.as_ref().map_or("无", |l| l.config.id.as_str())
+        );
+    }
+    let r = ops::translate::translate(store, profile, mod_id, &mt, llm.as_ref(), &opts)?;
+    if opts.dry_run {
+        println!(
+            "待翻译 {} 条，共 {} 字符（未调用任何引擎）",
+            r.considered, r.chars
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!(
+        "待翻译 {} 条：机翻写入 {}，大模型写入 {}；其中有疑问 {}；缓存命中 {}",
+        r.considered, r.mt_filled, r.llm_filled, r.doubtful, r.cache_hits
+    );
+    for (e, n) in &r.sent {
+        println!("    {e} 发送 {n} 字符");
+    }
+    for (e, why) in &r.skipped {
+        println!("    跳过 {e}：{why}");
+    }
+    if !r.failed.is_empty() {
+        println!("未完成 {} 条：", r.failed.len());
+        for (k, why) in r.failed.iter().take(20) {
+            println!("    {k}：{why}");
+        }
+    }
+    Ok(if r.failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }
 
 fn run_tm(store: &mut Store, cmd: TmCmd) -> Result<()> {

@@ -1,0 +1,352 @@
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use unilang_mt::config::Kind;
+use unilang_mt::{Batch, Engine, EngineConfig, EngineError, EngineKind, MaskStyle};
+use unilang_profiles::{Profile, Registry};
+use unilang_store::Store;
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+use super::*;
+use crate::terms::{Langs, Scope};
+
+const EN: &str = r#"<infotexts language="English">
+  <a.one>Power Core</a.one>
+  <a.two>Hello [name]</a.two>
+  <a.three>Storage Bus online</a.three>
+</infotexts>
+"#;
+
+type Script = Box<dyn Fn(&str) -> Result<String, EngineError>>;
+
+/// 假机翻：把每段文本交给闭包处理，并记录调用次数。
+struct Fake {
+    id: String,
+    style: MaskStyle,
+    f: Script,
+    calls: RefCell<usize>,
+}
+
+#[async_trait(?Send)]
+impl Engine for Fake {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn kind(&self) -> EngineKind {
+        EngineKind::Mt
+    }
+    fn mask_style(&self) -> MaskStyle {
+        self.style
+    }
+    fn fingerprint(&self) -> String {
+        format!("fake:{}", self.id)
+    }
+    async fn translate(&self, b: &Batch) -> Result<Vec<String>, EngineError> {
+        *self.calls.borrow_mut() += 1;
+        b.texts.iter().map(|t| (self.f)(t)).collect()
+    }
+}
+
+fn cfg(id: &str, monthly: Option<u64>) -> EngineConfig {
+    EngineConfig {
+        id: id.into(),
+        kind: Kind::Deepl,
+        enabled: true,
+        monthly_chars: monthly,
+        key: None,
+        secret: None,
+        base_url: None,
+        region: None,
+        model: None,
+        temperature: None,
+        json_mode: None,
+    }
+}
+
+fn fake(
+    id: &str,
+    f: impl Fn(&str) -> Result<String, EngineError> + 'static,
+) -> (MtEngine, Rc<Fake>) {
+    let e = Rc::new(Fake {
+        id: id.into(),
+        style: MaskStyle::Brackets,
+        f: Box::new(f),
+        calls: RefCell::new(0),
+    });
+    (
+        MtEngine {
+            config: cfg(id, None),
+            engine: e.clone(),
+        },
+        e,
+    )
+}
+
+/// 「翻译」：已知词表替换，占位符原样保留。
+fn dict(t: &str) -> Result<String, EngineError> {
+    Ok(t.replace("Power Core", "动力核心")
+        .replace("Hello", "你好")
+        .replace("Storage Bus", "存储总线")
+        .replace(" online", "在线"))
+}
+
+fn setup() -> (tempfile::TempDir, Store, Profile, i64) {
+    let dir = tempfile::tempdir().unwrap();
+    let m: PathBuf = dir.path().join("Mod");
+    std::fs::create_dir_all(m.join("Content/Texts")).unwrap();
+    std::fs::write(m.join("Content/Texts/English.xml"), EN).unwrap();
+    let p = Registry::builtin()
+        .unwrap()
+        .get("barotrauma")
+        .unwrap()
+        .clone();
+    let mut s = Store::open_in_memory().unwrap();
+    let id = crate::import(&mut s, &p, &m, None).unwrap().mod_id;
+    (dir, s, p, id)
+}
+
+fn texts(s: &Store, mod_id: i64) -> Vec<(String, Option<String>, State, bool)> {
+    let r = &s.resources(mod_id).unwrap()[0];
+    s.units_with_translation(r.id, &r.target_lang)
+        .unwrap()
+        .into_iter()
+        .map(|u| {
+            let t = u.tr.unwrap();
+            (u.key, t.text, t.status.state, t.status.doubt)
+        })
+        .collect()
+}
+
+#[test]
+fn mt_fills_drafts_and_second_run_is_noop() {
+    let (_d, mut s, p, id) = setup();
+    let (e, raw) = fake("a", dict);
+    let rep = translate(&mut s, &p, id, &[e], None, &Options::default()).unwrap();
+    assert_eq!((rep.considered, rep.mt_filled, rep.failed.len()), (3, 3, 0));
+    let t = texts(&s, id);
+    assert_eq!(
+        t[1].1.as_deref(),
+        Some("你好 [name]"),
+        "占位符经遮罩后原样还原"
+    );
+    assert!(t.iter().all(|x| x.2 == State::Draft));
+    assert_eq!(*raw.calls.borrow(), 1);
+
+    let (e2, raw2) = fake("a", dict);
+    let rep2 = translate(&mut s, &p, id, &[e2], None, &Options::default()).unwrap();
+    assert_eq!(rep2.considered, 0, "草稿不再重复翻译");
+    assert_eq!(*raw2.calls.borrow(), 0);
+}
+
+#[test]
+fn cache_avoids_second_call_for_same_text() {
+    let (_d, mut s, p, id) = setup();
+    let (e, _) = fake("a", dict);
+    translate(&mut s, &p, id, &[e], None, &Options::default()).unwrap();
+    // 把译文清回未翻译，模拟另一个 mod 有同样的原文。
+    let r = &s.resources(id).unwrap()[0];
+    for u in s.units(r.id).unwrap() {
+        s.put_translation(u.id, &r.target_lang, None, unilang_core::Status::NEW, None)
+            .unwrap();
+    }
+    let (e2, raw2) = fake("a", dict);
+    let rep = translate(&mut s, &p, id, &[e2], None, &Options::default()).unwrap();
+    assert_eq!((rep.mt_filled, rep.cache_hits), (3, 3));
+    assert_eq!(*raw2.calls.borrow(), 0);
+}
+
+#[test]
+fn quota_error_falls_through_and_is_remembered() {
+    let (_d, mut s, p, id) = setup();
+    let (a, _) = fake("a", |_| Err(EngineError::Quota("456".into())));
+    let (b, _) = fake("b", dict);
+    let rep = translate(&mut s, &p, id, &[a, b], None, &Options::default()).unwrap();
+    assert_eq!(rep.mt_filled, 3);
+    assert!(
+        rep.skipped
+            .iter()
+            .any(|(e, why)| e == "a" && why.contains("额度"))
+    );
+    let month = unilang_mt::engines::utc_month_now();
+    assert!(s.usage("a", &month).unwrap().exhausted);
+    assert_eq!(s.usage("b", &month).unwrap().chars, rep.sent["b"]);
+}
+
+#[test]
+fn monthly_limit_skips_engine() {
+    let (_d, mut s, p, id) = setup();
+    let (mut a, raw) = fake("a", dict);
+    a.config.monthly_chars = Some(5);
+    let (b, _) = fake("b", dict);
+    let rep = translate(&mut s, &p, id, &[a, b], None, &Options::default()).unwrap();
+    assert_eq!(*raw.calls.borrow(), 0);
+    assert_eq!(rep.mt_filled, 3);
+}
+
+#[test]
+fn lost_placeholder_is_failure_without_llm() {
+    let (_d, mut s, p, id) = setup();
+    let (e, _) = fake("a", |t| dict(&t.replace("⟦0⟧", "")));
+    let rep = translate(&mut s, &p, id, &[e], None, &Options::default()).unwrap();
+    assert_eq!(rep.mt_filled, 2);
+    assert_eq!(rep.failed.len(), 1);
+    assert_eq!(rep.failed[0].0, "a.two");
+}
+
+#[test]
+fn term_violation_marks_doubt_without_llm() {
+    let (_d, mut s, p, id) = setup();
+    crate::terms::put(
+        &s,
+        &Scope::Game("barotrauma".into()),
+        &Langs::new("en", "zh-Hans"),
+        &unilang_termbase::Term::new("Power Core", "能源核心"),
+    )
+    .unwrap();
+    let (e, _) = fake("a", dict);
+    let rep = translate(&mut s, &p, id, &[e], None, &Options::default()).unwrap();
+    assert_eq!(rep.doubtful, 1);
+    let t = texts(&s, id);
+    assert!(t[0].3, "a.one 没用规定译法：标有疑问");
+}
+
+#[test]
+fn dry_run_and_limit() {
+    let (_d, mut s, p, id) = setup();
+    let (e, raw) = fake("a", dict);
+    let rep = translate(
+        &mut s,
+        &p,
+        id,
+        &[e],
+        None,
+        &Options {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (rep.considered, rep.mt_filled, *raw.calls.borrow()),
+        (3, 0, 0)
+    );
+    let (e, _) = fake("a", dict);
+    let rep = translate(
+        &mut s,
+        &p,
+        id,
+        &[e],
+        None,
+        &Options {
+            limit: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep.mt_filled, 2);
+}
+
+/// 大模型：用 wiremock 模拟 OpenAI 兼容接口。第一轮故意漏占位符、违反术语，第二轮按 problem 修正。
+#[test]
+fn llm_refines_with_terms_and_retries_problems() {
+    let (_d, mut s, p, id) = setup();
+    crate::terms::put(
+        &s,
+        &Scope::Game("barotrauma".into()),
+        &Langs::new("en", "zh-Hans"),
+        &unilang_termbase::Term::new("Power Core", "能源核心"),
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(MockServer::start());
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = calls.clone();
+    rt.block_on(
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(move |r: &Request| {
+                let v: Value = serde_json::from_slice(&r.body).unwrap();
+                seen.lock().unwrap().push(v.clone());
+                let user: Value =
+                    serde_json::from_str(v["messages"][1]["content"].as_str().unwrap()).unwrap();
+                let out: Vec<Value> = user["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|it| {
+                        let src = it["source"].as_str().unwrap();
+                        let has_problem = it.get("problem").is_some();
+                        let text = match (src, has_problem) {
+                            ("Power Core", false) => "动力核心".to_owned(),
+                            ("Power Core", true) => "能源核心".to_owned(),
+                            ("Hello ⟦0⟧", false) => "你好".to_owned(),
+                            ("Hello ⟦0⟧", true) => "你好，⟦0⟧".to_owned(),
+                            (other, _) => format!("译 {other}"),
+                        };
+                        json!({"id": it["id"], "text": text})
+                    })
+                    .collect();
+                let content = json!({ "translations": out }).to_string();
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices": [{"message": {"content": content}}]}))
+            })
+            .mount(&server),
+    );
+
+    let llm = LlmEngine {
+        config: EngineConfig {
+            kind: Kind::Openai,
+            ..cfg("llm", None)
+        },
+        engine: Rc::new(unilang_mt::llm::OpenAiCompat::new(
+            "llm",
+            server.uri(),
+            "m".into(),
+            None,
+        )),
+    };
+    let (mt_e, _) = fake("a", dict);
+    let rep = translate(&mut s, &p, id, &[mt_e], Some(&llm), &Options::default()).unwrap();
+    assert_eq!(
+        (rep.llm_filled, rep.mt_filled, rep.doubtful),
+        (3, 0, 0),
+        "{rep:?}"
+    );
+    let t = texts(&s, id);
+    assert_eq!(t[0].1.as_deref(), Some("能源核心"));
+    assert_eq!(t[1].1.as_deref(), Some("你好，[name]"));
+
+    let reqs = calls.lock().unwrap();
+    assert_eq!(reqs.len(), 2, "第一轮 + 针对问题条目的重试");
+    let sys = reqs[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        sys.contains("Power Core → 能源核心"),
+        "命中的术语注入提示词"
+    );
+    let first: Value =
+        serde_json::from_str(reqs[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        first["items"][0]["candidates"][0], "动力核心",
+        "机翻结果作为候选"
+    );
+    assert!(
+        first["items"][0]["problem"]
+            .as_str()
+            .unwrap()
+            .contains("能源核心"),
+        "机翻的术语问题一并告诉模型"
+    );
+    let second: Value =
+        serde_json::from_str(reqs[1]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    let retried = second["items"].as_array().unwrap();
+    assert_eq!(
+        retried.len(),
+        1,
+        "a.one 第一轮已按 problem 修正；只重试丢了占位符的那条"
+    );
+    assert_eq!(retried[0]["source"], "Hello ⟦0⟧");
+    assert!(retried[0]["problem"].as_str().unwrap().contains("[name]"));
+}
