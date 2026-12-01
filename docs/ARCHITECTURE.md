@@ -42,7 +42,8 @@ unilangd（常驻守护进程，唯一数据库写入者）
 |---|---|---|
 | 事实源 | SQLite（WAL、STRICT 表，`rusqlite`） | 嵌入式最稳；关系查询多 |
 | 事件日志 | 同库追加表 `event` | 撤销、审计、日后协作同步 |
-| 全文搜索 | tantivy + `jieba-rs` | FTS5 中文分词弱 |
+| 界面全文搜索 | tantivy + `jieba-rs` | FTS5 中文分词弱（M4 界面用） |
+| TM 字面召回 | SQLite FTS5 `trigram`（已实现） | 原文多为拉丁文字，trigram 足够；同库同事务，无额外索引进程 |
 | 语义检索 | `usearch`（HNSW）+ `fastembed-rs` | 模糊 TM 按意思匹配 |
 | 原文快照 | 内容寻址存储（blake3） | 多版本去重 |
 
@@ -160,7 +161,7 @@ Kenshi `.mod` 二进制格式；CometKiwi 非商用；免费额度变化；网�
 | 期 | 内容 | 状态 |
 |---|---|---|
 | M1 | core、store、XML/JSON 无损读写、Barotrauma/MC/应用 JSON 配置、状态机、QA 基础、CLI 导入导出 | **基础完成**（见下） |
-| M2 | TM、术语库、引擎池、LLM、QA 扩展 | 未开始 |
+| M2 | TM、术语库、引擎池、LLM、QA 扩展 | **TM 与术语库完成**；引擎池、LLM 未开始 |
 | M3 | 维护引擎、mod 级自动状态、个人模式 | 未开始 |
 | M4 | 守护进程 + Tauri 界面 | 未开始 |
 | M5 | WASM 插件、协作、PZ/Kenshi/RimWorld | 未开始 |
@@ -168,3 +169,11 @@ Kenshi `.mod` 二进制格式；CometKiwi 非商用；免费额度变化；网�
 M1 验收（2026-12-01）：XenoEnergistics（496 条）与 BEEP（403 条）原文、译文逐字节往返一致；导入后导出与原译文文件 hash 相同；重复导入零变化。
 
 M1 待补：rowan 语法树（按需）；`import` 对超大 mod 的性能基准；Minecraft 实机样本验证。
+
+M2 第一部分（2026-12-01）：
+
+- TM：`crates/tm`（归一化、CAT 式匹配度 0–101、TMX 1.4b 读写）+ store 迁移 v2（`tm_entry` + FTS5 trigram）。导入时自动收录现成译文；`pretranslate` 只用 ≥100 分匹配，结果为草稿，不覆盖人工锁定。
+- 术语库：`crates/termbase`（Aho-Corasick 最长整词匹配含英文复数、四层覆盖、禁用译法、候选提取、CSV/TBX）；QA 新增 `term-missing`（警告）、`term-forbidden`（错误）。
+- 语言标签统一用 `unilang_core::lang::canonical`（`zh_cn`、`zh`、`Simplified Chinese` → `zh-Hans`），TM 与术语库因此能跨游戏共享。
+- 实测：XenoEnergistics 导入后 TM 收录 489 条（去重）；把它的英文复制成新 mod，`pretranslate` 填充 496/496；近似句模糊匹配 88 分；TMX 导出 489 条。
+- 已知不足：候选术语会提到单个大写 UI 词（Copy、Empty），需人工确认，这是设计上的；长度差异大的句子匹配度低，与 CAT 工具行为一致。

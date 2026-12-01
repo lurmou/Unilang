@@ -1,7 +1,8 @@
 [package]
 name = "unilang-ops"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
@@ -10,6 +11,8 @@ unilang-formats = { version = "0.1.0", path = "../formats" }
 unilang-profiles = { version = "0.1.0", path = "../profiles" }
 unilang-qa = { version = "0.1.0", path = "../qa" }
 unilang-store = { version = "0.1.0", path = "../store" }
+unilang-termbase = { version = "0.1.0", path = "../termbase" }
+unilang-tm = { version = "0.1.0", path = "../tm" }
 
 [dev-dependencies]
 tempfile = "3.27.0"

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use regex::Regex;
 use unilang_formats::Entry;
+use unilang_termbase::{Matcher, Violation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
@@ -33,6 +34,10 @@ pub enum Kind {
     EmptyTranslation,
     /// 译文与原文完全相同（可能是没翻）。
     SameAsSource,
+    /// 原文出现术语，译文没用规定译法。
+    TermMissing,
+    /// 译文用了禁用译法。
+    TermForbidden,
 }
 
 impl Kind {
@@ -44,13 +49,17 @@ impl Kind {
             Kind::PlaceholderMismatch => "placeholder",
             Kind::EmptyTranslation => "empty",
             Kind::SameAsSource => "same-as-source",
+            Kind::TermMissing => "term-missing",
+            Kind::TermForbidden => "term-forbidden",
         }
     }
 
     fn default_severity(self) -> Severity {
         match self {
-            Kind::DuplicateKey | Kind::PlaceholderMismatch => Severity::Error,
-            Kind::MissingKey | Kind::OrphanKey | Kind::EmptyTranslation => Severity::Warning,
+            Kind::DuplicateKey | Kind::PlaceholderMismatch | Kind::TermForbidden => Severity::Error,
+            Kind::MissingKey | Kind::OrphanKey | Kind::EmptyTranslation | Kind::TermMissing => {
+                Severity::Warning
+            }
             Kind::SameAsSource => Severity::Info,
         }
     }
@@ -104,6 +113,7 @@ pub fn check(
     target: &[Entry],
     target_duplicates: &[String],
     placeholder_patterns: &[Regex],
+    terms: Option<&Matcher>,
     opts: Options,
 ) -> Vec<Finding> {
     let mut out = Vec::new();
@@ -182,6 +192,29 @@ pub fn check(
         }
         if t.value == s.value && s.value.chars().any(|c| c.is_ascii_alphabetic()) {
             push(Kind::SameAsSource, &t.key, t.line, "译文与原文相同".into());
+            continue;
+        }
+        if let Some(m) = terms {
+            for v in unilang_termbase::check(m, &s.value, &t.value) {
+                match v {
+                    Violation::Missing { source, expected } => push(
+                        Kind::TermMissing,
+                        &t.key,
+                        t.line,
+                        format!("「{source}」应译为「{expected}」"),
+                    ),
+                    Violation::Forbidden {
+                        source,
+                        used,
+                        expected,
+                    } => push(
+                        Kind::TermForbidden,
+                        &t.key,
+                        t.line,
+                        format!("「{source}」不能译为「{used}」，应为「{expected}」"),
+                    ),
+                }
+            }
         }
     }
     out.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.line.cmp(&b.line)));
@@ -215,7 +248,7 @@ mod tests {
             e("d", "", 3),
             e("z", "孤儿", 4),
         ];
-        let f = check(&src, &tgt, &["c".into()], &pats, Options::default());
+        let f = check(&src, &tgt, &["c".into()], &pats, None, Options::default());
         let kinds: Vec<_> = f.iter().map(|f| (f.kind, f.key.as_str())).collect();
         assert!(kinds.contains(&(Kind::PlaceholderMismatch, "a")));
         assert!(kinds.contains(&(Kind::MissingKey, "b")));
@@ -235,8 +268,23 @@ mod tests {
     #[test]
     fn strict_promotes_warnings() {
         let src = vec![e("a", "x", 1)];
-        let f = check(&src, &[], &[], &[], Options { strict: true });
+        let f = check(&src, &[], &[], &[], None, Options { strict: true });
         assert_eq!(f[0].severity, Severity::Error);
+    }
+
+    #[test]
+    fn term_violations() {
+        let mut t = unilang_termbase::Term::new("Power Core", "能源核心");
+        t.forbidden = vec!["动力核心".into()];
+        let m = Matcher::new(vec![t]);
+        let src = vec![e("a", "Power Core online", 1), e("b", "Power Core", 2)];
+        let tgt = vec![e("a", "动力核心在线", 1), e("b", "能源核心", 2)];
+        let f = check(&src, &tgt, &[], &[], Some(&m), Options::default());
+        let kinds: Vec<_> = f.iter().map(|f| (f.kind, f.key.as_str())).collect();
+        assert_eq!(
+            kinds,
+            vec![(Kind::TermForbidden, "a"), (Kind::TermMissing, "a")]
+        );
     }
 
     #[test]
@@ -244,6 +292,6 @@ mod tests {
         let pats = vec![Regex::new(r"%(\d+\$)?[sd]").unwrap()];
         let src = vec![e("a", "%1$s has %2$d", 1)];
         let tgt = vec![e("a", "%2$d 个属于 %1$s", 1)];
-        assert!(check(&src, &tgt, &[], &pats, Options::default()).is_empty());
+        assert!(check(&src, &tgt, &[], &pats, None, Options::default()).is_empty());
     }
 }

@@ -23,7 +23,8 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE game (
     id   TEXT PRIMARY KEY,
     name TEXT NOT NULL
@@ -84,7 +85,59 @@ CREATE TABLE event (
 ) STRICT;
 
 CREATE INDEX event_unit ON event(unit_id, at);
-"#];
+"#,
+    r#"
+-- 翻译记忆：跨游戏共享，语言用规范标签（unilang_core::lang::canonical）。
+CREATE TABLE tm_entry (
+    id          INTEGER PRIMARY KEY,
+    source_lang TEXT NOT NULL,
+    target_lang TEXT NOT NULL,
+    source      TEXT NOT NULL,
+    norm        TEXT NOT NULL,
+    norm_hash   TEXT NOT NULL,
+    target      TEXT NOT NULL,
+    game_id     TEXT NOT NULL DEFAULT '',
+    mod_name    TEXT,
+    key         TEXT,
+    quality     TEXT NOT NULL,
+    origin      TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    UNIQUE (norm_hash, source_lang, target_lang, target, game_id)
+) STRICT;
+CREATE INDEX tm_exact ON tm_entry(norm_hash, source_lang, target_lang);
+
+-- 模糊召回：trigram 全文索引（外部内容表，触发器同步）。
+CREATE VIRTUAL TABLE tm_fts USING fts5(norm, content = 'tm_entry', content_rowid = 'id', tokenize = 'trigram');
+CREATE TRIGGER tm_ai AFTER INSERT ON tm_entry BEGIN
+    INSERT INTO tm_fts(rowid, norm) VALUES (new.id, new.norm);
+END;
+CREATE TRIGGER tm_ad AFTER DELETE ON tm_entry BEGIN
+    INSERT INTO tm_fts(tm_fts, rowid, norm) VALUES ('delete', old.id, old.norm);
+END;
+
+-- 术语库：scope 为 'global' | 'game:<id>' | 'mod:<id>'，从宽到窄覆盖。
+CREATE TABLE term (
+    id             INTEGER PRIMARY KEY,
+    scope          TEXT NOT NULL,
+    source_lang    TEXT NOT NULL,
+    target_lang    TEXT NOT NULL,
+    source         TEXT NOT NULL,
+    source_key     TEXT NOT NULL,
+    target         TEXT NOT NULL,
+    pos            TEXT,
+    note           TEXT,
+    forbidden      TEXT NOT NULL DEFAULT '',
+    case_sensitive INTEGER NOT NULL DEFAULT 0,
+    approved       INTEGER NOT NULL DEFAULT 1,
+    updated_at     INTEGER NOT NULL,
+    UNIQUE (scope, source_lang, target_lang, source_key)
+) STRICT;
+"#,
+];
+
+mod tmterm;
+pub use tmterm::{HarvestRow, TermRow, TmHit, TmNew, UnitWithTranslation};
 
 fn now() -> i64 {
     SystemTime::now()

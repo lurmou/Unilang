@@ -14,9 +14,11 @@
 crates/core      领域模型、状态机、源文本哈希（无 I/O）
 crates/formats   XML / JSON 无损解析与写回
 crates/profiles  TOML 游戏配置与文件发现；内置配置在 profiles/*.toml
-crates/qa        规则检查
-crates/store     SQLite 存储、迁移、事件日志
-crates/ops       用例：scan / check / import / export / status
+crates/qa        规则检查（含术语）
+crates/tm        翻译记忆：归一化、匹配度、TMX
+crates/termbase  术语：匹配、分层、候选提取、CSV/TBX
+crates/store     SQLite 存储、迁移、事件日志、TM 与术语表
+crates/ops       用例：scan / check / import / export / status / tm / terms
 crates/cli       `unilang` 命令行
 ```
 

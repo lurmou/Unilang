@@ -1,0 +1,314 @@
+//! 术语库（架构文档 §7）：术语模型、分层覆盖、原文命中、译文合规检查、候选提取、CSV/TBX 交换。
+//! 不碰数据库；存储在 `unilang-store`。
+
+pub mod io;
+
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
+
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Term {
+    pub source: String,
+    /// 候选术语可以没有译文。
+    pub target: String,
+    pub pos: Option<String>,
+    pub note: Option<String>,
+    /// 禁用译法：译文里出现即报错。
+    pub forbidden: Vec<String>,
+    pub case_sensitive: bool,
+    pub approved: bool,
+}
+
+impl Term {
+    pub fn new(source: impl Into<String>, target: impl Into<String>) -> Term {
+        Term {
+            source: source.into(),
+            target: target.into(),
+            pos: None,
+            note: None,
+            forbidden: Vec::new(),
+            case_sensitive: false,
+            approved: true,
+        }
+    }
+
+    /// 参与匹配与检查的条件：已确认且有译文。
+    pub fn active(&self) -> bool {
+        self.approved && !self.target.trim().is_empty() && !self.source.trim().is_empty()
+    }
+
+    fn key(&self) -> String {
+        if self.case_sensitive {
+            self.source.clone()
+        } else {
+            self.source.to_lowercase()
+        }
+    }
+}
+
+/// 分层覆盖：`layers` 从宽到窄（全局 → 游戏 → mod → 文件），同一原文以更窄的层为准。
+pub fn resolve(layers: &[Vec<Term>]) -> Vec<Term> {
+    let mut map: BTreeMap<String, Term> = BTreeMap::new();
+    for layer in layers {
+        for t in layer {
+            map.insert(t.key(), t.clone());
+        }
+    }
+    map.into_values().collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    pub term: usize,
+    pub range: Range<usize>,
+}
+
+/// 原文里的术语命中器。最长优先、整词匹配，自动带上英文复数（-s / -es）。
+pub struct Matcher {
+    terms: Vec<Term>,
+    ac: Option<AhoCorasick>,
+    /// 模式下标 → 术语下标。
+    owner: Vec<usize>,
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+impl Matcher {
+    pub fn new(terms: Vec<Term>) -> Matcher {
+        let terms: Vec<Term> = terms.into_iter().filter(Term::active).collect();
+        let mut pats = Vec::new();
+        let mut owner = Vec::new();
+        for (i, t) in terms.iter().enumerate() {
+            let s = t.source.trim();
+            pats.push(s.to_owned());
+            owner.push(i);
+            if s.chars().last().is_some_and(|c| c.is_ascii_alphabetic()) {
+                for suffix in ["s", "es"] {
+                    pats.push(format!("{s}{suffix}"));
+                    owner.push(i);
+                }
+            }
+        }
+        let ac = (!pats.is_empty()).then(|| {
+            AhoCorasickBuilder::new()
+                .ascii_case_insensitive(true)
+                .match_kind(MatchKind::LeftmostLongest)
+                .build(&pats)
+                .expect("术语模式构建失败")
+        });
+        Matcher { terms, ac, owner }
+    }
+
+    pub fn terms(&self) -> &[Term] {
+        &self.terms
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty()
+    }
+
+    pub fn find(&self, text: &str) -> Vec<Hit> {
+        let Some(ac) = &self.ac else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for m in ac.find_iter(text) {
+            let (s, e) = (m.start(), m.end());
+            let before_ok = text[..s].chars().next_back().is_none_or(|c| !is_word(c));
+            let after_ok = text[e..].chars().next().is_none_or(|c| !is_word(c));
+            if !before_ok || !after_ok {
+                continue;
+            }
+            let ti = self.owner[m.pattern().as_usize()];
+            let t = &self.terms[ti];
+            if t.case_sensitive && !text[s..e].starts_with(t.source.trim()) {
+                continue;
+            }
+            out.push(Hit {
+                term: ti,
+                range: s..e,
+            });
+        }
+        out
+    }
+
+    /// 原文命中的术语（去重，按首次出现顺序）。用于给 LLM 注入相关术语。
+    pub fn relevant(&self, text: &str) -> Vec<&Term> {
+        let mut seen = std::collections::HashSet::new();
+        self.find(text)
+            .into_iter()
+            .filter(|h| seen.insert(h.term))
+            .map(|h| &self.terms[h.term])
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Violation {
+    /// 原文出现术语，译文没用规定译法。
+    Missing { source: String, expected: String },
+    /// 译文用了禁用译法。
+    Forbidden {
+        source: String,
+        used: String,
+        expected: String,
+    },
+}
+
+fn contains(hay: &str, needle: &str) -> bool {
+    if needle.is_ascii() {
+        hay.to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase())
+    } else {
+        hay.contains(needle)
+    }
+}
+
+/// 检查一条译文是否遵守术语。
+pub fn check(m: &Matcher, source: &str, target: &str) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for t in m.relevant(source) {
+        for f in &t.forbidden {
+            if !f.is_empty() && contains(target, f) {
+                out.push(Violation::Forbidden {
+                    source: t.source.clone(),
+                    used: f.clone(),
+                    expected: t.target.clone(),
+                });
+            }
+        }
+        if !contains(target, &t.target) {
+            out.push(Violation::Missing {
+                source: t.source.clone(),
+                expected: t.target.clone(),
+            });
+        }
+    }
+    out
+}
+
+const STOP: &[&str] = &[
+    "The", "A", "An", "This", "That", "These", "Those", "It", "If", "When", "You", "Your", "We",
+    "Our", "In", "On", "At", "To", "For", "Of", "With", "And", "Or", "Not", "No", "Yes", "Is",
+    "Are", "Be", "Can", "Will", "All", "Any", "Each", "Use", "Press", "Click", "Select", "Open",
+    "Close",
+];
+
+/// 候选术语提取：统计连续的首字母大写词（1–3 个词），出现 ≥ `min_count` 次的作为候选。
+/// 句首单词不计（句首本来就大写）。结果按次数降序。
+pub fn extract_candidates<'a>(
+    texts: impl IntoIterator<Item = &'a str>,
+    min_count: usize,
+) -> Vec<(String, usize)> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for text in texts {
+        for sentence in text.split(['.', '!', '?', '\n', ':', ';']) {
+            let words: Vec<&str> = sentence
+                .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '\''))
+                .filter(|w| !w.is_empty())
+                .collect();
+            let cap =
+                |w: &str| w.chars().next().is_some_and(|c| c.is_uppercase()) && !STOP.contains(&w);
+            let mut i = 0;
+            while i < words.len() {
+                if i > 0 && cap(words[i]) || (i == 0 && cap(words[i]) && words.len() == 1) {
+                    let mut j = i;
+                    while j < words.len() && j - i < 3 && cap(words[j]) {
+                        j += 1;
+                    }
+                    for end in i + 1..=j {
+                        *counts.entry(words[i..end].join(" ")).or_insert(0) += 1;
+                    }
+                    i = j.max(i + 1);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    let mut v: Vec<_> = counts
+        .into_iter()
+        .filter(|(_, n)| *n >= min_count)
+        .collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn m(terms: Vec<Term>) -> Matcher {
+        Matcher::new(terms)
+    }
+
+    #[test]
+    fn longest_whole_word_with_plurals() {
+        let mt = m(vec![
+            Term::new("Storage Bus", "存储总线"),
+            Term::new("Bus", "总线"),
+            Term::new("Drive", "驱动器"),
+        ]);
+        let hits: Vec<_> = mt
+            .find("Connect storage buses and Drives, not a Busy drivex")
+            .into_iter()
+            .map(|h| mt.terms()[h.term].source.clone())
+            .collect();
+        assert_eq!(hits, vec!["Storage Bus", "Drive"]);
+    }
+
+    #[test]
+    fn case_sensitive_term() {
+        let mut t = Term::new("XE", "XE");
+        t.case_sensitive = true;
+        let mt = m(vec![t]);
+        assert_eq!(mt.find("XE and xe").len(), 1);
+    }
+
+    #[test]
+    fn check_missing_and_forbidden() {
+        let mut t = Term::new("Power Core", "能源核心");
+        t.forbidden = vec!["动力核心".into()];
+        let mt = m(vec![t, Term::new("Terminal", "终端")]);
+        assert!(check(&mt, "Power Core terminal", "能源核心终端").is_empty());
+        let v = check(&mt, "Power Cores", "动力核心");
+        assert_eq!(v.len(), 2);
+        assert!(matches!(v[0], Violation::Forbidden { .. }));
+        assert!(matches!(v[1], Violation::Missing { .. }));
+    }
+
+    #[test]
+    fn inactive_terms_are_ignored() {
+        let mut cand = Term::new("Reactor", "");
+        cand.approved = false;
+        assert!(m(vec![cand]).is_empty());
+    }
+
+    #[test]
+    fn resolve_narrow_layer_wins() {
+        let global = vec![Term::new("Core", "核心"), Term::new("Bus", "总线")];
+        let game = vec![Term::new("core", "堆芯")];
+        let r = resolve(&[global, game]);
+        assert_eq!(r.len(), 2);
+        assert!(r.iter().any(|t| t.target == "堆芯"));
+    }
+
+    #[test]
+    fn extracts_repeated_proper_nouns() {
+        let texts = [
+            "Connect the Logistics Terminal to a Storage Bus.",
+            "The Logistics Terminal shows items. Open the Logistics Terminal",
+            "Insert a Storage Bus here",
+        ];
+        let c = extract_candidates(texts, 2);
+        let names: Vec<_> = c.iter().map(|(s, _)| s.as_str()).collect();
+        assert!(names.contains(&"Logistics Terminal"), "{names:?}");
+        assert!(names.contains(&"Storage Bus"), "{names:?}");
+        assert!(!names.contains(&"The"));
+    }
+}

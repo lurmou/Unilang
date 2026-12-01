@@ -14,6 +14,9 @@ use unilang_profiles::{Discovered, Profile, Rule};
 use unilang_qa::{Finding, Options as QaOptions};
 use unilang_store::{EventRec, Store, StoreError};
 
+pub mod terms;
+pub mod tm;
+
 const ACTOR_IMPORT: &str = "import";
 
 fn read_text(path: &Path) -> Result<String> {
@@ -80,7 +83,12 @@ pub struct FileFindings {
 }
 
 /// 只读检查：直接比对文件，不经过数据库。可挂进 pre-commit / CI。
-pub fn check(profile: &Profile, root: &Path, opts: QaOptions) -> Result<Vec<FileFindings>> {
+pub fn check(
+    profile: &Profile,
+    root: &Path,
+    terms: Option<&unilang_termbase::Matcher>,
+    opts: QaOptions,
+) -> Result<Vec<FileFindings>> {
     let mut out = Vec::new();
     for d in profile.discover(root)? {
         let rule = &profile.rules[d.rule];
@@ -97,6 +105,7 @@ pub fn check(profile: &Profile, root: &Path, opts: QaOptions) -> Result<Vec<File
             &tgt.entries,
             &tgt.duplicates,
             &profile.placeholders,
+            terms,
             opts,
         );
         out.push(FileFindings {
@@ -124,6 +133,8 @@ pub struct ImportReport {
     pub same_as_source: usize,
     /// 文件中的译文与库里已锁定 / 已校对的译文不一致，保留库里的版本。
     pub conflicts: Vec<String>,
+    /// 本次收进 TM 的新条目数。
+    pub tm_added: usize,
 }
 
 fn record(
@@ -196,7 +207,7 @@ pub fn import(
         .or_else(|| root.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| root_str.clone());
 
-    store.with_tx(|s| -> Result<ImportReport> {
+    let mut rep = store.with_tx(|s| -> Result<ImportReport> {
         s.upsert_game(&profile.id, &profile.name)?;
         let mod_id = s.upsert_mod(&profile.id, &mod_name, &root_str)?;
         let mut rep = ImportReport {
@@ -208,7 +219,10 @@ pub fn import(
             import_resource(s, mod_id, d, rule, src, tgt.as_ref(), &mut rep)?;
         }
         Ok(rep)
-    })
+    })?;
+    // 导入的现成译文立即进 TM，供其他 mod / 个人模式复用。
+    rep.tm_added = tm::harvest(store, Some(rep.mod_id))?.inserted;
+    Ok(rep)
 }
 
 fn import_resource(
