@@ -150,6 +150,14 @@ enum Cmd {
         format: String,
         file: PathBuf,
     },
+    /// 启动后台服务（网页界面 + 接口 + 定时维护），只监听本机。Ctrl+C 结束
+    Serve {
+        #[arg(long, default_value_t = unilang_server::DEFAULT_PORT)]
+        port: u16,
+        /// 启动后用浏览器打开界面
+        #[arg(long)]
+        open: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -226,11 +234,7 @@ enum TermCmd {
 }
 
 fn default_db() -> Result<PathBuf> {
-    let dir = dirs::data_dir()
-        .context("找不到系统数据目录，请用 --db 指定")?
-        .join("Unilang");
-    std::fs::create_dir_all(&dir).with_context(|| format!("创建 {}", dir.display()))?;
-    Ok(dir.join("unilang.db"))
+    ops::env::default_db()
 }
 
 fn registry(extra: Option<&Path>) -> Result<Registry> {
@@ -531,6 +535,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let mut store = open_store(cli.db)?;
             run_term(&mut store, &ops::terms::Langs::new(&src, &tgt), cmd)?;
         }
+        Cmd::Serve { port, open } => run_serve(cli.db, cli.engines, cli.profiles, port, open)?,
         Cmd::Roundtrip { format, file } => {
             let kind = unilang_formats::FormatKind::parse_name(&format).expect("clap 已校验");
             let text = std::fs::read_to_string(&file)
@@ -864,7 +869,46 @@ fn print_translate_report(r: &ops::translate::Report) {
 }
 
 fn backup_dir() -> Result<PathBuf> {
-    Ok(default_db()?.with_file_name("backups"))
+    ops::env::backup_dir()
+}
+
+fn run_serve(
+    db: Option<PathBuf>,
+    engines: Option<PathBuf>,
+    profiles: Option<PathBuf>,
+    port: u16,
+    open: bool,
+) -> Result<()> {
+    let data_dir = ops::env::data_dir()?;
+    let cfg = unilang_server::ServeConfig {
+        port,
+        db: db_path(db)?,
+        engines: engines_path(engines)?,
+        data_dir,
+        profiles,
+        scheduler: true,
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(unilang_server::serve(cfg, Some(tx)));
+        if let Ok((addr, _)) = rx.await {
+            let url = format!("http://{addr}/");
+            println!("Unilang 后台服务已启动：{url}");
+            println!("只接受本机访问。Ctrl+C 结束。");
+            if open {
+                #[cfg(windows)]
+                let _ = std::process::Command::new("explorer").arg(&url).spawn();
+                #[cfg(not(windows))]
+                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+            }
+        }
+        server
+            .await
+            .map_err(|e| anyhow::anyhow!("服务线程异常：{e}"))?
+    })
 }
 
 fn open_game(game: &str, game_dir: Option<PathBuf>) -> Result<Box<dyn unilang_games::Game>> {

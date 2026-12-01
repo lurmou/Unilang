@@ -45,6 +45,14 @@ $u = ".\target\release\unilang.exe"
 
 密钥不会写进配置文件。某个引擎本月额度用完会自动换下一个。
 
+## 后台服务
+
+```powershell
+& $u serve --open             # 启动服务并打开网页界面（只接受本机访问）；Ctrl+C 结束
+```
+
+服务会按 `%APPDATA%\Unilang\settings.toml` 定时维护（默认 30 分钟一次）。完整界面开发中，方案见 `docs/mockups/m4-ui.html`。
+
 ## 自动维护
 
 ```powershell

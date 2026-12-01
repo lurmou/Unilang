@@ -196,6 +196,9 @@ CREATE TABLE mod_publish (
 mod tracking;
 pub use tracking::{ModSource, ModVersion};
 
+mod browse;
+pub use browse::{UnitFilter, UnitPage, UnitView};
+
 mod usage;
 pub use usage::Usage;
 
@@ -273,6 +276,8 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // 后台服务与 CLI 可能同时写库：等锁最多 5 秒，而不是立刻报 SQLITE_BUSY。
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let mut s = Store { conn };
         s.migrate()?;
         Ok(s)

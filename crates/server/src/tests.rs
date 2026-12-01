@@ -1,0 +1,297 @@
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::*;
+
+struct T {
+    _dir: tempfile::TempDir,
+    base: String,
+    token: String,
+    http: reqwest::Client,
+    mod_root: std::path::PathBuf,
+}
+
+fn write(p: &Path, s: &str) {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, s).unwrap();
+}
+
+async fn start() -> T {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let mod_root = dir.path().join("Mod");
+    write(
+        &mod_root.join("Texts/English.xml"),
+        "<infotexts language=\"English\">\n  <a.one>Power Core</a.one>\n  <a.two>Hello [name]</a.two>\n</infotexts>\n",
+    );
+    let cfg = ServeConfig {
+        port: 0,
+        db: data.join("t.db"),
+        engines: data.join("engines.toml"),
+        data_dir: data,
+        profiles: None,
+        scheduler: false,
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move { serve(cfg, Some(tx)).await.unwrap() });
+    let (addr, token) = rx.await.unwrap();
+    T {
+        _dir: dir,
+        base: format!("http://{addr}"),
+        token,
+        http: reqwest::Client::new(),
+        mod_root,
+    }
+}
+
+impl T {
+    async fn get(&self, path: &str) -> (u16, Value) {
+        let r = self
+            .http
+            .get(format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+    async fn send(&self, method: reqwest::Method, path: &str, body: Value) -> (u16, Value) {
+        let r = self
+            .http
+            .request(method, format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+    async fn wait_job(&self, id: u64) -> Value {
+        for _ in 0..200 {
+            let (_, j) = self.get(&format!("/api/jobs/{id}")).await;
+            if j["state"] == "done" || j["state"] == "failed" {
+                return j;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("任务 {id} 没有结束");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn security_boundary() {
+    let t = start().await;
+    // 健康检查不要令牌。
+    let r = t
+        .http
+        .get(format!("{}/api/health", t.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    // 其他接口没有令牌 → 401；令牌错 → 401。
+    assert_eq!(
+        t.http
+            .get(format!("{}/api/overview", t.base))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let bad = t
+        .http
+        .get(format!("{}/api/overview", t.base))
+        .bearer_auth("x".repeat(64))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 401);
+    // Host 头不是本机 → 403（防 DNS 重绑定）。
+    let rebind = t
+        .http
+        .get(format!("{}/api/health", t.base))
+        .header("Host", "evil.example:47821")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rebind.status(), 403);
+    // 跨站 Origin → 403，即使带了令牌。
+    let cross = t
+        .http
+        .get(format!("{}/api/overview", t.base))
+        .bearer_auth(&t.token)
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross.status(), 403);
+    // 令牌只发给同源页面。
+    assert_eq!(
+        t.http
+            .get(format!("{}/api/session", t.base))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let s: Value = t
+        .http
+        .get(format!("{}/api/session", t.base))
+        .header("Sec-Fetch-Site", "same-origin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s["token"], t.token);
+    // 首页带安全头。
+    let page = t.http.get(format!("{}/", t.base)).send().await.unwrap();
+    assert!(page.headers().get("content-security-policy").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn import_browse_edit_and_terms() {
+    let t = start().await;
+    let (code, job) = t
+        .send(reqwest::Method::POST, "/api/jobs", json!({ "kind": "import", "game": "barotrauma", "root": t.mod_root.display().to_string() }))
+        .await;
+    assert_eq!(code, 200, "{job}");
+    let done = t.wait_job(job["id"].as_u64().unwrap()).await;
+    assert_eq!(done["state"], "done", "{done}");
+
+    let (_, ov) = t.get("/api/overview").await;
+    assert_eq!(ov["mods"].as_array().unwrap().len(), 1);
+    let mod_id = ov["mods"][0]["id"].as_i64().unwrap();
+    assert_eq!(ov["mods"][0]["status"], "new");
+
+    let (_, page) = t
+        .get(&format!(
+            "/api/mods/{mod_id}/units?state=untranslated&limit=10"
+        ))
+        .await;
+    assert_eq!(page["total"], 2);
+    let uid = page["items"][1]["id"].as_i64().unwrap();
+    let (_, q) = t.get(&format!("/api/mods/{mod_id}/units?q=hello")).await;
+    assert_eq!(q["total"], 1);
+    let (code, _) = t.get(&format!("/api/mods/{mod_id}/units?state=nope")).await;
+    assert_eq!(code, 400);
+
+    // 改译文：丢了占位符照样保存，但返回问题。
+    let (code, e) = t
+        .send(
+            reqwest::Method::PUT,
+            &format!("/api/units/{uid}"),
+            json!({ "text": "你好" }),
+        )
+        .await;
+    assert_eq!(code, 200, "{e}");
+    assert_eq!(e["unit"]["state"], "translated");
+    assert_eq!(e["unit"]["locked"], true);
+    assert_eq!(e["qa"][0]["kind"], "placeholder");
+    let (_, e) = t
+        .send(
+            reqwest::Method::PUT,
+            &format!("/api/units/{uid}"),
+            json!({ "text": "你好 [name]" }),
+        )
+        .await;
+    assert!(e["qa"].as_array().unwrap().is_empty());
+    let (code, _) = t
+        .send(
+            reqwest::Method::POST,
+            &format!("/api/units/{uid}/finalize"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 400, "没校对不能定稿");
+    let (_, r) = t
+        .send(
+            reqwest::Method::POST,
+            &format!("/api/units/{uid}/review"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(r["unit"]["state"], "reviewed");
+
+    // 术语：加一条后，详情里能看到命中。
+    let (code, _) = t
+        .send(reqwest::Method::POST, "/api/terms", json!({ "scope": "game:barotrauma", "source": "Power Core", "target": "能源核心", "forbidden": ["动力核心"] }))
+        .await;
+    assert_eq!(code, 200);
+    let other = page["items"][0]["id"].as_i64().unwrap();
+    let (_, d) = t.get(&format!("/api/units/{other}")).await;
+    assert_eq!(d["terms"][0]["target"], "能源核心");
+    assert_eq!(d["history"].as_array().unwrap()[0]["kind"], "unit_added");
+    let (_, list) = t.get("/api/terms?scope=game:barotrauma").await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    let (code, _) = t.get("/api/terms?scope=bad").await;
+    assert_eq!(code, 400);
+
+    // 状态与设置。
+    let (_, ov) = t.get("/api/overview").await;
+    assert_eq!(ov["mods"][0]["percent"], 50.0);
+    let (code, s) = t
+        .send(
+            reqwest::Method::PUT,
+            "/api/settings",
+            json!({ "maintain_every_min": 0, "remote": false, "auto_play": [] }),
+        )
+        .await;
+    assert_eq!((code, s["maintain_every_min"].as_u64()), (200, Some(0)));
+    let (code, _) = t
+        .send(
+            reqwest::Method::PUT,
+            "/api/settings",
+            json!({ "maintain_every_min": 5, "auto_play": ["kenshi"] }),
+        )
+        .await;
+    assert_eq!(code, 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_job_reports_error_and_events_stream() {
+    let t = start().await;
+    let mut es = t
+        .http
+        .get(format!("{}/api/events?token={}", t.base, t.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(es.status(), 200);
+    let (_, job) = t
+        .send(
+            reqwest::Method::POST,
+            "/api/jobs",
+            json!({ "kind": "translate", "mod_id": 999 }),
+        )
+        .await;
+    let done = t.wait_job(job["id"].as_u64().unwrap()).await;
+    assert_eq!(done["state"], "failed");
+    assert!(done["summary"].as_str().unwrap().contains("999"));
+    // 事件流至少推送了这个任务的状态变化。
+    let mut got = String::new();
+    while !got.contains("\"failed\"") {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), es.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        got.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(got.contains("\"type\":\"job\""));
+    // 未知游戏在提交时就拒绝。
+    let (code, _) = t
+        .send(
+            reqwest::Method::POST,
+            "/api/jobs",
+            json!({ "kind": "play_sync", "game": "nope" }),
+        )
+        .await;
+    assert_eq!(code, 400);
+}

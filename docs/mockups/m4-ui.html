@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Unilang 界面方案（M4）</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --panel2: #f0f2f5; --text: #1d2129; --muted: #6b7280;
+    --border: #e3e6ea; --accent: #3b6ef5; --accent-bg: #e8efff; --ok: #1f9d55; --ok-bg: #e3f6ea;
+    --warn: #c27c0e; --warn-bg: #fdf1dc; --danger: #d14343; --danger-bg: #fde8e8; --info: #6d5bd0; --info-bg: #eeeafd;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #15171b; --panel: #1d2026; --panel2: #23272e; --text: #e6e8eb; --muted: #9aa1ab;
+      --border: #2e333b; --accent: #6f95ff; --accent-bg: #23304f; --ok: #4cc283; --ok-bg: #1d3328;
+      --warn: #e2a640; --warn-bg: #3a2f1b; --danger: #f07171; --danger-bg: #3d2222; --info: #a497f0; --info-bg: #2c2845;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.5 system-ui, "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); }
+  header.top { display: flex; gap: 8px; align-items: center; padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--panel); position: sticky; top: 0; z-index: 5; }
+  header.top h1 { font-size: 15px; margin: 0 16px 0 0; }
+  .tab { border: 1px solid var(--border); background: var(--panel2); color: var(--text); padding: 6px 14px; border-radius: 6px; cursor: pointer; font: inherit; }
+  .tab[aria-selected="true"] { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .note { color: var(--muted); margin-left: auto; }
+  section.opt { display: none; padding: 16px 20px 28px; }
+  section.opt.on { display: block; }
+  .desc { max-width: 980px; margin: 0 0 12px; color: var(--muted); }
+  .desc b { color: var(--text); }
+  .frame { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--panel); height: 640px; display: flex; flex-direction: column; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+  .titlebar { height: 34px; display: flex; align-items: center; gap: 10px; padding: 0 12px; border-bottom: 1px solid var(--border); background: var(--panel2); font-weight: 600; }
+  .titlebar .sp { flex: 1; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 12px; font-weight: 500; white-space: nowrap; }
+  .p-new { background: var(--panel2); color: var(--muted); }
+  .p-prog { background: var(--accent-bg); color: var(--accent); }
+  .p-rev { background: var(--info-bg); color: var(--info); }
+  .p-upd { background: var(--warn-bg); color: var(--warn); }
+  .p-pub { background: var(--ok-bg); color: var(--ok); }
+  .p-del { background: var(--danger-bg); color: var(--danger); }
+  .bar { height: 6px; background: var(--panel2); border-radius: 99px; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: var(--accent); }
+  .muted { color: var(--muted); }
+  .btn { border: 1px solid var(--border); background: var(--panel); color: var(--text); padding: 4px 10px; border-radius: 6px; font: inherit; cursor: default; }
+  .btn.pri { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .kbd { font: 11px ui-monospace, Consolas, monospace; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; color: var(--muted); }
+  .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .ph { background: var(--warn-bg); color: var(--warn); border-radius: 3px; padding: 0 3px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .term { border-bottom: 2px dotted var(--info); }
+  input.search, textarea { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; width: 100%; }
+  textarea { min-height: 70px; resize: none; }
+  .row { display: flex; gap: 8px; align-items: center; }
+
+  /* 方案 A：三栏工作台 */
+  .a-body { flex: 1; display: grid; grid-template-columns: 52px 250px 1fr 360px; min-height: 0; }
+  .rail { border-right: 1px solid var(--border); display: flex; flex-direction: column; align-items: center; padding: 8px 0; gap: 6px; background: var(--panel2); }
+  .rail span { width: 36px; height: 36px; border-radius: 8px; display: grid; place-items: center; color: var(--muted); font-size: 12px; }
+  .rail span.on { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
+  .a-mods { border-right: 1px solid var(--border); overflow: auto; }
+  .a-mod { padding: 9px 12px; border-bottom: 1px solid var(--border); }
+  .a-mod.on { background: var(--accent-bg); }
+  .a-mod .n { font-weight: 600; display: flex; justify-content: space-between; gap: 6px; }
+  .a-list { display: flex; flex-direction: column; min-width: 0; border-right: 1px solid var(--border); }
+  .a-filters { padding: 8px 10px; border-bottom: 1px solid var(--border); display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .chip { padding: 2px 9px; border-radius: 99px; border: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+  .chip.on { border-color: var(--accent); color: var(--accent); background: var(--accent-bg); }
+  table.units { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  table.units td { padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; overflow: hidden; text-overflow: ellipsis; }
+  table.units tr.on td { background: var(--accent-bg); }
+  table.units td.k { width: 24%; color: var(--muted); }
+  table.units td.s { width: 8px; padding: 0; }
+  .st { display: block; width: 4px; height: 100%; min-height: 30px; }
+  .a-detail { overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+  .box { border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+  .box h4 { margin: 0 0 6px; font-size: 12px; color: var(--muted); font-weight: 600; }
+  .tm { display: flex; gap: 8px; padding: 4px 0; border-top: 1px dashed var(--border); }
+  .tm:first-of-type { border-top: 0; }
+  .score { min-width: 38px; text-align: right; font-weight: 600; color: var(--ok); }
+  .statusbar { height: 26px; border-top: 1px solid var(--border); display: flex; align-items: center; gap: 16px; padding: 0 12px; color: var(--muted); font-size: 12px; background: var(--panel2); }
+
+  /* 方案 B：看板 */
+  .b-body { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  .b-strip { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; padding: 12px; border-bottom: 1px solid var(--border); }
+  .stat { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+  .stat .v { font-size: 22px; font-weight: 700; }
+  .b-cols { flex: 1; display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; padding: 12px; overflow: auto; background: var(--bg); }
+  .col { background: var(--panel2); border-radius: 8px; padding: 8px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  .col h3 { margin: 0; font-size: 12px; display: flex; justify-content: space-between; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 9px; display: flex; flex-direction: column; gap: 6px; }
+  .card .n { font-weight: 600; }
+  .card .acts { display: flex; gap: 6px; }
+
+  /* 方案 C：导航 + 页面 */
+  .c-body { flex: 1; display: grid; grid-template-columns: 180px 1fr; min-height: 0; }
+  .nav { border-right: 1px solid var(--border); padding: 10px 8px; display: flex; flex-direction: column; gap: 2px; background: var(--panel2); }
+  .nav a { padding: 7px 10px; border-radius: 6px; color: var(--text); text-decoration: none; display: flex; justify-content: space-between; }
+  .nav a.on { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
+  .nav .grp { color: var(--muted); font-size: 11px; margin: 10px 10px 2px; }
+  .c-main { overflow: auto; padding: 14px 18px; }
+  .c-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .c-head h2 { margin: 0; font-size: 16px; }
+  .c-row { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 6px; background: var(--panel); }
+  .c-row .line { display: grid; grid-template-columns: 22% 1fr 1fr 90px; gap: 12px; padding: 8px 12px; align-items: start; }
+  .c-row.open { border-color: var(--accent); }
+  .c-row .exp { border-top: 1px solid var(--border); padding: 10px 12px; display: grid; grid-template-columns: 1fr 300px; gap: 12px; }
+</style>
+</head>
+<body>
+<header class="top">
+  <h1>Unilang 界面方案</h1>
+  <button class="tab" aria-selected="true" data-t="a">方案 A · 三栏工作台</button>
+  <button class="tab" aria-selected="false" data-t="b">方案 B · 状态看板</button>
+  <button class="tab" aria-selected="false" data-t="c">方案 C · 导航分页</button>
+  <span class="note">示意数据取自 XenoEnergistics / Baroverhaul；自动跟随系统浅色 / 深色</span>
+</header>
+
+<!-- ───────── 方案 A ───────── -->
+<section class="opt on" id="a">
+  <p class="desc"><b>编辑优先。</b>左边 mod 列表，中间条目表，右边详情（原文、译文编辑框、TM 候选、术语、历史）。键盘操作：↑↓ 换条，Ctrl+Enter 保存并到下一条。其他功能（个人模式、术语库、引擎、任务、设置）放在最左边的图标栏。和 OmegaT、memoQ 这类 CAT 工具的习惯一致，大量审校时最快。</p>
+  <div class="frame">
+    <div class="titlebar">Unilang <span class="muted" style="font-weight:400">· Barotrauma / XenoEnergistics</span><span class="sp"></span><span class="pill p-upd">维护：1 个 mod 有更新</span><span class="pill p-prog">任务：机翻 中 12/40</span></div>
+    <div class="a-body">
+      <nav class="rail"><span class="on">编辑</span><span>个人</span><span>术语</span><span>TM</span><span>引擎</span><span>任务</span><span>设置</span></nav>
+      <div class="a-mods">
+        <div style="padding:8px"><input class="search" placeholder="搜索 mod…"></div>
+        <div class="a-mod on"><div class="n">XenoEnergistics <span class="pill p-rev">待校对</span></div><div class="bar"><i style="width:100%"></i></div><div class="muted">514 条 · 草稿 40 · 有疑问 3</div></div>
+        <div class="a-mod"><div class="n">Baroverhaul <span class="pill p-upd">有更新</span></div><div class="bar"><i style="width:99%"></i></div><div class="muted">1939 条 · 需复核 12</div></div>
+        <div class="a-mod"><div class="n">BEEP 界面 <span class="pill p-prog">翻译中</span></div><div class="bar"><i style="width:98%"></i></div><div class="muted">402 条 · 未翻译 5</div></div>
+        <div class="a-mod"><div class="n">AE2 语言包 <span class="pill p-pub">已发布</span></div><div class="bar"><i style="width:100%"></i></div><div class="muted">3120 条</div></div>
+      </div>
+      <div class="a-list">
+        <div class="a-filters">
+          <span class="chip">全部 514</span><span class="chip on">草稿 40</span><span class="chip">需复核 0</span><span class="chip">有疑问 3</span><span class="chip">未翻译 0</span>
+          <div style="flex:1;min-width:120px"><input class="search" placeholder="搜原文 / 译文 / key"></div>
+        </div>
+        <div style="overflow:auto;flex:1">
+          <table class="units">
+            <tr><td class="s"><i class="st" style="background:var(--info)"></i></td><td class="k mono">entityname.xe_controller_1</td><td>XE Logistics Controller</td><td>XE 物流控制器</td></tr>
+            <tr class="on"><td class="s"><i class="st" style="background:var(--warn)"></i></td><td class="k mono">xe.ui.crafthint</td><td>Select a recipe or item on the left to queue; monitor machines &amp; jobs on the right</td><td>在左侧选择配方或物品下单；右侧监控机器</td></tr>
+            <tr><td class="s"><i class="st" style="background:var(--info)"></i></td><td class="k mono">xe.tab.network</td><td>Drives &amp; Buses</td><td>驱动器与总线</td></tr>
+            <tr><td class="s"><i class="st" style="background:var(--danger)"></i></td><td class="k mono">xe.msg.power_low</td><td>Power Core output below <span class="ph">[value]</span>%</td><td>动力核心输出低于 <span class="ph">[value]</span>%</td></tr>
+            <tr><td class="s"><i class="st" style="background:var(--info)"></i></td><td class="k mono">entityname.xe_terminal</td><td>XE Logistics Terminal</td><td>XE 物流终端</td></tr>
+            <tr><td class="s"><i class="st" style="background:var(--info)"></i></td><td class="k mono">xe.craft.tag.assembler</td><td>[ASM]</td><td>[组装]</td></tr>
+          </table>
+        </div>
+      </div>
+      <div class="a-detail">
+        <div class="box"><h4>原文 <span class="mono muted">xe.ui.crafthint</span></h4>Select a recipe or item on the left to queue; monitor machines &amp; jobs on the right</div>
+        <div class="box"><h4>译文 <span class="pill p-rev">草稿 · deepl → deepseek</span></h4>
+          <textarea>在左侧选择配方或物品加入队列；在右侧监控机器与任务</textarea>
+          <div class="row" style="margin-top:8px"><button class="btn pri">保存 <span class="kbd">Ctrl+↵</span></button><button class="btn">校对通过</button><button class="btn">标疑问</button><span class="sp" style="flex:1"></span><span class="muted">✓ 占位符 · ✓ 术语</span></div>
+        </div>
+        <div class="box"><h4>TM 候选</h4>
+          <div class="tm"><span class="score">88%</span><div>Select a recipe or item on the left to queue; monitor machines & jobs on the right<br><b>选择左侧配方或库存物品下单，右侧可实时监控设备并取消队列</b> <span class="muted">· 已翻译 · XenoEnergistics</span></div></div>
+          <div class="tm"><span class="score" style="color:var(--warn)">71%</span><div>Select an item on the left<br><b>在左侧选择一个物品</b> <span class="muted">· 定稿 · Baroverhaul</span></div></div>
+        </div>
+        <div class="box"><h4>术语</h4><span class="term">recipe</span> → 配方　　<span class="term">queue</span> → 队列 <span class="muted">（禁用：排队）</span></div>
+        <div class="box"><h4>历史</h4><div class="muted">12-01 14:02 llm_fill · deepseek<br>12-01 14:01 mt_fill · deepl<br>11-30 09:12 unit_added</div></div>
+      </div>
+    </div>
+    <div class="statusbar"><span>TM 2,441 条</span><span>术语 38 条</span><span>微软 182k / 2M</span><span>DeepSeek 已用 31k</span><span style="margin-left:auto">后台服务 127.0.0.1:47821</span></div>
+  </div>
+</section>
+
+<!-- ───────── 方案 B ───────── -->
+<section class="opt" id="b">
+  <p class="desc"><b>维护优先。</b>首页是看板：每个 mod 一张卡，按状态排成列（有更新 / 翻译中 / 待校对 / 已发布 / 已删除）。卡片上直接有「机翻」「打包」「审校」按钮。点「审校」进入全屏编辑器（布局同方案 A 的中右两栏）。适合 mod 多、主要靠自动流程、人工只看异常的用法。</p>
+  <div class="frame">
+    <div class="titlebar">Unilang<span class="sp"></span><button class="btn">立即检查更新</button><button class="btn pri">更新个人汉化包</button></div>
+    <div class="b-body">
+      <div class="b-strip">
+        <div class="stat"><div class="muted">收录 mod</div><div class="v">7</div></div>
+        <div class="stat"><div class="muted">待人工处理</div><div class="v" style="color:var(--warn)">55</div><div class="muted">需复核 12 · 有疑问 3 · 草稿 40</div></div>
+        <div class="stat"><div class="muted">本月机翻用量</div><div class="v">213k</div><div class="muted">微软 182k / 2M · DeepSeek 31k</div></div>
+        <div class="stat"><div class="muted">个人汉化包 · Barotrauma</div><div class="v" style="color:var(--ok)">已安装</div><div class="muted">2 个 mod · 514 条 · 10 分钟前</div></div>
+      </div>
+      <div class="b-cols">
+        <div class="col"><h3>有更新 <span class="muted">1</span></h3>
+          <div class="card"><div class="n">Baroverhaul</div><div class="muted">创意工坊 3279470465 · 12-01 更新</div><div class="muted">+4 条 · 改 12 条 · 删 1 条</div><div class="acts"><button class="btn pri">机翻</button><button class="btn">审校</button></div></div>
+        </div>
+        <div class="col"><h3>翻译中 <span class="muted">1</span></h3>
+          <div class="card"><div class="n">BEEP 界面</div><div class="bar"><i style="width:98%"></i></div><div class="muted">未翻译 5 / 402</div><div class="acts"><button class="btn pri">机翻</button><button class="btn">审校</button></div></div>
+        </div>
+        <div class="col"><h3>待校对 <span class="muted">2</span></h3>
+          <div class="card"><div class="n">XenoEnergistics</div><div class="bar"><i style="width:100%"></i></div><div class="muted">草稿 40 · 有疑问 3</div><div class="acts"><button class="btn pri">审校</button><button class="btn">导出</button></div></div>
+          <div class="card"><div class="n">Zedema 合集</div><div class="bar"><i style="width:100%"></i></div><div class="muted">草稿 210</div><div class="acts"><button class="btn pri">审校</button></div></div>
+        </div>
+        <div class="col"><h3>已发布 <span class="muted">2</span></h3>
+          <div class="card"><div class="n">AE2 语言包</div><div class="muted">3120 条 · 11-28 导出</div></div>
+          <div class="card"><div class="n">Better Dive Suits</div><div class="muted">88 条 · 个人汉化包</div></div>
+        </div>
+        <div class="col"><h3>已删除 <span class="muted">1</span></h3>
+          <div class="card"><div class="n">Old Weapons Pack</div><div class="muted">创意工坊上已找不到 · 译文保留在 TM</div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ───────── 方案 C ───────── -->
+<section class="opt" id="c">
+  <p class="desc"><b>功能分页。</b>左边一列文字导航：总览、Mod、个人模式、术语库、翻译记忆、引擎、任务、设置。每页是普通的列表或表单，第一次用最容易看懂。编辑在 Mod 页里：每条一行，点开就地展开编辑框和 TM / 术语。比方案 A 好学，但连续审校几百条时要多点一下。</p>
+  <div class="frame">
+    <div class="titlebar">Unilang<span class="sp"></span><span class="muted" style="font-weight:400">后台服务运行中</span></div>
+    <div class="c-body">
+      <nav class="nav">
+        <a>总览</a><a class="on">Mod <span>7</span></a><a>个人模式</a>
+        <div class="grp">资料</div><a>术语库 <span>38</span></a><a>翻译记忆</a>
+        <div class="grp">系统</div><a>引擎</a><a>任务 <span>1</span></a><a>设置</a>
+      </nav>
+      <div class="c-main">
+        <div class="c-head"><h2>XenoEnergistics</h2><span class="pill p-rev">待校对</span><span class="muted">514 条 · 草稿 40 · 有疑问 3</span><span style="flex:1"></span><button class="btn">机翻剩余</button><button class="btn">导出</button></div>
+        <div class="row" style="margin-bottom:10px"><span class="chip">全部</span><span class="chip on">草稿</span><span class="chip">有疑问</span><span class="chip">未翻译</span><div style="flex:1"><input class="search" placeholder="搜原文 / 译文 / key"></div></div>
+        <div class="c-row"><div class="line"><span class="mono muted">entityname.xe_controller_1</span><span>XE Logistics Controller</span><span>XE 物流控制器</span><span class="pill p-rev">草稿</span></div></div>
+        <div class="c-row open"><div class="line"><span class="mono muted">xe.ui.crafthint</span><span>Select a recipe or item on the left to queue; monitor machines &amp; jobs on the right</span><span>在左侧选择配方或物品下单；右侧监控机器</span><span class="pill p-rev">草稿</span></div>
+          <div class="exp"><div><textarea>在左侧选择配方或物品加入队列；在右侧监控机器与任务</textarea><div class="row" style="margin-top:8px"><button class="btn pri">保存</button><button class="btn">校对通过</button><button class="btn">标疑问</button><span class="muted" style="margin-left:auto">✓ 占位符 · ✓ 术语</span></div></div>
+          <div class="box"><h4>TM 88%</h4>选择左侧配方或库存物品下单，右侧可实时监控设备并取消队列<h4 style="margin-top:8px">术语</h4><span class="term">recipe</span> → 配方 · <span class="term">queue</span> → 队列</div></div>
+        </div>
+        <div class="c-row"><div class="line"><span class="mono muted">xe.msg.power_low</span><span>Power Core output below <span class="ph">[value]</span>%</span><span>动力核心输出低于 <span class="ph">[value]</span>%</span><span class="pill p-del">有疑问</span></div></div>
+        <div class="c-row"><div class="line"><span class="mono muted">xe.tab.network</span><span>Drives &amp; Buses</span><span>驱动器与总线</span><span class="pill p-rev">草稿</span></div></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  for (const b of document.querySelectorAll('.tab')) {
+    b.addEventListener('click', () => {
+      for (const x of document.querySelectorAll('.tab')) x.setAttribute('aria-selected', x === b ? 'true' : 'false');
+      for (const s of document.querySelectorAll('.opt')) s.classList.toggle('on', s.id === b.dataset.t);
+    });
+  }
+</script>
+</body>
+</html>

@@ -1,0 +1,683 @@
+//! HTTP 接口。所有响应都是 JSON；错误统一为 `{"error": "..."}`。
+
+use std::convert::Infallible;
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::Stream;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::BroadcastStream;
+use unilang_core::{ModStatus, State as UState, StateCounts};
+use unilang_store::{Store, UnitFilter, UnitView};
+
+use crate::jobs::JobKind;
+use crate::{AppState, Settings};
+
+type S = State<Arc<AppState>>;
+
+pub(crate) struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        ApiError(StatusCode::BAD_REQUEST, format!("{e:#}"))
+    }
+}
+
+impl From<unilang_store::StoreError> for ApiError {
+    fn from(e: unilang_store::StoreError) -> Self {
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    }
+}
+
+fn not_found(what: &str) -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, format!("没有这个{what}"))
+}
+
+type R<T> = Result<Json<T>, ApiError>;
+
+/// 在阻塞线程里用读连接做一件事。
+async fn db<T: Send + 'static>(
+    st: &Arc<AppState>,
+    f: impl FnOnce(&mut Store, &AppState) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let st = st.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut store = st
+            .db
+            .lock()
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into()))?;
+        f(&mut store, &st)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
+
+// ───────────────────────────── 安全边界 ─────────────────────────────
+
+fn host_ok(headers: &HeaderMap, port: u16) -> bool {
+    let Some(h) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}")
+}
+
+fn origin_ok(headers: &HeaderMap, port: u16) -> bool {
+    match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        None => true,
+        Some(o) => {
+            o == format!("http://127.0.0.1:{port}") || o == format!("http://localhost:{port}")
+        }
+    }
+}
+
+fn token_ok(req: &Request, token: &str) -> bool {
+    let bearer = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    if bearer.is_some_and(|b| constant_eq(b, token)) {
+        return true;
+    }
+    // EventSource 不能带请求头：只有事件流允许用查询参数传令牌。
+    req.uri().path() == "/api/events"
+        && req
+            .uri()
+            .query()
+            .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")))
+            .is_some_and(|t| constant_eq(t, token))
+}
+
+fn constant_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+async fn guard(State(st): S, req: Request, next: Next) -> Response {
+    if !host_ok(req.headers(), st.port) {
+        return ApiError(
+            StatusCode::FORBIDDEN,
+            "只接受 127.0.0.1 / localhost 访问".into(),
+        )
+        .into_response();
+    }
+    if !origin_ok(req.headers(), st.port) {
+        return ApiError(StatusCode::FORBIDDEN, "跨站请求被拒绝".into()).into_response();
+    }
+    let path = req.uri().path();
+    if path == "/api/health" {
+        return next.run(req).await;
+    }
+    if path == "/api/session" {
+        // 只给同源页面：浏览器对同源请求带 `Sec-Fetch-Site: same-origin`。
+        let same = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            == Some("same-origin");
+        if !same {
+            return ApiError(
+                StatusCode::FORBIDDEN,
+                "令牌只发给本服务自己的页面；本机工具请读 server.json".into(),
+            )
+            .into_response();
+        }
+        return next.run(req).await;
+    }
+    if !token_ok(&req, &st.token) {
+        return ApiError(StatusCode::UNAUTHORIZED, "缺少或错误的令牌".into()).into_response();
+    }
+    next.run(req).await
+}
+
+pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/api/session", get(session))
+        .route("/api/overview", get(overview))
+        .route("/api/mods/{id}", get(mod_detail))
+        .route("/api/mods/{id}/units", get(units))
+        .route("/api/units/{id}", get(unit_detail).put(unit_edit))
+        .route("/api/units/{id}/review", post(unit_review))
+        .route("/api/units/{id}/finalize", post(unit_finalize))
+        .route("/api/units/{id}/doubt", post(unit_doubt))
+        .route("/api/terms", get(terms_list).post(terms_put))
+        .route("/api/terms/{id}", axum::routing::delete(terms_delete))
+        .route("/api/terms/{id}/approve", post(terms_approve))
+        .route("/api/tm/search", get(tm_search))
+        .route("/api/jobs", get(jobs_list).post(jobs_submit))
+        .route("/api/jobs/{id}", get(job_get))
+        .route("/api/events", get(events))
+        .route("/api/games", get(games))
+        .route("/api/games/{id}/mods", get(game_mods))
+        .route("/api/engines", get(engines))
+        .route("/api/settings", get(settings_get).put(settings_put))
+        .route_layer(middleware::from_fn_with_state(st, guard))
+        .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "没有这个接口".into()) })
+}
+
+// ───────────────────────────── 基础 ─────────────────────────────
+
+async fn health() -> Json<Value> {
+    Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
+}
+
+async fn session(State(st): S) -> Json<Value> {
+    Json(json!({ "token": st.token }))
+}
+
+#[derive(Serialize)]
+struct ModRowDto {
+    id: i64,
+    game_id: String,
+    name: String,
+    root: String,
+    counts: StateCounts,
+    status: ModStatus,
+    percent: f64,
+    workshop_id: Option<u64>,
+    title: Option<String>,
+    remote_time_updated: Option<i64>,
+    last_checked: Option<i64>,
+}
+
+fn mod_rows(store: &Store) -> Result<Vec<ModRowDto>, ApiError> {
+    let mut out = Vec::new();
+    for m in unilang_ops::status(store)? {
+        let src = store.mod_source(m.id)?;
+        let active = m.counts.active().max(1) as f64;
+        // 草稿也算「有译文」：进度条反映可用程度，状态字段反映审校程度。
+        let with_text = (m.counts.active() - m.counts.untranslated) as f64;
+        out.push(ModRowDto {
+            id: m.id,
+            game_id: m.game_id,
+            name: m.name,
+            root: m.root,
+            percent: (with_text * 1000.0 / active).round() / 10.0,
+            counts: m.counts,
+            status: m.status,
+            workshop_id: src.as_ref().and_then(|s| s.workshop_id),
+            title: src.as_ref().and_then(|s| s.title.clone()),
+            remote_time_updated: src.as_ref().and_then(|s| s.remote_time_updated),
+            last_checked: src.as_ref().and_then(|s| s.last_checked),
+        });
+    }
+    Ok(out)
+}
+
+async fn overview(State(st): S) -> R<Value> {
+    let v = db(&st, |s, app| {
+        let mods = mod_rows(s)?;
+        let jobs = app.runner.jobs.lock().expect("任务表锁").all();
+        let running = jobs
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.state,
+                    crate::jobs::JobState::Queued | crate::jobs::JobState::Running
+                )
+            })
+            .count();
+        let games: Vec<Value> = app
+            .reg
+            .all()
+            .map(|p| json!({ "id": p.id, "name": p.name }))
+            .collect();
+        Ok(json!({
+            "mods": mods,
+            "tm_count": s.tm_count()?,
+            "jobs_active": running,
+            "recent_jobs": jobs.iter().rev().take(10).collect::<Vec<_>>(),
+            "games": games,
+        }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+// ───────────────────────────── mod 与条目 ─────────────────────────────
+
+async fn mod_detail(State(st): S, Path(id): Path<i64>) -> R<Value> {
+    let v = db(&st, move |s, _| {
+        let m = s.get_mod(id)?.ok_or_else(|| not_found("mod"))?;
+        let row = mod_rows(s)?.into_iter().find(|r| r.id == id);
+        let resources: Vec<Value> = s
+            .resources(id)?
+            .into_iter()
+            .map(|r| json!({ "id": r.id, "source": r.source_path, "target": r.target_path, "format": r.format, "target_lang": r.target_lang }))
+            .collect();
+        let versions: Vec<Value> = s
+            .mod_versions(id)?
+            .into_iter()
+            .rev()
+            .take(20)
+            .map(|v| json!({ "id": v.id, "detected_at": v.detected_at, "time_updated": v.time_updated, "added": v.added, "changed": v.changed, "removed": v.removed }))
+            .collect();
+        Ok(json!({ "mod": { "id": m.id, "game_id": m.game_id, "name": m.name, "root": m.root }, "summary": row, "resources": resources, "versions": versions }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+#[derive(Serialize)]
+struct UnitDto {
+    id: i64,
+    resource: String,
+    key: String,
+    source: String,
+    text: Option<String>,
+    state: UState,
+    locked: bool,
+    doubt: bool,
+    origin: Option<String>,
+    updated_at: Option<i64>,
+}
+
+impl From<UnitView> for UnitDto {
+    fn from(v: UnitView) -> Self {
+        UnitDto {
+            id: v.unit_id,
+            resource: v.resource,
+            key: v.key,
+            source: v.source,
+            text: v.text,
+            state: v.status.state,
+            locked: v.status.locked,
+            doubt: v.status.doubt,
+            origin: v.origin,
+            updated_at: v.updated_at,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct UnitsQuery {
+    /// 逗号分隔的状态。
+    state: Option<String>,
+    q: Option<String>,
+    doubt: Option<bool>,
+    resource: Option<i64>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+async fn units(State(st): S, Path(id): Path<i64>, Query(q): Query<UnitsQuery>) -> R<Value> {
+    let v =
+        db(&st, move |s, _| {
+            let mut states = Vec::new();
+            for part in q
+                .state
+                .as_deref()
+                .unwrap_or("")
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                states.push(UState::parse(part).ok_or_else(|| {
+                    ApiError(StatusCode::BAD_REQUEST, format!("未知状态 `{part}`"))
+                })?);
+            }
+            let f = UnitFilter {
+                states,
+                doubt_only: q.doubt.unwrap_or(false),
+                query: q.q,
+                resource_id: q.resource,
+                offset: q.offset.unwrap_or(0),
+                limit: q.limit.unwrap_or(100),
+            };
+            let page = s.browse_units(id, &f)?;
+            let items: Vec<UnitDto> = page.items.into_iter().map(UnitDto::from).collect();
+            Ok(json!({ "total": page.total, "offset": f.offset, "items": items }))
+        })
+        .await?;
+    Ok(Json(v))
+}
+
+async fn unit_detail(State(st): S, Path(id): Path<i64>) -> R<Value> {
+    let v = db(&st, move |s, app| {
+        let (mod_id, _lang, view) = s.unit_view(id)?.ok_or_else(|| not_found("条目"))?;
+        let m = s.get_mod(mod_id)?.ok_or_else(|| not_found("mod"))?;
+        let r = s.resources(mod_id)?.into_iter().find(|r| r.id == view.resource_id).ok_or_else(|| not_found("资源"))?;
+        let langs = unilang_ops::terms::Langs::new(&r.source_lang, &r.target_lang);
+        let matcher = unilang_ops::terms::matcher(s, &m.game_id, Some(mod_id), &langs)?;
+        let terms: Vec<Value> = matcher
+            .relevant(&view.source)
+            .into_iter()
+            .map(|t| json!({ "source": t.source, "target": t.target, "forbidden": t.forbidden, "note": t.note }))
+            .collect();
+        let q = unilang_ops::tm::Query {
+            source: &view.source,
+            source_lang: &r.source_lang,
+            target_lang: &r.target_lang,
+            game_id: &m.game_id,
+            key: Some(&view.key),
+        };
+        let tm: Vec<Value> = unilang_ops::tm::lookup(s, q, 60, 6)?
+            .into_iter()
+            .filter(|h| view.text.as_deref() != Some(h.hit.target.as_str()) || h.score < 100)
+            .map(|h| json!({ "score": h.score, "source": h.hit.source, "target": h.hit.target, "quality": h.hit.quality, "game": h.hit.game_id, "mod": h.hit.mod_name }))
+            .collect();
+        let history: Vec<Value> = s
+            .unit_history(id, 30)?
+            .into_iter()
+            .map(|(at, kind, actor, old, new)| json!({ "at": at, "kind": kind, "actor": actor, "old": old, "new": new }))
+            .collect();
+        let qa = match &view.text {
+            Some(t) => findings_json(&unilang_ops::edit::preview(s, &app.reg, id, t)?),
+            None => Vec::new(),
+        };
+        Ok(json!({ "unit": UnitDto::from(view), "mod_id": mod_id, "terms": terms, "tm": tm, "history": history, "qa": qa }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+fn findings_json(f: &[unilang_qa::Finding]) -> Vec<Value> {
+    f.iter()
+        .map(|x| json!({ "kind": x.kind.as_str(), "severity": x.severity.as_str(), "detail": x.detail }))
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct EditBody {
+    text: String,
+}
+
+async fn unit_edit(State(st): S, Path(id): Path<i64>, Json(b): Json<EditBody>) -> R<Value> {
+    let (v, mod_id) = db(&st, move |s, app| {
+        let out = unilang_ops::edit::set_text(s, &app.reg, id, &b.text, "ui")?;
+        let mod_id = s.unit_view(id)?.map(|x| x.0);
+        Ok((
+            json!({ "unit": UnitDto::from(out.unit), "qa": findings_json(&out.findings) }),
+            mod_id,
+        ))
+    })
+    .await?;
+    st.runner.notify_changed(mod_id);
+    Ok(Json(v))
+}
+
+async fn simple_edit(
+    st: Arc<AppState>,
+    id: i64,
+    f: fn(&mut Store, i64) -> anyhow::Result<UnitView>,
+) -> R<Value> {
+    let (v, mod_id) = db(&st, move |s, _| {
+        let view = f(s, id)?;
+        let mod_id = s.unit_view(id)?.map(|x| x.0);
+        Ok((json!({ "unit": UnitDto::from(view) }), mod_id))
+    })
+    .await?;
+    st.runner.notify_changed(mod_id);
+    Ok(Json(v))
+}
+
+async fn unit_review(State(st): S, Path(id): Path<i64>) -> R<Value> {
+    simple_edit(st, id, |s, id| unilang_ops::edit::review(s, id, "ui")).await
+}
+
+async fn unit_finalize(State(st): S, Path(id): Path<i64>) -> R<Value> {
+    simple_edit(st, id, |s, id| unilang_ops::edit::finalize(s, id, "ui")).await
+}
+
+#[derive(Deserialize)]
+struct DoubtBody {
+    on: bool,
+}
+
+async fn unit_doubt(State(st): S, Path(id): Path<i64>, Json(b): Json<DoubtBody>) -> R<Value> {
+    let (v, mod_id) = db(&st, move |s, _| {
+        let view = unilang_ops::edit::set_doubt(s, id, b.on, "ui")?;
+        let mod_id = s.unit_view(id)?.map(|x| x.0);
+        Ok((json!({ "unit": UnitDto::from(view) }), mod_id))
+    })
+    .await?;
+    st.runner.notify_changed(mod_id);
+    Ok(Json(v))
+}
+
+// ───────────────────────────── 术语与 TM ─────────────────────────────
+
+#[derive(Deserialize)]
+struct TermsQuery {
+    scope: String,
+    src: Option<String>,
+    tgt: Option<String>,
+}
+
+fn langs(src: &Option<String>, tgt: &Option<String>) -> unilang_ops::terms::Langs {
+    unilang_ops::terms::Langs::new(
+        src.as_deref().unwrap_or("en"),
+        tgt.as_deref().unwrap_or("zh-Hans"),
+    )
+}
+
+async fn terms_list(State(st): S, Query(q): Query<TermsQuery>) -> R<Value> {
+    let v = db(&st, move |s, _| {
+        let scope: unilang_ops::terms::Scope = q.scope.parse()?;
+        let rows = unilang_ops::terms::list(s, &scope, &langs(&q.src, &q.tgt))?;
+        let items: Vec<Value> = rows
+            .into_iter()
+            .map(|r| json!({ "id": r.id, "scope": r.scope, "source": r.term.source, "target": r.term.target, "pos": r.term.pos, "note": r.term.note, "forbidden": r.term.forbidden, "case_sensitive": r.term.case_sensitive, "approved": r.term.approved }))
+            .collect();
+        Ok(json!({ "items": items }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct TermBody {
+    scope: String,
+    source: String,
+    target: String,
+    #[serde(default)]
+    forbidden: Vec<String>,
+    note: Option<String>,
+    pos: Option<String>,
+    #[serde(default)]
+    case_sensitive: bool,
+    src: Option<String>,
+    tgt: Option<String>,
+}
+
+async fn terms_put(State(st): S, Json(b): Json<TermBody>) -> R<Value> {
+    let v = db(&st, move |s, _| {
+        if b.source.trim().is_empty() {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "原文不能为空".into()));
+        }
+        let scope: unilang_ops::terms::Scope = b.scope.parse()?;
+        let mut t = unilang_termbase::Term::new(b.source.trim(), b.target.trim());
+        t.forbidden = b
+            .forbidden
+            .into_iter()
+            .map(|f| f.trim().to_owned())
+            .filter(|f| !f.is_empty())
+            .collect();
+        t.note = b.note.filter(|n| !n.trim().is_empty());
+        t.pos = b.pos.filter(|n| !n.trim().is_empty());
+        t.case_sensitive = b.case_sensitive;
+        let id = unilang_ops::terms::put(s, &scope, &langs(&b.src, &b.tgt), &t)?;
+        Ok(json!({ "id": id }))
+    })
+    .await?;
+    st.runner.notify_changed(None);
+    Ok(Json(v))
+}
+
+async fn terms_delete(State(st): S, Path(id): Path<i64>) -> R<Value> {
+    let ok = db(&st, move |s, _| Ok(s.term_delete(id)?)).await?;
+    if !ok {
+        return Err(not_found("术语"));
+    }
+    st.runner.notify_changed(None);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn terms_approve(State(st): S, Path(id): Path<i64>) -> R<Value> {
+    let ok = db(&st, move |s, _| Ok(s.term_set_approved(id, true)?)).await?;
+    if !ok {
+        return Err(not_found("术语"));
+    }
+    st.runner.notify_changed(None);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct TmQuery {
+    q: String,
+    game: Option<String>,
+    min: Option<u8>,
+}
+
+async fn tm_search(State(st): S, Query(q): Query<TmQuery>) -> R<Value> {
+    let v = db(&st, move |s, _| {
+        let game = q.game.unwrap_or_default();
+        let query = unilang_ops::tm::Query { source: &q.q, source_lang: "en", target_lang: "zh-Hans", game_id: &game, key: None };
+        let items: Vec<Value> = unilang_ops::tm::lookup(s, query, q.min.unwrap_or(60), 20)?
+            .into_iter()
+            .map(|h| json!({ "score": h.score, "source": h.hit.source, "target": h.hit.target, "quality": h.hit.quality, "game": h.hit.game_id, "mod": h.hit.mod_name }))
+            .collect();
+        Ok(json!({ "items": items }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+// ───────────────────────────── 任务与事件 ─────────────────────────────
+
+async fn jobs_list(State(st): S) -> Json<Value> {
+    let jobs = st.runner.jobs.lock().expect("任务表锁").all();
+    Json(json!({ "items": jobs.into_iter().rev().collect::<Vec<_>>() }))
+}
+
+async fn job_get(State(st): S, Path(id): Path<u64>) -> R<Value> {
+    let j = st
+        .runner
+        .jobs
+        .lock()
+        .expect("任务表锁")
+        .get(id)
+        .ok_or_else(|| not_found("任务"))?;
+    Ok(Json(json!(j)))
+}
+
+async fn jobs_submit(State(st): S, Json(kind): Json<JobKind>) -> R<Value> {
+    if let JobKind::Import { game, .. }
+    | JobKind::PlaySync { game, .. }
+    | JobKind::PlayRemove { game, .. } = &kind
+    {
+        st.reg
+            .get(game)
+            .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+    }
+    let job = st.runner.submit(kind, false);
+    Ok(Json(json!(job)))
+}
+
+async fn events(State(st): S) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = st.runner.events.subscribe();
+    let stream =
+        BroadcastStream::new(rx).filter_map(|m| m.ok().map(|s| Ok(Event::default().data(s))));
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+// ───────────────────────────── 游戏、引擎、设置 ─────────────────────────────
+
+async fn games() -> Json<Value> {
+    let items: Vec<Value> = unilang_games::SUPPORTED
+        .iter()
+        .map(|(id, appid)| {
+            let dir = unilang_ops::personal::locate_game(id, None).ok();
+            json!({ "id": id, "appid": appid, "game_dir": dir.map(|d| d.display().to_string()) })
+        })
+        .collect();
+    Json(json!({ "items": items }))
+}
+
+async fn game_mods(Path(id): Path<String>) -> R<Value> {
+    let v = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let dir = unilang_ops::personal::locate_game(&id, None)?;
+        let g = unilang_games::open(&id, dir).map_err(anyhow::Error::from)?;
+        let mods: Vec<Value> = g
+            .enabled_mods()
+            .map_err(anyhow::Error::from)?
+            .into_iter()
+            .map(|m| {
+                let mut langs: Vec<String> = m.texts.iter().map(|t| t.lang.clone()).collect();
+                langs.sort();
+                langs.dedup();
+                json!({ "order": m.order, "name": m.name, "core": m.core, "workshop_id": m.workshop_id, "root": m.root.display().to_string(), "langs": langs })
+            })
+            .collect();
+        let running = unilang_games::running(g.process_names());
+        Ok(json!({ "game_dir": g.game_dir().display().to_string(), "running": running, "pack_installed": g.pack_dir().exists(), "mods": mods }))
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(v))
+}
+
+async fn engines(State(st): S) -> R<Value> {
+    let path = st.engines_path.clone();
+    let v = db(&st, move |s, _| {
+        if !path.exists() {
+            return Ok(json!({ "configured": false, "path": path.display().to_string(), "items": [] }));
+        }
+        let cfg = unilang_ops::env::load_engines(&path)?;
+        let month = unilang_mt::engines::utc_month_now();
+        let mut items = Vec::new();
+        for e in &cfg.engines {
+            let u = s.usage(&e.id, &month)?;
+            let ready = e.build().err().map(|x| x.to_string());
+            items.push(json!({
+                "id": e.id,
+                "llm": e.kind == unilang_mt::config::Kind::Openai,
+                "enabled": e.enabled,
+                "ready": ready.is_none(),
+                "problem": ready,
+                "used": u.chars,
+                "limit": e.monthly_chars,
+                "exhausted": u.exhausted,
+            }));
+        }
+        Ok(json!({ "configured": true, "path": path.display().to_string(), "month": month, "items": items }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+async fn settings_get(State(st): S) -> Json<Settings> {
+    Json(st.settings.lock().expect("设置锁").clone())
+}
+
+async fn settings_put(State(st): S, Json(s): Json<Settings>) -> R<Settings> {
+    for g in &s.auto_play {
+        if !unilang_games::SUPPORTED.iter().any(|(id, _)| id == g) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("个人模式不支持 `{g}`"),
+            ));
+        }
+    }
+    s.save(&st.settings_path)?;
+    *st.settings.lock().expect("设置锁") = s.clone();
+    Ok(Json(s))
+}

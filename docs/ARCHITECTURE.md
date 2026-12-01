@@ -163,7 +163,7 @@ Kenshi `.mod` 二进制格式；CometKiwi 非商用；免费额度变化；网�
 | M1 | core、store、XML/JSON 无损读写、Barotrauma/MC/应用 JSON 配置、状态机、QA 基础、CLI 导入导出 | **基础完成**（见下） |
 | M2 | TM、术语库、引擎池、LLM、QA 扩展 | **完成**（未接真实服务实测，见下）；本地离线引擎、质量打分待做 |
 | M3 | 维护引擎、mod 级自动状态、个人模式 | **完成**（Barotrauma）；启动前包装、其他游戏的个人模式待做 |
-| M4 | 守护进程 + Tauri 界面 | 未开始 |
+| M4 | 守护进程 + Tauri 界面 | **后台服务完成**；界面方案待选（`docs/mockups/m4-ui.html`） |
 | M5 | WASM 插件、协作、PZ/Kenshi/RimWorld | 未开始 |
 
 M1 验收（2026-12-01）：XenoEnergistics（496 条）与 BEEP（403 条）原文、译文逐字节往返一致；导入后导出与原译文文件 hash 相同；重复导入零变化。
@@ -198,3 +198,12 @@ M3（2026-12-01）：
 - 格式层：`<Override>` 视为透明容器（Baroverhaul 的英文文本整体包在里面）。
 - 实测（游戏目录副本，真实目录未改动）：识别出 Vanilla、XenoEnergistics、Baroverhaul（创意工坊 3279470465）、Baroverhaul 汉化包；Baroverhaul 1939 条全部由汉化包覆盖而跳过；去掉 Xeno 的中文后，514 条由 TM 填充并打包，加载列表只新增 3 行，卸载后逐字节恢复。
 - 未做：Steam 启动项包装（`%command%` 在 Windows 上的行为未验证）；Kenshi / RimWorld / Minecraft / Zomboid 的个人模式适配。
+
+M4 第一部分：后台服务（2026-12-01）：
+
+- `crates/server`（`unilang serve`）：axum，只监听 127.0.0.1。安全边界：校验 Host（防 DNS 重绑定）、拒绝跨站 Origin、除 `/api/health` 外全部要令牌；令牌每次启动随机生成，写进数据目录 `server.json` 供本机工具读取，网页通过同源 `/api/session` 取得（要求 `Sec-Fetch-Site: same-origin`）；页面带 CSP 与 `X-Frame-Options: DENY`。同一数据目录只允许一个实例。
+- 读接口共用一个连接；导入、维护、TM、机翻、导出、个人汉化包作为任务在一条工作线程上串行执行（单写者），结果和状态经 SSE（`/api/events`）推送。SQLite 设了 5 秒忙等，CLI 与服务同时写库不会立即失败。
+- 定时维护：`settings.toml` 的 `maintain_every_min`（默认 30，0 关闭）、`remote`、`auto_play`（每轮后自动更新个人汉化包的游戏；游戏运行时该任务失败并在任务列表里说明）。
+- 新增用例：`ops::edit`（人工改译文 / 校对 / 定稿 / 疑问，改译文时返回占位符与术语问题）、`store::browse`（按状态 / 疑问 / 关键词分页浏览）。
+- **与原设计的差异（待确认）**：界面由后台服务直接提供（同源 HTTP + SSE），Tauri 只做窗口和托盘外壳，打开 `http://127.0.0.1:<端口>/`。因此不再使用 `tauri-specta` 生成 IPC 类型。理由：同一套界面同时用于浏览器、Tauri 窗口和以后的浏览器扩展；数据库只有服务一个写入者；Tauri 外壳很薄，升级不牵动业务。代价：前后端类型靠 JSON 约定而不是编译期生成，需要接口测试兜住（`crates/server/src/tests.rs`）。
+- 开发构建瘦身：`[profile.dev]` 只保留行号调试信息、关闭增量编译，构建目录从约 9 GB 降到约 1 GB（这次 D 盘被写满后改的）。
