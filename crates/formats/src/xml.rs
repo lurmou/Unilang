@@ -1,0 +1,391 @@
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+use quick_xml::Reader;
+use quick_xml::events::Event;
+
+use crate::text::{bom_len, indent_before, line_of, line_start, newline};
+use crate::{Entry, FormatError, Parsed, Skipped, Splice, WriteOutcome, apply_splices};
+
+pub(crate) struct XmlDoc {
+    pub parsed: Parsed,
+    /// 与 `parsed.entries` 一一对应。
+    spans: Vec<XSpan>,
+    /// 根结束标签 `</root>` 中 `<` 的位置。
+    root_end: Option<usize>,
+}
+
+struct XSpan {
+    tag_start: usize,
+    /// 普通元素：内部文本区间；自闭合元素：整个标签区间。
+    range: Range<usize>,
+    self_closing: bool,
+}
+
+struct Open {
+    key: String,
+    tag_start: usize,
+    inner_start: usize,
+    nested: bool,
+    comment: bool,
+}
+
+pub(crate) fn parse(text: &str) -> Result<XmlDoc, FormatError> {
+    let off = bom_len(text);
+    let body = &text[off..];
+    let mut reader = Reader::from_str(body);
+    {
+        let cfg = reader.config_mut();
+        cfg.trim_text(false);
+        cfg.check_end_names = true;
+        cfg.expand_empty_elements = false;
+    }
+
+    let mut parsed = Parsed::default();
+    let mut spans = Vec::new();
+    let mut root_end = None;
+    let mut depth = 0usize;
+    let mut open: Option<Open> = None;
+    let mut seen = HashSet::new();
+
+    let syntax = |pos: usize, msg: String| FormatError::Syntax {
+        line: line_of(text, pos + off),
+        msg,
+    };
+
+    loop {
+        let before = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| syntax(reader.error_position() as usize, e.to_string()))?;
+        let after = reader.buffer_position() as usize;
+        match ev {
+            Event::Start(e) => {
+                depth += 1;
+                if depth == 2 {
+                    open = Some(Open {
+                        key: e.name().into_inner().to_owned(),
+                        tag_start: before,
+                        inner_start: after,
+                        nested: false,
+                        comment: false,
+                    });
+                } else if depth > 2
+                    && let Some(o) = open.as_mut()
+                {
+                    o.nested = true;
+                }
+            }
+            Event::End(_) => {
+                if depth == 2 {
+                    if let Some(o) = open.take() {
+                        let line = line_of(text, o.tag_start + off);
+                        if o.nested || o.comment {
+                            parsed.skipped.push(Skipped {
+                                key: o.key,
+                                line,
+                                reason: if o.nested {
+                                    "含子元素"
+                                } else {
+                                    "含注释"
+                                },
+                            });
+                        } else {
+                            let raw = &body[o.inner_start..before];
+                            let value = decode(raw).map_err(|m| syntax(o.inner_start, m))?;
+                            push(
+                                &mut parsed,
+                                &mut spans,
+                                &mut seen,
+                                Entry {
+                                    key: o.key,
+                                    value,
+                                    line,
+                                },
+                                XSpan {
+                                    tag_start: o.tag_start + off,
+                                    range: o.inner_start + off..before + off,
+                                    self_closing: false,
+                                },
+                            );
+                        }
+                    }
+                } else if depth == 1 {
+                    root_end = Some(before + off);
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Event::Empty(e) => {
+                if depth == 1 {
+                    let key = e.name().into_inner().to_owned();
+                    let line = line_of(text, before + off);
+                    push(
+                        &mut parsed,
+                        &mut spans,
+                        &mut seen,
+                        Entry {
+                            key,
+                            value: String::new(),
+                            line,
+                        },
+                        XSpan {
+                            tag_start: before + off,
+                            range: before + off..after + off,
+                            self_closing: true,
+                        },
+                    );
+                } else if depth >= 2
+                    && let Some(o) = open.as_mut()
+                {
+                    o.nested = true;
+                }
+            }
+            Event::Comment(_) => {
+                if depth == 2
+                    && let Some(o) = open.as_mut()
+                {
+                    o.comment = true;
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    Ok(XmlDoc {
+        parsed,
+        spans,
+        root_end,
+    })
+}
+
+fn push(
+    parsed: &mut Parsed,
+    spans: &mut Vec<XSpan>,
+    seen: &mut HashSet<String>,
+    entry: Entry,
+    span: XSpan,
+) {
+    if !seen.insert(entry.key.clone()) {
+        parsed.duplicates.push(entry.key.clone());
+    }
+    parsed.entries.push(entry);
+    spans.push(span);
+}
+
+/// 解码元素内部原始文本：普通段做实体反转义，CDATA 段原样保留。
+fn decode(raw: &str) -> Result<String, String> {
+    const OPEN: &str = "<![CDATA[";
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(i) = rest.find(OPEN) {
+        out.push_str(&unescape(&rest[..i])?);
+        let after = &rest[i + OPEN.len()..];
+        let end = after.find("]]>").ok_or("CDATA 未闭合")?;
+        out.push_str(&after[..end]);
+        rest = &after[end + 3..];
+    }
+    out.push_str(&unescape(rest)?);
+    Ok(out)
+}
+
+fn unescape(s: &str) -> Result<String, String> {
+    quick_xml::escape::unescape(s)
+        .map(|c| c.into_owned())
+        .map_err(|e| e.to_string())
+}
+
+fn escape(s: &str) -> String {
+    quick_xml::escape::partial_escape(s).into_owned()
+}
+
+fn valid_name(key: &str) -> bool {
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(c) if c.is_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+}
+
+pub(crate) fn write(text: &str, updates: &[(String, String)]) -> Result<WriteOutcome, FormatError> {
+    let doc = parse(text)?;
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    for (i, e) in doc.parsed.entries.iter().enumerate() {
+        index.entry(e.key.as_str()).or_insert(i);
+    }
+
+    let mut splices = Vec::new();
+    let mut inserts: Vec<(&str, &str)> = Vec::new();
+    let mut seen = HashSet::new();
+    for (key, value) in updates {
+        // 同一个 key 出现多次时只取第一次。
+        if !seen.insert(key.as_str()) {
+            continue;
+        }
+        match index.get(key.as_str()) {
+            Some(&i) => {
+                if doc.parsed.entries[i].value == *value {
+                    continue;
+                }
+                let span = &doc.spans[i];
+                let with = if span.self_closing {
+                    format!("<{key}>{}</{key}>", escape(value))
+                } else {
+                    escape(value)
+                };
+                splices.push(Splice {
+                    range: span.range.clone(),
+                    with,
+                });
+            }
+            None => {
+                if !valid_name(key) {
+                    return Err(FormatError::InvalidXmlName(key.clone()));
+                }
+                inserts.push((key, value));
+            }
+        }
+    }
+
+    let updated = splices.len();
+    let inserted = inserts.len();
+    if !inserts.is_empty() {
+        let root_end = doc.root_end.ok_or(FormatError::NoRoot)?;
+        let nl = newline(text);
+        let indent = doc
+            .spans
+            .last()
+            .and_then(|s| indent_before(text, s.tag_start))
+            .unwrap_or("  ");
+        let mut block = String::new();
+        for (k, v) in &inserts {
+            block.push_str(&format!("{indent}<{k}>{}</{k}>{nl}", escape(v)));
+        }
+        let at = if indent_before(text, root_end).is_some() {
+            line_start(text, root_end)
+        } else {
+            block.insert_str(0, nl);
+            root_end
+        };
+        splices.push(Splice {
+            range: at..at,
+            with: block,
+        });
+    }
+
+    Ok(WriteOutcome {
+        text: apply_splices(text, splices),
+        updated,
+        inserted,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = concat!(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n",
+        "<infotexts language=\"English\" nowhitespace=\"false\">\r\n",
+        "  <!-- header -->\r\n",
+        "  <a.one>Drives &amp; Buses</a.one>\r\n",
+        "\r\n",
+        "  <a.two><![CDATA[<b>raw</b>]]> tail</a.two>\r\n",
+        "  <a.empty/>\r\n",
+        "  <a.nested><x>1</x></a.nested>\r\n",
+        "  <a.one>dup</a.one>\r\n",
+        "</infotexts>\r\n",
+    );
+
+    fn kv(p: &Parsed) -> Vec<(&str, &str)> {
+        p.entries
+            .iter()
+            .map(|e| (e.key.as_str(), e.value.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn parses_entries_entities_cdata_empty() {
+        let d = parse(SAMPLE).unwrap();
+        assert_eq!(
+            kv(&d.parsed),
+            vec![
+                ("a.one", "Drives & Buses"),
+                ("a.two", "<b>raw</b> tail"),
+                ("a.empty", ""),
+                ("a.one", "dup"),
+            ]
+        );
+        assert_eq!(d.parsed.duplicates, vec!["a.one"]);
+        assert_eq!(d.parsed.skipped.len(), 1);
+        assert_eq!(d.parsed.entries[0].line, 4);
+    }
+
+    #[test]
+    fn identity_write_is_byte_exact() {
+        let d = parse(SAMPLE).unwrap();
+        let ups: Vec<_> = d
+            .parsed
+            .entries
+            .iter()
+            .map(|e| (e.key.clone(), e.value.clone()))
+            .collect();
+        let out = write(SAMPLE, &ups).unwrap();
+        assert!(!out.changed());
+        assert_eq!(out.text, SAMPLE);
+    }
+
+    #[test]
+    fn update_and_insert_preserve_everything_else() {
+        let out = write(
+            SAMPLE,
+            &[
+                ("a.one".into(), "驱动器 & 总线".into()),
+                ("a.empty".into(), "空".into()),
+                ("a.new".into(), "新 <条目>".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!((out.updated, out.inserted), (2, 1));
+        let expected = SAMPLE
+            .replace("Drives &amp; Buses", "驱动器 &amp; 总线")
+            .replace("<a.empty/>", "<a.empty>空</a.empty>")
+            .replace(
+                "</infotexts>",
+                "  <a.new>新 &lt;条目&gt;</a.new>\r\n</infotexts>",
+            );
+        assert_eq!(out.text, expected);
+        let re = parse(&out.text).unwrap();
+        assert!(
+            re.parsed
+                .entries
+                .iter()
+                .any(|e| e.key == "a.new" && e.value == "新 <条目>")
+        );
+    }
+
+    #[test]
+    fn insert_into_empty_root_on_one_line() {
+        let src = "<infotexts language=\"Simplified Chinese\"></infotexts>";
+        let out = write(src, &[("k".into(), "v".into())]).unwrap();
+        assert_eq!(
+            out.text,
+            "<infotexts language=\"Simplified Chinese\">\n  <k>v</k>\n</infotexts>"
+        );
+    }
+
+    #[test]
+    fn rejects_bad_name() {
+        assert!(matches!(
+            write("<r></r>", &[("1bad".into(), "v".into())]),
+            Err(FormatError::InvalidXmlName(_))
+        ));
+    }
+
+    #[test]
+    fn reports_syntax_line() {
+        let err = parse("<r>\n<a>x</b>\n</r>").err().unwrap();
+        assert!(matches!(err, FormatError::Syntax { line: 2, .. }), "{err}");
+    }
+}

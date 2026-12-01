@@ -1,0 +1,9 @@
+[package]
+name = "unilang-store"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+thiserror = "2.0.21"
+unilang-core = { version = "0.1.0", path = "../core" }

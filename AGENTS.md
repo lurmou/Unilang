@@ -1,0 +1,39 @@
+# Unilang — AI 与贡献者指南
+
+开始任何设计或修改前：
+
+1. **先读 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**。它是架构契约：要改其中的决定，先在文档里写明理由，再改代码。
+2. 内核 crate（`core`、`formats`、`profiles`、`qa`、`store`）不得依赖任何模式或客户端；模式差异只放在编排层 / `ops`。
+3. 状态转换只能经 `unilang_core::state::apply`；存储层不得自行改状态。
+4. 格式层写回必须无损：未改动字节逐字节不变。新增格式要带「恒等写回 == 原文」测试。
+5. 不得修改用户 mod 目录里的原文文件；验证时用 `export --out` 写到临时目录。
+
+## 结构
+
+```
+crates/core      领域模型、状态机、源文本哈希（无 I/O）
+crates/formats   XML / JSON 无损解析与写回
+crates/profiles  TOML 游戏配置与文件发现；内置配置在 profiles/*.toml
+crates/qa        规则检查
+crates/store     SQLite 存储、迁移、事件日志
+crates/ops       用例：scan / check / import / export / status
+crates/cli       `unilang` 命令行
+```
+
+## 完成前必须通过
+
+```powershell
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+有真实样本时再跑：
+
+```powershell
+unilang roundtrip -f xml-keyed <file>      # 期望：✓ 逐字节一致
+unilang check -g <game> <mod_root>
+```
+
+## 加一个游戏
+
+在 `profiles/` 下加一份 TOML（参考 `barotrauma.toml`），在 `crates/profiles/src/lib.rs` 的 `BUILTIN` 里登记，并补一条发现测试。

@@ -1,0 +1,15 @@
+[package]
+name = "unilang"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+dirs = "7.0.0"
+unilang-core = { version = "0.1.0", path = "../core" }
+unilang-formats = { version = "0.1.0", path = "../formats" }
+unilang-ops = { version = "0.1.0", path = "../ops" }
+unilang-profiles = { version = "0.1.0", path = "../profiles" }
+unilang-qa = { version = "0.1.0", path = "../qa" }
+unilang-store = { version = "0.1.0", path = "../store" }

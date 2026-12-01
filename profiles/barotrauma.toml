@@ -1,0 +1,23 @@
+# Barotrauma：文本在 infotexts XML 里，元素名就是 key。
+# 新建的中文文件要在 mod 的 filelist.xml 里加一行 <Text file="..."/> 才会被游戏加载。
+id = "barotrauma"
+name = "Barotrauma"
+steam_appid = 602960
+
+[[resource]]
+format = "xml-keyed"
+source = ["**/English*.xml", "**/English/**/*.xml"]
+exclude = ["**/Items/**", "**/Submarines/**"]
+rename = { from = "English", to = "ChineseSimplified" }
+source_lang = "en"
+target_lang = "zh-Hans"
+target_template = '''
+<?xml version="1.0" encoding="utf-8"?>
+<infotexts language="Simplified Chinese" nowhitespace="true" translatedname="中文(简体)">
+</infotexts>
+'''
+on_create_note = "新建了中文文本文件：请在 filelist.xml 中加入对应的 <Text file=\"%ModDir%/...\"/>"
+
+[placeholders]
+# [name] 形式的变量（小写；全大写如 [ASM] 视为普通文本）、‖color:..‖ 颜色标签、字面 \n
+patterns = ['\[[a-z][a-z0-9_]*\]', '‖color:[^‖]+‖', '‖end‖', '\\n']

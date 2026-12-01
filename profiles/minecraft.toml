@@ -1,0 +1,16 @@
+# Minecraft（1.13+ JSON lang）：assets/<modid>/lang/en_us.json → zh_cn.json
+id = "minecraft"
+name = "Minecraft"
+
+skip_dirs = ["run", "out", ".architectury-transformer"]
+
+[[resource]]
+format = "json"
+source = ["**/assets/*/lang/en_us.json"]
+rename = { from = "en_us.json", to = "zh_cn.json" }
+source_lang = "en_us"
+target_lang = "zh_cn"
+
+[placeholders]
+# %s / %d / %1$s、%%、§ 格式码
+patterns = ['%(\d+\$)?[sdf]', '%%', '§[0-9a-fk-or]']

@@ -1,0 +1,170 @@
+# Unilang 架构
+
+> 状态：v2（2026-12-01 确认）。M1 进行中，见文末「实施进度」。
+> 本文是项目的架构契约。改动其中的决定，要先在这里写明理由，再改代码。
+
+## 0. 定位
+
+一个本地优先的多游戏 mod 汉化工具：Rust 内核 + 常驻守护进程 + 多种客户端（CLI、Tauri 界面、MCP、本地 Web、浏览器扩展）。
+
+- 批量翻译、状态管理、mod 更新自动跟踪、独立的游戏术语库。
+- 同一套内核按不同组合提供多种模式：**工作室模式**（汉化组/作者）、**个人模式**（一键汉化当前已加载的 mod）。
+- 非目标（首版）：在线协作平台；游戏运行时注入翻译。
+
+### 已核实的事实（设计依据）
+
+| 事实 | 来源 |
+|---|---|
+| `steamapps/workshop/appworkshop_<appid>.acf` 记录每个已订阅 mod 的 `timeupdated`、`manifest` | 本机文件 |
+| `ISteamRemoteStorage/GetPublishedFileDetails/v1` 无需 API key，返回 `time_updated` | 2026-12-01 实测 |
+| Kenshi 启用列表 `data/mods.cfg`（每行一个，按加载顺序）；RimWorld `ModsConfig.xml <activeMods>`；Barotrauma `config_player.xml <regularpackages>` | 本机文件 |
+| 免费机翻额度：微软 F0 200 万字符/月，Google 与 DeepL Free 各 50 万，腾讯 500 万/月 | 各官方文档与汇总，运行时以实际报错为准 |
+| CometKiwi 是一流的免参考质量评估模型；22 版为非商用许可，约 2 GB | Unbabel/COMET |
+
+## 1. 分层总图
+
+```
+客户端：Tauri 2 界面 │ CLI │ MCP │ 本地 Web │ 浏览器扩展（网页 AI 中继）
+          │ JSON-RPC（命名管道）/ HTTP+SSE（仅 127.0.0.1）
+unilangd（常驻守护进程，唯一数据库写入者）
+  模式层：工作室 │ 个人 │ …（每个模式 = Scope × Pipeline × Policy × Sink）
+  编排层：Scope 范围 · Pipeline 流水线 · Policy 质量门槛 · Sink 输出
+  内核：维护引擎 · 翻译引擎 · 质量引擎 · 术语/TM · 格式层 · 发布层
+        持久工作流运行时 · 配额/限速/熔断 · 插件宿主 · 增量计算
+  存储：SQLite（事实源）· 事件日志 · tantivy · 向量索引 · 内容寻址快照库
+```
+
+守护进程的理由：自动维护要在界面关闭后继续；数据库只能有一个写入者。平时以托盘常驻，可注册为 Windows 服务。
+
+## 2. 存储
+
+| 部分 | 选型 | 理由 |
+|---|---|---|
+| 事实源 | SQLite（WAL、STRICT 表，`rusqlite`） | 嵌入式最稳；关系查询多 |
+| 事件日志 | 同库追加表 `event` | 撤销、审计、日后协作同步 |
+| 全文搜索 | tantivy + `jieba-rs` | FTS5 中文分词弱 |
+| 语义检索 | `usearch`（HNSW）+ `fastembed-rs` | 模糊 TM 按意思匹配 |
+| 原文快照 | 内容寻址存储（blake3） | 多版本去重 |
+
+否决：libSQL/Turso（Rust 版仍 beta）、redb（纯 KV）、Postgres（桌面太重）。派生索引都可从 SQLite 重建。
+
+## 3. 格式层
+
+- 公开接口：`parse(kind, text) -> Parsed`、`write(kind, text, updates) -> WriteOutcome`（已有 key 改值，没有的新增）。
+- **无损要求**：写回后未改动的字节必须逐字节不变（空白、注释、属性顺序、换行风格、BOM）。
+- **M1 实现**：解析时记录每条值的字节区间，写回只替换变化的区间；新增条目插在父节点末尾，缩进和换行从文件推断。
+- **何时引入 rowan 无损语法树**：需要结构性编辑（删除、移动、重排节点）时。接口不变，只换实现。
+- 占位符/标签由游戏配置的正则定义；送翻前遮罩成 `⟦n⟧`，回来后校验还原（M2）。
+
+## 4. 状态机
+
+单条译文（`unilang_core::state`，纯函数）：
+
+```
+未翻译 → 机翻草稿 → 已翻译 → 已校对 → 定稿
+任意 ──原文变化──→ 需复核（保留旧译文）      任意 ──原文删除──→ 已废弃
+已废弃 ──原文恢复──→ 需复核 / 未翻译          有疑问：正交标记
+人工编辑 → 加锁：机器流程不能覆盖；原文变化也不解锁
+```
+
+mod 级状态由计数和维护信号推导：新收录、翻译中、待校对、已完成、有更新、已发布、停更。
+
+## 5. 维护引擎
+
+| 级 | 信号 | 网络 |
+|---|---|---|
+| L0 | 监听 `appworkshop_*.acf`、`appmanifest_*.acf`（`notify`） | 无 |
+| L1 | `GetPublishedFileDetails` 批量查询，自适应轮询 | 免 key |
+| L2 | `steamworks-rs` 调 `ISteamUGC`（需 Steam 运行） | 有 |
+| L3 | `steamcmd workshop_download_item` | 有 |
+| 其他 | Modrinth、CurseForge（key）、GitHub Releases、Nexus（key）、本地目录 | — |
+
+持久工作流：检测 → 拉取 → 快照 → 提取 → diff（key + 原文哈希）→ 状态转换 → 预翻译 → QA → 人工队列 → 通知 → 发布。每步幂等、写检查点，嵌入式运行时，存储用 SQLite。
+
+## 6. 翻译引擎
+
+```
+T0 TM 完全匹配 → 直接接受
+T1 免费机翻池（微软/Google/DeepL/腾讯/百度/火山 + 本地 Bergamot/Opus-MT via ort）
+T2 LLM 译后编辑（Gemini 免费层、OpenRouter :free、硅基流动、本地 Ollama/llama.cpp）
+T3 网页 AI 精修（人工中继）
+T4 人工
+每层之后打质量分决定去向
+```
+
+- 配额账本：每引擎按月重置，以运行时报错为准，用尽自动切换。
+- LLM：JSON schema 输出；RAG 注入模糊 TM、术语、相邻文本、mod 简介；多候选融合。
+- 质量信号：规则 QA、多引擎一致度、跨语言嵌入相似度、回译、LLM 评审（GEMBA-MQM）、可选 CometKiwi 插件。
+- 缓存键：`(source_hash, 术语库版本, 模型, 提示词版本)`。
+
+### 网页 AI 精修 = 人工中继
+
+不做无头浏览器自动化（违反多数服务条款，易封号、易失效）。浏览器扩展把批次提示词填进用户自己打开的对话框，**用户点发送**，再点「取回」；结果照常过 QA。无扩展时用剪贴板模式。
+
+## 7. 术语库
+
+四层覆盖：全局 → 游戏 → mod → 文件。词条含原文、译文、词性、备注、禁用译法、大小写、状态、来源。注入提示词 + 事后检查 + 安全时自动修正。候选提取需人工确认。导入导出 TBX、CSV、ParaTranz。
+
+## 8. QA
+
+M1 已有：key 缺失/多余、重复 key、占位符不一致、空译文、与原文相同。后续：术语违规、同源不同译、长度、字体缺字。CLI 退出码：0 通过、1 有错误、2 用法或运行错误。
+
+## 9. 界面
+
+Tauri 2 + SolidJS 或 Svelte 5，虚拟列表；`tauri-specta` 生成 TS 类型。CAT 式键盘优先编辑器，复核队列按质量分排序。
+
+## 10. 插件
+
+TOML 游戏配置（不写代码）+ WASM 组件模型（wasmtime、WIT、WASI 0.2）：格式、来源、引擎、检查、导出器、加载列表读写。按能力授权。
+
+## 11. 对外接口
+
+JSON-RPC（CLI、界面）；HTTP + SSE（`axum`，`utoipa` 生成 OpenAPI）；MCP 服务（让 AI 查术语、取任务、提交译文，提交照常过 QA）。
+
+## 12. 模式（编排层）
+
+| 组合件 | 工作室模式 | 个人模式 |
+|---|---|---|
+| Scope | 手动收录的 mod | 当前游戏已启用的 mod |
+| Pipeline | 机翻 → 精修 → 人工复核 → 定稿 | 机翻 → LLM 精修 → QA，人工可选 |
+| Policy | 低分必须人工 | 过 QA 即接受，标「机翻」 |
+| Sink | 每个 mod 单独出包，可发布 | 合成一个汉化 mod，自动加入加载列表 |
+| 触发 | 人工 + mod 更新 | 加载列表变化、mod 更新、启动前包装 |
+
+个人模式新增内核接口：`LoadOrderReader`、`LoadOrderWriter`、`PackBuilder`、`GameGuard`。
+
+个人模式规则：不改原 mod 文件；改加载列表前备份；游戏运行时不写；一键卸载；默认只本地使用。已有完整中文的 mod 跳过，不全的只补缺；别人的人工汉化优先。两个模式共用 TM 与术语库：个人模式机翻进 TM 时标「机翻·未审」。
+
+| 游戏 | 启用列表 | 汉化包形态 |
+|---|---|---|
+| Kenshi | `data/mods.cfg` | `.mod` 覆盖记录（格式待确认） |
+| Barotrauma | `config_player.xml <regularpackages>` | 内容包 + `<Text>`（同 key 优先级待核实） |
+| RimWorld | `ModsConfig.xml <activeMods>` | `Languages/ChineseSimplified`，`loadAfter` |
+| Minecraft | 实例 `mods/` | 资源包 `assets/<modid>/lang/zh_cn.json` |
+| Project Zomboid | 待查 | 带 `Translate/CN` 的 mod |
+
+## 13. 安全
+
+API key 存系统钥匙串（`keyring`）；服务只绑 127.0.0.1；插件沙箱 + 网络白名单；发布前检查 mod 授权状态字段。
+
+## 14. 扩展点
+
+协作（事件日志 → Loro CRDT / ParaTranz / git）；截图 OCR 上下文；运行时汉化导出器；定稿语料微调本地模型。
+
+## 15. 风险
+
+Kenshi `.mod` 二进制格式；CometKiwi 非商用；免费额度变化；网页中继依赖人；整体复杂度（salsa、WASM、持久工作流可后上，接口先按其形状设计）。
+
+## 实施进度
+
+| 期 | 内容 | 状态 |
+|---|---|---|
+| M1 | core、store、XML/JSON 无损读写、Barotrauma/MC/应用 JSON 配置、状态机、QA 基础、CLI 导入导出 | **基础完成**（见下） |
+| M2 | TM、术语库、引擎池、LLM、QA 扩展 | 未开始 |
+| M3 | 维护引擎、mod 级自动状态、个人模式 | 未开始 |
+| M4 | 守护进程 + Tauri 界面 | 未开始 |
+| M5 | WASM 插件、协作、PZ/Kenshi/RimWorld | 未开始 |
+
+M1 验收（2026-12-01）：XenoEnergistics（496 条）与 BEEP（403 条）原文、译文逐字节往返一致；导入后导出与原译文文件 hash 相同；重复导入零变化。
+
+M1 待补：rowan 语法树（按需）；`import` 对超大 mod 的性能基准；Minecraft 实机样本验证。

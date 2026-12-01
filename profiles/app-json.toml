@@ -1,0 +1,14 @@
+# 通用应用语言文件（i18next / vue-i18n 风格）：locales/en.json → locales/zh.json
+# 例：BEEP Kenshi Mod Manager Plus 的 renderer/locales
+id = "app-json"
+name = "应用 JSON 语言文件"
+
+[[resource]]
+format = "json"
+source = ["**/locales/en.json"]
+rename = { from = "locales/en.json", to = "locales/zh.json" }
+source_lang = "en"
+target_lang = "zh"
+
+[placeholders]
+patterns = ['\{\{[^}]+\}\}', '\{[A-Za-z0-9_]+\}']

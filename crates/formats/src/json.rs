@@ -1,0 +1,502 @@
+//! 无损 JSON / JSONC 解析器：记录字符串叶子与对象节点的字节区间。
+//! 支持 `//`、`/* */` 注释与尾逗号（Minecraft 旧版 lang 与部分应用语言文件会用到）。
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+use crate::text::{bom_len, indent_before, line_of, line_start, newline};
+use crate::{Entry, FormatError, Parsed, Splice, WriteOutcome, apply_splices};
+
+pub(crate) struct JsonDoc {
+    pub parsed: Parsed,
+    /// 与 `parsed.entries` 一一对应：字符串字面量（含引号）的区间。
+    spans: Vec<Range<usize>>,
+    objects: Vec<JObj>,
+}
+
+struct JObj {
+    path: Vec<String>,
+    open: usize,
+    close: usize,
+    /// 最后一个成员值结束的位置。
+    last_member_end: Option<usize>,
+    /// 最后一个成员 key 所在行的缩进（成员独占一行时才有）。
+    member_indent: Option<String>,
+}
+
+/// 路径 → 显示 key：各段做 JSON Pointer 转义（`~`→`~0`，`/`→`~1`）后用 `/` 连接。
+pub(crate) fn join_key(path: &[String]) -> String {
+    path.iter()
+        .map(|s| s.replace('~', "~0").replace('/', "~1"))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub(crate) fn split_key(key: &str) -> Vec<String> {
+    key.split('/')
+        .map(|s| s.replace("~1", "/").replace("~0", "~"))
+        .collect()
+}
+
+struct P<'a> {
+    src: &'a str,
+    b: &'a [u8],
+    i: usize,
+    parsed: Parsed,
+    spans: Vec<Range<usize>>,
+    objects: Vec<JObj>,
+    seen: HashSet<String>,
+}
+
+impl<'a> P<'a> {
+    fn err(&self, msg: impl Into<String>) -> FormatError {
+        FormatError::Syntax {
+            line: line_of(self.src, self.i),
+            msg: msg.into(),
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
+    }
+
+    fn ws(&mut self) -> Result<(), FormatError> {
+        loop {
+            match self.peek() {
+                Some(b' ' | b'\t' | b'\r' | b'\n') => self.i += 1,
+                Some(b'/') if self.b.get(self.i + 1) == Some(&b'/') => {
+                    while !matches!(self.peek(), None | Some(b'\n')) {
+                        self.i += 1;
+                    }
+                }
+                Some(b'/') if self.b.get(self.i + 1) == Some(&b'*') => {
+                    let rest = &self.src[self.i + 2..];
+                    let end = rest.find("*/").ok_or_else(|| self.err("块注释未闭合"))?;
+                    self.i += 2 + end + 2;
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn expect(&mut self, c: u8) -> Result<(), FormatError> {
+        if self.peek() == Some(c) {
+            self.i += 1;
+            Ok(())
+        } else {
+            Err(self.err(format!("这里应为 `{}`", c as char)))
+        }
+    }
+
+    /// 读一个字符串字面量，返回（含引号的区间，解码值）。
+    fn string(&mut self) -> Result<(Range<usize>, String), FormatError> {
+        let start = self.i;
+        self.expect(b'"')?;
+        loop {
+            match self.peek() {
+                None => return Err(self.err("字符串未闭合")),
+                Some(b'\\') => self.i += 2,
+                Some(b'"') => {
+                    self.i += 1;
+                    break;
+                }
+                Some(_) => self.i += 1,
+            }
+        }
+        let range = start..self.i;
+        let value: String = serde_json::from_str(&self.src[range.clone()])
+            .map_err(|e| self.err(format!("字符串无效：{e}")))?;
+        Ok((range, value))
+    }
+
+    fn value(&mut self, path: &mut Vec<String>) -> Result<(), FormatError> {
+        match self.peek() {
+            Some(b'{') => self.object(path),
+            Some(b'[') => self.array(path),
+            Some(b'"') => {
+                let line = line_of(self.src, self.i);
+                let (range, value) = self.string()?;
+                let key = join_key(path);
+                if !self.seen.insert(key.clone()) {
+                    self.parsed.duplicates.push(key.clone());
+                }
+                self.parsed.entries.push(Entry { key, value, line });
+                self.spans.push(range);
+                Ok(())
+            }
+            Some(_) => {
+                let start = self.i;
+                while let Some(c) = self.peek() {
+                    if matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n' | b'/') {
+                        break;
+                    }
+                    self.i += 1;
+                }
+                if self.i == start {
+                    return Err(self.err("这里应为一个值"));
+                }
+                Ok(())
+            }
+            None => Err(self.err("文件意外结束")),
+        }
+    }
+
+    fn object(&mut self, path: &mut Vec<String>) -> Result<(), FormatError> {
+        let open = self.i;
+        self.expect(b'{')?;
+        let slot = self.objects.len();
+        self.objects.push(JObj {
+            path: path.clone(),
+            open,
+            close: 0,
+            last_member_end: None,
+            member_indent: None,
+        });
+        loop {
+            self.ws()?;
+            if self.peek() == Some(b'}') {
+                break;
+            }
+            let key_start = self.i;
+            let (_, key) = self.string()?;
+            self.ws()?;
+            self.expect(b':')?;
+            self.ws()?;
+            path.push(key);
+            self.value(path)?;
+            path.pop();
+            let end = self.i;
+            let indent = indent_before(self.src, key_start).map(str::to_owned);
+            let obj = &mut self.objects[slot];
+            obj.last_member_end = Some(end);
+            obj.member_indent = indent;
+            self.ws()?;
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b'}') => break,
+                _ => return Err(self.err("这里应为 `,` 或 `}`")),
+            }
+        }
+        self.objects[slot].close = self.i;
+        self.i += 1;
+        Ok(())
+    }
+
+    fn array(&mut self, path: &mut Vec<String>) -> Result<(), FormatError> {
+        self.expect(b'[')?;
+        let mut idx = 0usize;
+        loop {
+            self.ws()?;
+            if self.peek() == Some(b']') {
+                break;
+            }
+            path.push(idx.to_string());
+            self.value(path)?;
+            path.pop();
+            idx += 1;
+            self.ws()?;
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b']') => break,
+                _ => return Err(self.err("这里应为 `,` 或 `]`")),
+            }
+        }
+        self.i += 1;
+        Ok(())
+    }
+}
+
+pub(crate) fn parse(text: &str) -> Result<JsonDoc, FormatError> {
+    let mut p = P {
+        src: text,
+        b: text.as_bytes(),
+        i: bom_len(text),
+        parsed: Parsed::default(),
+        spans: Vec::new(),
+        objects: Vec::new(),
+        seen: HashSet::new(),
+    };
+    p.ws()?;
+    let mut path = Vec::new();
+    p.value(&mut path)?;
+    p.ws()?;
+    if p.i != p.b.len() {
+        return Err(p.err("根值之后还有多余内容"));
+    }
+    Ok(JsonDoc {
+        parsed: p.parsed,
+        spans: p.spans,
+        objects: p.objects,
+    })
+}
+
+fn quote(s: &str) -> String {
+    serde_json::to_string(s).expect("字符串序列化不会失败")
+}
+
+/// 推断一级缩进：取第一个「成员独占一行」的对象，成员缩进减去对象所在行缩进。
+fn indent_step(text: &str, doc: &JsonDoc) -> String {
+    for o in &doc.objects {
+        if let Some(mi) = &o.member_indent {
+            let parent = &text[line_start(text, o.open)..o.open];
+            let parent_ws: String = parent.chars().take_while(|c| c.is_whitespace()).collect();
+            if let Some(step) = mi.strip_prefix(parent_ws.as_str())
+                && !step.is_empty()
+            {
+                return step.to_owned();
+            }
+        }
+    }
+    "  ".to_owned()
+}
+
+fn line_indent(text: &str, pos: usize) -> String {
+    text[line_start(text, pos)..pos]
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect()
+}
+
+/// 把 `rest` 段路径渲染成成员文本：`"a": {"b": "v"}`，多层时换行缩进。
+fn render_member(rest: &[String], value: &str, indent: &str, step: &str, nl: &str) -> String {
+    if rest.len() == 1 {
+        return format!("{}: {}", quote(&rest[0]), quote(value));
+    }
+    let inner_indent = format!("{indent}{step}");
+    let inner = render_member(&rest[1..], value, &inner_indent, step, nl);
+    format!(
+        "{}: {{{nl}{inner_indent}{inner}{nl}{indent}}}",
+        quote(&rest[0])
+    )
+}
+
+fn insert_one(text: &str, path: &[String], value: &str) -> Result<String, FormatError> {
+    let doc = parse(text)?;
+    let key = join_key(path);
+    for e in &doc.parsed.entries {
+        let ep = split_key(&e.key);
+        if path.starts_with(&ep) {
+            return Err(FormatError::PathConflict {
+                key,
+                msg: format!("`{}` 已经是字符串", e.key),
+            });
+        }
+    }
+    let obj = doc
+        .objects
+        .iter()
+        .filter(|o| path.starts_with(&o.path) && o.path.len() < path.len())
+        .max_by_key(|o| o.path.len())
+        .ok_or(FormatError::NoRoot)?;
+    let rest = &path[obj.path.len()..];
+    let head = &path[..obj.path.len() + 1];
+    if let Some(e) = doc
+        .parsed
+        .entries
+        .iter()
+        .find(|e| split_key(&e.key).starts_with(head))
+    {
+        return Err(FormatError::PathConflict {
+            key,
+            msg: format!("`{}` 所在节点不是对象", e.key),
+        });
+    }
+    let nl = newline(text);
+    let step = indent_step(text, &doc);
+    let parent = line_indent(text, obj.open);
+    let indent = obj
+        .member_indent
+        .clone()
+        .unwrap_or_else(|| format!("{parent}{step}"));
+    let member = render_member(rest, value, &indent, &step, nl);
+
+    let splice = match obj.last_member_end {
+        Some(end) => {
+            let after = &text[end..obj.close];
+            let trimmed = after.trim_start();
+            if trimmed.starts_with(',') {
+                let comma = end + (after.len() - trimmed.len()) + 1;
+                Splice {
+                    range: comma..comma,
+                    with: format!("{nl}{indent}{member},"),
+                }
+            } else {
+                Splice {
+                    range: end..end,
+                    with: format!(",{nl}{indent}{member}"),
+                }
+            }
+        }
+        None => {
+            let inside = &text[obj.open + 1..obj.close];
+            let range = if inside.trim().is_empty() {
+                obj.open + 1..obj.close
+            } else {
+                obj.open + 1..obj.open + 1
+            };
+            Splice {
+                range,
+                with: format!("{nl}{indent}{member}{nl}{parent}"),
+            }
+        }
+    };
+    Ok(apply_splices(text, vec![splice]))
+}
+
+pub(crate) fn write(text: &str, updates: &[(String, String)]) -> Result<WriteOutcome, FormatError> {
+    let doc = parse(text)?;
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    for (i, e) in doc.parsed.entries.iter().enumerate() {
+        index.entry(e.key.as_str()).or_insert(i);
+    }
+    let mut splices = Vec::new();
+    let mut inserts = Vec::new();
+    let mut seen = HashSet::new();
+    for (key, value) in updates {
+        // 同一个 key 出现多次时只取第一次。
+        if !seen.insert(key.as_str()) {
+            continue;
+        }
+        match index.get(key.as_str()) {
+            Some(&i) => {
+                if doc.parsed.entries[i].value != *value {
+                    splices.push(Splice {
+                        range: doc.spans[i].clone(),
+                        with: quote(value),
+                    });
+                }
+            }
+            None => inserts.push((key, value)),
+        }
+    }
+    let updated = splices.len();
+    let mut out = apply_splices(text, splices);
+    for (key, value) in &inserts {
+        out = insert_one(&out, &split_key(key), value)?;
+    }
+    Ok(WriteOutcome {
+        text: out,
+        updated,
+        inserted: inserts.len(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FLAT: &str = "{\r\n  \"setup.title\": \"BEEP\",\r\n  \"msg\": \"Open {error} \\\"x\\\" \\u00e9\",\r\n  \"n\": 3\r\n}\r\n";
+
+    #[test]
+    fn parses_flat_with_escapes() {
+        let d = parse(FLAT).unwrap();
+        let kv: Vec<_> = d
+            .parsed
+            .entries
+            .iter()
+            .map(|e| (e.key.as_str(), e.value.as_str()))
+            .collect();
+        assert_eq!(
+            kv,
+            vec![("setup.title", "BEEP"), ("msg", "Open {error} \"x\" é")]
+        );
+    }
+
+    #[test]
+    fn identity_write_is_byte_exact() {
+        for src in [FLAT, NESTED] {
+            let d = parse(src).unwrap();
+            let ups: Vec<_> = d
+                .parsed
+                .entries
+                .iter()
+                .map(|e| (e.key.clone(), e.value.clone()))
+                .collect();
+            let out = write(src, &ups).unwrap();
+            assert!(!out.changed());
+            assert_eq!(out.text, src);
+        }
+    }
+
+    #[test]
+    fn update_and_insert_flat() {
+        let out = write(
+            FLAT,
+            &[
+                ("setup.title".into(), "哔".into()),
+                ("new.key".into(), "新 \"引号\"".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!((out.updated, out.inserted), (1, 1));
+        assert_eq!(
+            out.text,
+            "{\r\n  \"setup.title\": \"哔\",\r\n  \"msg\": \"Open {error} \\\"x\\\" \\u00e9\",\r\n  \"n\": 3,\r\n  \"new.key\": \"新 \\\"引号\\\"\"\r\n}\r\n"
+        );
+    }
+
+    const NESTED: &str = "// comment\n{\n    \"a\": {\n        \"b\": \"x\", /* c */\n    },\n    \"arr\": [\"p\", \"q\"]\n}\n";
+
+    #[test]
+    fn nested_keys_comments_trailing_comma() {
+        let d = parse(NESTED).unwrap();
+        let keys: Vec<_> = d.parsed.entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, vec!["a/b", "arr/0", "arr/1"]);
+
+        let out = write(
+            NESTED,
+            &[("a/c".into(), "y".into()), ("z/w".into(), "v".into())],
+        )
+        .unwrap();
+        let re = parse(&out.text).unwrap();
+        let kv: Vec<_> = re
+            .parsed
+            .entries
+            .iter()
+            .map(|e| (e.key.as_str(), e.value.as_str()))
+            .collect();
+        assert_eq!(
+            kv,
+            vec![
+                ("a/b", "x"),
+                ("a/c", "y"),
+                ("arr/0", "p"),
+                ("arr/1", "q"),
+                ("z/w", "v")
+            ]
+        );
+        assert!(
+            out.text
+                .contains("\"b\": \"x\",\n        \"c\": \"y\", /* c */"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text
+                .contains("    \"z\": {\n        \"w\": \"v\"\n    }"),
+            "{}",
+            out.text
+        );
+    }
+
+    #[test]
+    fn insert_into_empty_object() {
+        let out = write("{}", &[("k".into(), "v".into())]).unwrap();
+        assert_eq!(out.text, "{\n  \"k\": \"v\"\n}");
+    }
+
+    #[test]
+    fn conflict_with_string_leaf() {
+        assert!(matches!(
+            write("{\"a\": \"x\"}", &[("a/b".into(), "v".into())]),
+            Err(FormatError::PathConflict { .. })
+        ));
+    }
+
+    #[test]
+    fn pointer_escaping_roundtrip() {
+        let p = vec!["a/b".to_owned(), "c~d".to_owned()];
+        assert_eq!(join_key(&p), "a~1b/c~0d");
+        assert_eq!(split_key(&join_key(&p)), p);
+    }
+}
