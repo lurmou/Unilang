@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>第 3 期：可视化 · 草图</title>
+<style>
+  :root { --bg:#15171b; --panel:#1d2026; --panel2:#23272e; --text:#e6e8eb; --muted:#9aa1ab; --border:#2e333b;
+    --accent:#6f95ff; --accent-bg:#23304f; --ok:#4cc283; --ok-bg:#1d3328; --warn:#e2a640; --warn-bg:#3a2f1b; --danger:#f07171; --danger-bg:#3d2222; --info:#a497f0; --info-bg:#2c2845; }
+  @media (prefers-color-scheme: light) { :root { --bg:#f6f7f9; --panel:#fff; --panel2:#f0f2f5; --text:#1d2129; --muted:#6b7280; --border:#e3e6ea;
+    --accent:#3b6ef5; --accent-bg:#e8efff; --ok:#1f9d55; --ok-bg:#e3f6ea; --warn:#b8740c; --warn-bg:#fdf1dc; --danger:#d14343; --danger-bg:#fde8e8; --info:#6d5bd0; --info-bg:#eeeafd; } }
+  * { box-sizing:border-box } body { margin:0; font:13px/1.55 system-ui,"Microsoft YaHei UI",sans-serif; background:var(--bg); color:var(--text) }
+  header { display:flex; gap:8px; align-items:center; padding:10px 18px; background:var(--panel); border-bottom:1px solid var(--border) } header h1 { font-size:15px; margin:0 14px 0 0 }
+  .tab { border:1px solid var(--border); background:var(--panel2); color:var(--text); padding:5px 12px; border-radius:6px; cursor:pointer; font:inherit } .tab[aria-selected=true] { background:var(--accent); color:#fff; border-color:var(--accent) }
+  section { display:none; padding:14px 18px } section.on { display:block } .desc { color:var(--muted); max-width:1100px; margin:0 0 10px } .desc b { color:var(--text) }
+  .frame { position:relative; border:1px solid var(--border); border-radius:10px; overflow:hidden; background:var(--panel); min-height:520px }
+  .top { display:flex; gap:10px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--border) }
+  .stack { display:flex; height:8px; border-radius:99px; overflow:hidden; background:var(--panel2) } .stack i { display:block; height:100% }
+  .s-final { background:var(--ok) } .s-rev { background:#2f8a5b } .s-tr { background:var(--accent) } .s-draft { background:var(--info) } .s-nr { background:var(--warn) } .s-un { background:var(--panel2) }
+  .legend { display:flex; gap:12px; font-size:12px; color:var(--muted) } .legend span::before { content:''; display:inline-block; width:8px; height:8px; border-radius:2px; margin-right:4px; background:var(--c) }
+  .muted { color:var(--muted) } .small { font-size:12px }
+  .pill { font-size:12px; padding:1px 8px; border-radius:99px; background:var(--warn-bg); color:var(--warn); border:0 }
+  .pop { position:absolute; right:14px; top:44px; width:360px; border:1px solid var(--border); border-radius:8px; background:var(--panel); box-shadow:0 8px 28px rgba(0,0,0,.35); padding:6px 0 }
+  .pop div { display:flex; gap:8px; align-items:center; padding:6px 12px; font-size:12px } .pop a { color:var(--accent); margin-left:auto; white-space:nowrap }
+  .cards { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; padding:12px 14px }
+  .card { border:1px solid var(--border); border-radius:8px; padding:9px 10px; display:flex; flex-direction:column; gap:5px }
+  .n { font-weight:600 } .nums { display:flex; justify-content:space-between; font-size:12px; color:var(--muted) }
+  .wiz { max-width:560px; margin:70px auto; text-align:center } .steps { display:flex; gap:10px; justify-content:center; margin:18px 0 } .step { border:1px solid var(--border); border-radius:8px; padding:10px 14px; width:160px; text-align:left } .step b { display:block }
+  .btn { border:1px solid var(--border); background:var(--panel); color:var(--text); padding:4px 12px; border-radius:6px; font:inherit } .btn.pri { background:var(--accent); border-color:var(--accent); color:#fff }
+  .games { display:flex; gap:8px; justify-content:center; flex-wrap:wrap }
+</style>
+</head>
+<body>
+<header>
+  <h1>第 3 期 · 可视化</h1>
+  <button class="tab" aria-selected="true" data-t="a">看板：分色进度 + 体检</button>
+  <button class="tab" aria-selected="false" data-t="b">第一次打开</button>
+</header>
+
+<section class="on" id="a">
+  <p class="desc"><b>每张卡片的进度条按状态分色，悬停看每一段的条数和字数。</b>体检不做成大卡片：顶部只有一个小标签「3 项建议」，点开是一列一行一条的待办，每条带一个直达链接，可以「不再提示」。</p>
+  <div class="frame">
+    <div class="top"><b>看板</b><span class="muted small">7 个 mod · 共 18,240 条 / 412k 字符</span><span style="flex:1"></span>
+      <div class="legend"><span style="--c:var(--ok)">定稿</span><span style="--c:#2f8a5b">已校对</span><span style="--c:var(--accent)">已翻译</span><span style="--c:var(--info)">草稿</span><span style="--c:var(--warn)">需复核</span><span style="--c:var(--panel2)">未翻译</span></div>
+      <button class="pill">● 3 项建议</button></div>
+    <div class="pop">
+      <div><span style="color:var(--warn)">●</span>Baroverhaul 有 12 条需复核<a>去处理</a></div>
+      <div><span style="color:var(--warn)">●</span>还没有可用的机翻引擎<a>去设置</a></div>
+      <div><span style="color:var(--muted)">●</span>Barotrauma 的术语库是空的，可以导入本体官译<a>导入</a></div>
+    </div>
+    <div class="cards">
+      <div class="card"><div class="n">Baroverhaul</div><div class="stack"><i class="s-final" style="width:8%"></i><i class="s-rev" style="width:20%"></i><i class="s-tr" style="width:60%"></i><i class="s-draft" style="width:6%"></i><i class="s-nr" style="width:5%"></i><i class="s-un" style="width:1%"></i></div><div class="nums"><span>1939 条 · 68k 字符</span><span>完成 88%</span></div></div>
+      <div class="card"><div class="n">XenoEnergistics</div><div class="stack"><i class="s-tr" style="width:100%"></i></div><div class="nums"><span>532 条 · 15k 字符</span><span>完成 100%</span></div></div>
+      <div class="card"><div class="n">BEEP 界面</div><div class="stack"><i class="s-tr" style="width:97%"></i><i class="s-un" style="width:3%"></i></div><div class="nums"><span>402 条 · 12k 字符</span><span>完成 97%</span></div></div>
+    </div>
+    <p class="muted small" style="padding:0 14px">「完成」= 已翻译 + 已校对 + 定稿，不含草稿和需复核；悬停在数字上会写明算法。</p>
+  </div>
+</section>
+
+<section id="b">
+  <p class="desc"><b>只在库里一个 mod 都没有时出现</b>，占据看板中间的空白，不弹窗。三步：选游戏（自动从 Steam 找）→ 选 mod（列出已启用的）→ 开始。之后再也不显示。</p>
+  <div class="frame">
+    <div class="wiz">
+      <h2 style="margin:0 0 4px">开始汉化</h2><p class="muted">选一个游戏，Unilang 会找到你启用的 mod。</p>
+      <div class="games"><button class="btn pri">Barotrauma（已找到）</button><button class="btn">手动选 mod 文件夹…</button></div>
+      <div class="steps"><div class="step"><b>1 选游戏</b><span class="muted small">从 Steam 库自动找</span></div><div class="step"><b>2 选 mod</b><span class="muted small">勾选要汉化的</span></div><div class="step"><b>3 开始</b><span class="muted small">导入并对照已有中文</span></div></div>
+    </div>
+  </div>
+</section>
+<script>
+for (const b of document.querySelectorAll('.tab')) b.onclick = () => {
+  for (const x of document.querySelectorAll('.tab')) x.setAttribute('aria-selected', x === b);
+  for (const s of document.querySelectorAll('section')) s.classList.toggle('on', s.id === b.dataset.t);
+};
+</script>
+</body>
+</html>

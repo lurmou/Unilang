@@ -236,6 +236,14 @@ async fn import_browse_edit_and_terms() {
     // 状态与设置。
     let (_, ov) = t.get("/api/overview").await;
     assert_eq!(ov["mods"][0]["percent"], 50.0);
+    let chars = ov["mods"][0]["chars"].as_u64().unwrap();
+    let todo = ov["mods"][0]["chars_todo"].as_u64().unwrap();
+    assert!(chars > 0 && todo > 0 && todo < chars, "{chars} {todo}");
+    // 建议：没有引擎；术语库已有一条，所以不提示导入官译。
+    let (_, adv) = t.get("/api/advice").await;
+    let ids: Vec<&str> = adv["items"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&"engines"), "{ids:?}");
+    assert!(!ids.iter().any(|i| i.starts_with("terms:")), "{ids:?}");
     let (code, s) = t
         .send(
             reqwest::Method::PUT,

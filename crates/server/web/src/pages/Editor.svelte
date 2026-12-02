@@ -27,6 +27,11 @@
   let strict = $state(false);
   let compare = $state<Compare | null>(null);
   let panel = $state<null | 'working' | 'deliver' | 'changelog' | 'replace'>(null);
+  // 从看板的建议跳过来时带着筛选。
+  $effect(() => {
+    const f = app.route.filter;
+    if (f && (f === 'doubt' || f === 'all' || f in UNIT_STATE)) filter = f as FilterKey;
+  });
   $effect(() => {
     const id = modId;
     void app.version;

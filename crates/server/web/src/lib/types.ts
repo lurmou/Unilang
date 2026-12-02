@@ -11,6 +11,7 @@ export interface Counts {
 export interface ModRow {
   id: number; game_id: string; name: string; root: string;
   counts: Counts; status: ModStatus; percent: number; doubt: number;
+  chars: number; chars_todo: number;
   workshop_id: number | null; title: string | null;
   remote_time_updated: number | null; last_checked: number | null;
 }
@@ -89,6 +90,11 @@ export function when(ts: number | null | undefined): string {
   const d = new Date(ts * 1000);
   const p = (n: number) => String(n).padStart(2, '0');
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+export interface Advice {
+  id: string; sig: string; level: 'warn' | 'info'; text: string;
+  href: string | null; job: Record<string, unknown> | null;
 }
 
 export function num(n: number): string {
