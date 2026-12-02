@@ -49,6 +49,38 @@ pub struct Options {
     pub dry_run: bool,
     /// 只翻译这些条目（界面里勾选的）；为空表示不限。
     pub only: Option<std::collections::HashSet<i64>>,
+    /// 给大模型看哪些上下文。
+    pub context: ContextOpts,
+}
+
+/// 大模型上下文开关。全开最准，关掉能省输入字数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextOpts {
+    /// 命中的术语。
+    pub terms: bool,
+    /// 翻译记忆里相似的已有译文。
+    pub examples: bool,
+    /// 同一文件里前后相邻的条目。
+    pub neighbors: bool,
+}
+
+impl Default for ContextOpts {
+    fn default() -> Self {
+        ContextOpts {
+            terms: true,
+            examples: true,
+            neighbors: true,
+        }
+    }
+}
+
+impl ContextOpts {
+    fn tag(self) -> String {
+        format!(
+            "t{}e{}n{}",
+            self.terms as u8, self.examples as u8, self.neighbors as u8
+        )
+    }
 }
 
 impl Default for Options {
@@ -58,6 +90,7 @@ impl Default for Options {
             limit: None,
             dry_run: false,
             only: None,
+            context: ContextOpts::default(),
         }
     }
 }
@@ -93,6 +126,8 @@ struct Pending {
     source: String,
     status: Status,
     old: Option<String>,
+    /// 前后相邻条目：「原文」或「原文 → 已有译文」。
+    nearby: Vec<String>,
 }
 
 /// 一条候选：来源引擎、`⟦n⟧` 风格的遮罩译文、还原后的译文、术语问题。
@@ -137,6 +172,7 @@ struct Ctx<'a> {
     term_version: String,
     matcher: &'a Matcher,
     masker: &'a Masker,
+    context: ContextOpts,
 }
 
 /// 本次运行中出了不可恢复错误（鉴权、额度、网络重试耗尽）的引擎，后续批次不再调用。
@@ -268,12 +304,14 @@ fn llm_context(items: &[Pending], cx: &Ctx<'_>) -> Result<Context> {
         ..Default::default()
     };
     for p in items {
-        for t in cx.matcher.relevant(&p.source) {
-            if ctx.terms.len() < 40 && seen.insert(t.source.to_lowercase()) {
-                ctx.terms.push((t.source.clone(), t.target.clone()));
+        if cx.context.terms {
+            for t in cx.matcher.relevant(&p.source) {
+                if ctx.terms.len() < 40 && seen.insert(t.source.to_lowercase()) {
+                    ctx.terms.push((t.source.clone(), t.target.clone()));
+                }
             }
         }
-        if ctx.examples.len() < 10 {
+        if cx.context.examples && ctx.examples.len() < 10 {
             let q = Query {
                 source: &p.source,
                 source_lang: &cx.sl,
@@ -360,6 +398,11 @@ async fn run_llm(
                         candidates: mt[i].iter().map(|c| c.bracketed.clone()).collect(),
                         problem: problems.get(&i).cloned(),
                         key: Some(items[i].key.clone()),
+                        nearby: if cx.context.neighbors {
+                            items[i].nearby.clone()
+                        } else {
+                            Vec::new()
+                        },
                     };
                     let key = cache_key(&[
                         "llm",
@@ -367,9 +410,11 @@ async fn run_llm(
                         &cx.sl,
                         &cx.tl,
                         &cx.term_version,
+                        &cx.context.tag(),
                         &item.source,
                         &item.candidates.join("\u{1e}"),
                         item.problem.as_deref().unwrap_or(""),
+                        &item.nearby.join("\u{1e}"),
                     ]);
                     (i, item, key)
                 })
@@ -498,23 +543,42 @@ pub fn translate(
         ];
         let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
         let term_version = store.term_version(&scope_refs, &langs.source, &langs.target)?;
-        let pending: Vec<Pending> = store
-            .units_with_translation(r.id, &r.target_lang)?
-            .into_iter()
-            .filter_map(|u| {
-                let (status, old) = match u.tr {
-                    Some(t) => (t.status, t.text),
+        let all = store.units_with_translation(r.id, &r.target_lang)?;
+        // 相邻条目只给一行摘要，太长的截断，免得撑大请求。
+        let brief = |i: usize| -> Option<String> {
+            let u = all.get(i)?;
+            let cut = |s: &str| s.chars().take(120).collect::<String>();
+            if u.source.trim().is_empty() {
+                return None;
+            }
+            Some(match u.tr.as_ref().and_then(|t| t.text.as_deref()) {
+                Some(t) if !t.trim().is_empty() => format!("{} → {}", cut(&u.source), cut(t)),
+                _ => cut(&u.source),
+            })
+        };
+        let pending: Vec<Pending> = all
+            .iter()
+            .enumerate()
+            .filter_map(|(i, u)| {
+                let (status, old) = match &u.tr {
+                    Some(t) => (t.status, t.text.clone()),
                     None => (Status::NEW, None),
                 };
                 let open = matches!(status.state, State::Untranslated | State::NeedsReview)
                     && !status.locked;
                 let picked = opts.only.as_ref().is_none_or(|o| o.contains(&u.unit_id));
-                (open && picked && !u.source.trim().is_empty()).then_some(Pending {
+                (open && picked && !u.source.trim().is_empty()).then(|| Pending {
                     unit_id: u.unit_id,
-                    key: u.key,
-                    source: u.source,
+                    key: u.key.clone(),
+                    source: u.source.clone(),
                     status,
                     old,
+                    nearby: i
+                        .checked_sub(1)
+                        .and_then(brief)
+                        .into_iter()
+                        .chain(brief(i + 1))
+                        .collect(),
                 })
             })
             .take(budget)
@@ -541,6 +605,7 @@ pub fn translate(
                     term_version: term_version.clone(),
                     matcher: &matcher,
                     masker: &masker,
+                    context: opts.context,
                 };
                 let mut cands: Vec<Option<Candidate>> = vec![None; chunk.len()];
                 for e in mt {

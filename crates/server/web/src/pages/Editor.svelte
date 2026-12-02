@@ -4,6 +4,7 @@
   import StatusPill from '../lib/StatusPill.svelte';
   import WordDiff from '../lib/WordDiff.svelte';
   import SourceText from '../lib/SourceText.svelte';
+  import TranslateButton from '../lib/TranslateButton.svelte';
   import { ORIGIN, UNIT_STATE, when, type Compare, type Diff, type Finding, type Unit, type UnitDetail, type UnitState } from '../lib/types';
 
   let { modId }: { modId?: number } = $props();
@@ -209,6 +210,8 @@
   });
 
   const dirty = $derived(!!unit && draft !== (unit.text ?? ''));
+  // 最近一次机器生成这条译文的引擎（历史按时间倒序）。
+  const filledBy = $derived(detail?.history.find((h) => h.kind === 'llm_fill' || h.kind === 'mt_fill') ?? null);
   const canReview = $derived(!!unit && (unit.state === 'draft' || unit.state === 'translated' || dirty));
 
   function replace(u: Unit) {
@@ -452,11 +455,6 @@
       busy = false;
     }
   }
-  function bulkTranslate() {
-    if (!sel.size) return;
-    submit({ kind: 'translate', mod_id: modId, only: [...sel] });
-    sel = new Set();
-  }
   async function undoLast() {
     if (!lastUndo) return;
     try {
@@ -650,7 +648,7 @@
         {#if lastUndo}<button class="link small" onclick={undoLast} title="撤销上一次批量修改">撤销：{lastUndo.label}</button>{/if}
         <span class="grow"></span>
         {#if mod.counts.untranslated + mod.counts.needs_review > 0}
-          <button class="btn sm" onclick={() => submit({ kind: 'translate', mod_id: mod.id })}>机翻剩余</button>
+          <TranslateButton modId={mod.id} label="机翻剩余" />
         {/if}
         <button class="btn sm" aria-pressed={panel === 'working'} onclick={() => (panel = panel === 'working' ? null : 'working')} title="译文从哪个文件读写">工作副本</button>
         <button class="btn sm" aria-pressed={panel === 'deliver'} onclick={() => (panel = panel === 'deliver' ? null : 'deliver')} title="按英文文件的结构导出，交给原作者">导出给作者</button>
@@ -778,7 +776,7 @@
           {#if sel.size < total}<button class="link small" onclick={selectAll} title="Ctrl+A">全选当前筛选 {total}</button>{/if}
           <button class="btn sm" disabled={busy} onclick={() => bulk('review', '校对通过')}>校对通过</button>
           {#if compare && compare.with_baseline > 0}<button class="btn sm" disabled={busy} onclick={() => bulk('adopt_baseline', '采用自带版')}>采用自带版</button>{/if}
-          <button class="btn sm" onclick={bulkTranslate} title="只翻其中未翻译、需复核的">机翻</button>
+          {#if modId}<TranslateButton modId={modId} only={[...sel]} up done={() => (sel = new Set())} />{/if}
           <button class="btn sm" disabled={busy} onclick={() => bulk('doubt', '标疑问')}>标疑问</button>
           <button class="btn sm" disabled={busy} onclick={() => bulk('undoubt', '取消疑问')}>取消疑问</button>
           <button class="link small" onclick={() => (sel = new Set())} title="Esc">取消选择</button>
@@ -803,6 +801,7 @@
             <span class="pill st-{unit.state}">{UNIT_STATE[unit.state]}</span>
             {#if unit.diff === 'modified'}<span class="pill c-base">已修订</span>{/if}
             {#if unit.origin}<span class="muted">· {ORIGIN[unit.origin] ?? unit.origin}</span>{/if}
+            {#if filledBy}<span class="muted" title="{when(filledBy.at)} 由 {filledBy.actor} 生成{filledBy.new !== unit.text ? '，之后改过' : ''}">· {filledBy.actor}{filledBy.new !== unit.text ? '（已改）' : ''}</span>{/if}
             {#if unit.locked}<span class="muted" title="人工改过，机器不会覆盖">· 已锁定</span>{/if}
           </h4>
           <textarea class="input" bind:this={textEl} bind:value={draft} placeholder="输入译文" aria-label="译文" disabled={unit.state === 'obsolete'}></textarea>

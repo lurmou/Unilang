@@ -5,6 +5,7 @@
   import StackBar, { SEGMENTS } from '../lib/StackBar.svelte';
   import AdvicePill from '../lib/AdvicePill.svelte';
   import Welcome from '../lib/Welcome.svelte';
+  import TranslateButton from '../lib/TranslateButton.svelte';
   import { num, when, type EngineRow, type ModRow, type ModStatus } from '../lib/types';
 
   const columns: { title: string; hint: string; statuses: ModStatus[] }[] = [
@@ -136,7 +137,7 @@
                 <button class="btn sm pri" onclick={() => go('#/mod/' + m.id)}>审校</button>
                 {#if hasUntranslated(m)}
                   <button class="btn sm" onclick={() => submit({ kind: 'pretranslate', mod_id: m.id })} title="用翻译记忆里完全相同的原文填草稿，不花额度">记忆填充</button>
-                  <button class="btn sm" onclick={() => submit({ kind: 'translate', mod_id: m.id })} title="用已启用的机翻引擎和大模型翻译剩下的条目">机翻</button>
+                  <TranslateButton modId={m.id} />
                 {/if}
                 <button class="btn sm" onclick={() => exportMod(m)} title="把译文写回 mod 目录">导出</button>
               </div>
