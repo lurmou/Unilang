@@ -15,3 +15,8 @@ incremental = false
 
 [profile.dev.package."*"]
 debug = false
+# 依赖优化编译：开发版里解析大文件（游戏本体中文）快很多，只在第一次编译时慢一点。
+opt-level = 2
+
+[profile.dev.package.unilang-formats]
+opt-level = 2

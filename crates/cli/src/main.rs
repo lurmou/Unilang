@@ -930,17 +930,17 @@ fn run_translate(
         .with_context(|| format!("没有 id 为 {mod_id} 的 mod"))?;
     let profile = reg.get(&m.game_id)?;
     let (mt, llm) = if opts.dry_run {
-        (Vec::new(), None)
+        (Vec::new(), Vec::new())
     } else {
         let (_, cfg) = load_engines(engines)?;
         let (mt, llm) = select_engines(&cfg, (mt_ids, llm_id, no_llm, no_mt))?;
-        if mt.is_empty() && llm.is_none() {
+        if mt.is_empty() && llm.is_empty() {
             anyhow::bail!("没有可用的引擎：运行 `unilang engine list` 查看密钥和启用状态");
         }
         (mt, llm)
     };
-    print_translate_header(&mt, llm.as_ref(), opts.dry_run);
-    let r = ops::translate::translate(store, profile, mod_id, &mt, llm.as_ref(), &opts)?;
+    print_translate_header(&mt, &llm, opts.dry_run);
+    let r = ops::translate::translate(store, profile, mod_id, &mt, &llm, &opts)?;
     if opts.dry_run {
         println!(
             "待翻译 {} 条，共 {} 字符（未调用任何引擎）",
@@ -958,75 +958,30 @@ fn run_translate(
 
 type EnginePick = (Option<Vec<String>>, Option<String>, bool, bool);
 
-/// 按命令行选择与配置里的启用状态挑出引擎。密钥缺失的机翻引擎跳过并提示。
+/// 按命令行选择与配置里的启用状态挑出引擎（与后台服务共用规则）。密钥缺失的跳过并提示。
 fn select_engines(
     cfg: &unilang_mt::EnginesConfig,
     pick: EnginePick,
-) -> Result<(
-    Vec<ops::translate::MtEngine>,
-    Option<ops::translate::LlmEngine>,
-)> {
-    use unilang_mt::Built;
-    use unilang_mt::config::Kind;
-    let (mt_ids, llm_id, no_llm, no_mt) = pick;
-    {
-        let mt_ids: Vec<String> = if no_mt {
-            Vec::new()
-        } else {
-            mt_ids.unwrap_or_else(|| {
-                cfg.engines
-                    .iter()
-                    .filter(|e| e.enabled && e.kind != Kind::Openai)
-                    .map(|e| e.id.clone())
-                    .collect()
-            })
-        };
-        let mut mt = Vec::new();
-        for id in &mt_ids {
-            let c = cfg
-                .get(id)
-                .with_context(|| format!("配置里没有引擎 `{id}`"))?;
-            match c.build() {
-                Ok(Built::Mt(e)) => mt.push(ops::translate::MtEngine {
-                    config: c.clone(),
-                    engine: e,
-                }),
-                Ok(Built::Llm(_)) => anyhow::bail!("`{id}` 是大模型，请用 --llm 指定"),
-                Err(e) => println!("跳过 {id}：{e}"),
-            }
-        }
-        let llm_id = if no_llm {
-            None
-        } else {
-            llm_id.or_else(|| {
-                cfg.engines
-                    .iter()
-                    .find(|e| e.enabled && e.kind == Kind::Openai)
-                    .map(|e| e.id.clone())
-            })
-        };
-        let llm = match llm_id {
-            Some(id) => {
-                let c = cfg
-                    .get(&id)
-                    .with_context(|| format!("配置里没有引擎 `{id}`"))?;
-                match c.build()? {
-                    Built::Llm(e) => Some(ops::translate::LlmEngine {
-                        config: c.clone(),
-                        engine: e,
-                    }),
-                    Built::Mt(_) => anyhow::bail!("`{id}` 不是大模型"),
-                }
-            }
-            None => None,
-        };
-        Ok((mt, llm))
+) -> Result<(Vec<ops::translate::MtEngine>, Vec<ops::translate::LlmEngine>)> {
+    let (mt, llm, no_llm, no_mt) = pick;
+    let (mt, llm, notes) = ops::env::select_engines(
+        cfg,
+        &ops::env::Pick {
+            mt,
+            llm,
+            no_llm,
+            no_mt,
+        },
+    )?;
+    for n in notes {
+        println!("{n}");
     }
+    Ok((mt, llm))
 }
 
 fn print_translate_header(
     mt: &[ops::translate::MtEngine],
-    llm: Option<&ops::translate::LlmEngine>,
+    llm: &[ops::translate::LlmEngine],
     dry_run: bool,
 ) {
     if dry_run {
@@ -1040,7 +995,14 @@ fn print_translate_header(
         } else {
             names.join(" → ")
         },
-        llm.map_or("无", |l| l.config.id.as_str())
+        if llm.is_empty() {
+            "无".into()
+        } else {
+            llm.iter()
+                .map(|l| l.config.id.as_str())
+                .collect::<Vec<_>>()
+                .join(" → ")
+        }
     );
 }
 
@@ -1231,16 +1193,12 @@ fn run_play(
             let profile = reg.get(&game)?;
             let path = engines_path(engines)?;
             let (mt, llm) = if dry_run || no_engines || !path.exists() {
-                (Vec::new(), None)
+                (Vec::new(), Vec::new())
             } else {
                 let (_, cfg) = load_engines(Some(path))?;
                 select_engines(&cfg, (None, None, false, false))?
             };
-            print_translate_header(
-                &mt,
-                llm.as_ref(),
-                dry_run || (mt.is_empty() && llm.is_none()),
-            );
+            print_translate_header(&mt, &llm, dry_run || (mt.is_empty() && llm.is_empty()));
             let opts = ops::personal::Options {
                 dry_run,
                 backup_dir: backup_dir()?.join(&game),
@@ -1250,7 +1208,7 @@ fn run_play(
                 },
                 exclude: Vec::new(),
             };
-            let r = ops::personal::sync(store, profile, g.as_ref(), &mt, llm.as_ref(), &opts)?;
+            let r = ops::personal::sync(store, profile, g.as_ref(), &mt, &llm, &opts)?;
             print_personal(&r, dry_run);
         }
         PlayCmd::Remove { game, game_dir } => {

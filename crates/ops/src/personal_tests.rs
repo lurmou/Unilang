@@ -87,7 +87,7 @@ fn dry_run_plans_without_writing() {
         &p,
         &g,
         &[],
-        None,
+        &[],
         &Options {
             dry_run: true,
             ..opts(d.path())
@@ -120,7 +120,7 @@ fn dry_run_plans_without_writing() {
         &p,
         &g,
         &[],
-        None,
+        &[],
         &Options {
             dry_run: true,
             exclude: vec![raw],
@@ -164,7 +164,7 @@ fn builds_pack_from_tm_and_skips_covered_keys() {
     );
     crate::tm::import_tmx(&mut s, &tmx, "barotrauma").unwrap();
 
-    let r = sync(&mut s, &p, &g, &[], None, &opts(d.path())).unwrap();
+    let r = sync(&mut s, &p, &g, &[], &[], &opts(d.path())).unwrap();
     assert_eq!(r.tm_filled, 2);
     let plan: Vec<_> = r
         .mods
@@ -207,7 +207,7 @@ fn builds_pack_from_tm_and_skips_covered_keys() {
     assert_eq!(b_status, unilang_core::ModStatus::Published);
 
     // 再跑一次：不重复加入加载列表，结果一致。
-    let r2 = sync(&mut s, &p, &g, &[], None, &opts(d.path())).unwrap();
+    let r2 = sync(&mut s, &p, &g, &[], &[], &opts(d.path())).unwrap();
     assert!(!r2.install.unwrap().enabled_now);
     assert_eq!(
         std::fs::read_to_string(pack.join("Texts/001_Mod_A/Texts_English.xml")).unwrap(),
@@ -232,7 +232,7 @@ fn nothing_to_pack_removes_existing_pack() {
         .unwrap()
         .clone();
     let mut s = Store::open_in_memory().unwrap();
-    let r = sync(&mut s, &p, &g, &[], None, &opts(d.path())).unwrap();
+    let r = sync(&mut s, &p, &g, &[], &[], &opts(d.path())).unwrap();
     assert!(
         r.install.is_none() && !r.removed_pack,
         "TM 为空：没有译文可打包，也没有旧包"

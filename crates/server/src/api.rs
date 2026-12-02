@@ -182,6 +182,9 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/games/{id}/exclude", axum::routing::put(game_exclude))
         .route("/api/games/{id}/play/preview", get(play_preview))
         .route("/api/engines", get(engines))
+        .route("/api/engines/order", post(engines_order))
+        .route("/api/engines/test", post(engine_test))
+        .route("/api/engines/{id}", axum::routing::put(engine_put).delete(engine_delete))
         .route("/api/advice", get(advice))
         .route("/api/mods/{id}/translate/estimate", post(translate_estimate))
         .route("/api/settings", get(settings_get).put(settings_put))
@@ -1032,33 +1035,208 @@ async fn game_mods(State(st): S, Path(id): Path<String>) -> R<Value> {
     Ok(Json(v))
 }
 
+/// 密钥末尾 4 位，界面显示「••••3f9a」用；读不到时为空。
+fn key_hint(s: &Option<unilang_mt::config::Secret>) -> Option<String> {
+    let v = s.as_ref()?.resolve().ok()?;
+    let tail: String = v.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    Some(tail)
+}
+
+fn kind_name(k: unilang_mt::config::Kind) -> &'static str {
+    use unilang_mt::config::Kind::*;
+    match k {
+        Deepl => "deepl",
+        Microsoft => "microsoft",
+        Google => "google",
+        Tencent => "tencent",
+        Baidu => "baidu",
+        Openai => "openai",
+    }
+}
+
+/// 引擎出错的说明：给界面一个短标签和下一步怎么做。
+fn error_json(e: &unilang_mt::EngineError) -> Value {
+    use unilang_mt::EngineError::*;
+    let (code, label) = match e {
+        Quota(_) => ("quota", "额度用完"),
+        RateLimited { .. } => ("rate", "被限流"),
+        Auth(_) => ("auth", "密钥无效"),
+        Config(m) if m.contains("找不到密钥") || m.contains("缺少") => ("nokey", "未填密钥"),
+        Config(_) => ("config", "配置有误"),
+        Network(_) => ("network", "连不上"),
+        Server { .. } => ("server", "服务出错"),
+        Client { .. } => ("client", "请求被拒"),
+        BadResponse(_) => ("bad", "返回异常"),
+    };
+    json!({ "code": code, "label": label, "detail": e.to_string() })
+}
+
+/// 本机 Ollama 是否在运行（只看 11434 端口能不能连上）。
+fn ollama_running() -> bool {
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], 11434)),
+        std::time::Duration::from_millis(300),
+    )
+    .is_ok()
+}
+
 async fn engines(State(st): S) -> R<Value> {
     let path = st.engines_path.clone();
+    let tests = st.engine_tests.lock().expect("测试结果锁").clone();
     let v = db(&st, move |s, _| {
-        if !path.exists() {
-            return Ok(json!({ "configured": false, "path": path.display().to_string(), "items": [] }));
-        }
-        let cfg = unilang_ops::env::load_engines(&path)?;
+        let cfg = unilang_ops::env::load_engines_or_empty(&path)?;
         let month = unilang_mt::engines::utc_month_now();
         let mut items = Vec::new();
         for e in &cfg.engines {
             let u = s.usage(&e.id, &month)?;
-            let ready = e.build().err().map(|x| x.to_string());
+            let built = e.build().err();
             items.push(json!({
                 "id": e.id,
+                "kind": kind_name(e.kind),
                 "llm": e.kind == unilang_mt::config::Kind::Openai,
                 "enabled": e.enabled,
-                "ready": ready.is_none(),
-                "problem": ready,
+                "ready": built.is_none(),
+                "problem": built.as_ref().map(|x| x.to_string()),
+                "error": built.as_ref().map(error_json).or_else(|| tests.get(&e.id).cloned()),
                 "used": u.chars,
                 "limit": e.monthly_chars,
                 "exhausted": u.exhausted,
+                "exhausted_note": u.note,
+                "region": e.region,
+                "model": e.model,
+                "base_url": e.base_url,
+                "json_mode": e.json_mode,
+                "key_hint": key_hint(&e.key),
+                "secret_hint": key_hint(&e.secret),
             }));
         }
-        Ok(json!({ "configured": true, "path": path.display().to_string(), "month": month, "items": items }))
+        Ok(json!({
+            "configured": path.exists(),
+            "path": path.display().to_string(),
+            "month": month,
+            "ollama": ollama_running(),
+            "items": items,
+        }))
     })
     .await?;
     Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct EngineBody {
+    kind: Option<unilang_mt::config::Kind>,
+    enabled: Option<bool>,
+    /// 0 或不填上限都在界面上叫「不限」；这里用 `limit_set` 区分「没改」。
+    #[serde(default)]
+    limit_set: bool,
+    monthly_chars: Option<u64>,
+    region: Option<String>,
+    model: Option<String>,
+    base_url: Option<String>,
+    json_mode: Option<bool>,
+    key: Option<String>,
+    secret: Option<String>,
+}
+
+impl EngineBody {
+    fn input(self, id: String) -> unilang_ops::env::EngineInput {
+        unilang_ops::env::EngineInput {
+            id,
+            kind: self.kind,
+            enabled: self.enabled,
+            monthly_chars: self.limit_set.then_some(self.monthly_chars.filter(|n| *n > 0)),
+            region: self.region,
+            model: self.model,
+            base_url: self.base_url,
+            json_mode: self.json_mode,
+            key: self.key,
+            secret: self.secret,
+        }
+    }
+}
+
+/// 新增或修改引擎；密钥存进系统钥匙串，不写进配置文件。
+async fn engine_put(State(st): S, Path(id): Path<String>, Json(b): Json<EngineBody>) -> R<Value> {
+    let path = st.engines_path.clone();
+    let inp = b.input(id.clone());
+    tokio::task::spawn_blocking(move || unilang_ops::env::upsert_engine(&path, &inp))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    st.engine_tests.lock().expect("测试结果锁").remove(&id);
+    st.runner.notify_changed(None);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn engine_delete(State(st): S, Path(id): Path<String>) -> R<Value> {
+    let path = st.engines_path.clone();
+    let done = tokio::task::spawn_blocking(move || unilang_ops::env::delete_engine(&path, &id))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    if !done {
+        return Err(not_found("引擎"));
+    }
+    st.runner.notify_changed(None);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct OrderBody {
+    ids: Vec<String>,
+}
+
+async fn engines_order(State(st): S, Json(b): Json<OrderBody>) -> R<Value> {
+    let path = st.engines_path.clone();
+    tokio::task::spawn_blocking(move || unilang_ops::env::reorder_engines(&path, &b.ids))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    st.runner.notify_changed(None);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct EngineTestBody {
+    id: String,
+    #[serde(flatten)]
+    engine: EngineBody,
+    text: String,
+    #[serde(default = "zh_hans")]
+    target: String,
+}
+
+fn zh_hans() -> String {
+    "zh-Hans".into()
+}
+
+/// 「试一句」：用界面上还没保存的设置（含新填的密钥）翻译一句。不记用量。
+async fn engine_test(State(st): S, Json(b): Json<EngineTestBody>) -> R<Value> {
+    if b.text.trim().is_empty() || b.text.chars().count() > 500 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "试译内容要在 1~500 字之间".into()));
+    }
+    let path = st.engines_path.clone();
+    let id = b.id.clone();
+    let (text, target) = (b.text, b.target);
+    let inp = b.engine.input(b.id);
+    let r = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let cfg = unilang_ops::env::load_engines_or_empty(&path)?;
+        let c = unilang_ops::env::merge_engine(cfg.get(&inp.id), &inp)?;
+        Ok(match unilang_ops::env::test_engine(&c, &text, &target) {
+            Ok((out, ms)) => json!({ "ok": true, "text": out, "ms": ms as u64 }),
+            Err(e) => json!({ "ok": false, "error": error_json(&e) }),
+        })
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    // 记住失败原因，列表里显示「密钥无效」等；成功就清掉。
+    let mut t = st.engine_tests.lock().expect("测试结果锁");
+    match r.get("error") {
+        Some(e) => {
+            t.insert(id, e.clone());
+        }
+        None => {
+            t.remove(&id);
+        }
+    }
+    Ok(Json(r))
 }
 
 #[derive(Deserialize)]
@@ -1090,7 +1268,7 @@ async fn translate_estimate(
             ..Default::default()
         };
         let profile = app.reg.get(&m.game_id).map_err(anyhow::Error::from)?;
-        let r = unilang_ops::translate::translate(s, profile, id, &[], None, &opts)?;
+        let r = unilang_ops::translate::translate(s, profile, id, &[], &[], &opts)?;
         let month = unilang_mt::engines::utc_month_now();
         let mut engines = Vec::new();
         let mut notes = Vec::new();
@@ -1222,14 +1400,54 @@ async fn play_preview(State(st): S, Path(id): Path<String>) -> R<Value> {
             translate: Default::default(),
             exclude,
         };
-        let r = unilang_ops::personal::sync(s, profile, g.as_ref(), &[], None, &opts)?;
+        let r = unilang_ops::personal::sync(s, profile, g.as_ref(), &[], &[], &opts)?;
+        let status: std::collections::HashMap<i64, ModStatus> =
+            unilang_ops::status(s)?.into_iter().map(|m| (m.id, m.status)).collect();
+        let core = g.enabled_mods().ok().and_then(|v| v.into_iter().find(|m| m.core)).map(|m| m.name);
         let mods: Vec<Value> = r
             .mods
             .iter()
-            .map(|m| json!({ "name": m.name, "order": m.order, "mod_id": m.mod_id, "keys": m.source_keys, "covered": m.covered, "packed": m.packed, "missing": m.missing }))
+            .map(|m| {
+                let from = match m.provider.as_deref() {
+                    None => None,
+                    Some(p) if p == m.name => Some("mod 自带".to_owned()),
+                    Some(p) if Some(p) == core.as_deref() => Some("游戏本体".to_owned()),
+                    Some(p) => Some(p.to_owned()),
+                };
+                json!({
+                    "name": m.name, "order": m.order, "mod_id": m.mod_id, "keys": m.source_keys,
+                    "covered": m.covered, "packed": m.packed, "missing": m.missing,
+                    "missing_chars": m.missing_chars, "from": from,
+                    "has_update": m.mod_id.and_then(|i| status.get(&i)).is_some_and(|s| *s == ModStatus::HasUpdate),
+                })
+            })
             .collect();
         let skipped: Vec<Value> = r.skipped.iter().map(|(n, w)| json!({ "name": n, "why": w })).collect();
-        Ok(json!({ "mods": mods, "skipped": skipped }))
+        let pack = unilang_ops::personal::pack_info(g.as_ref())
+            .map(|(n, at)| json!({ "entries": n, "updated_at": at }));
+        // 机翻还剩多少本月额度（启用且密钥可用的机翻引擎；有一个不限就是不限）。
+        let mut budget: Option<u64> = Some(0);
+        let mut mt_ready = 0;
+        if let Ok(cfg) = unilang_ops::env::load_engines_or_empty(&app.engines_path) {
+            let month = unilang_mt::engines::utc_month_now();
+            for e in cfg.engines.iter().filter(|e| e.enabled && e.kind != unilang_mt::config::Kind::Openai && e.build().is_ok()) {
+                let u = s.usage(&e.id, &month)?;
+                if u.exhausted {
+                    continue;
+                }
+                mt_ready += 1;
+                budget = match (budget, e.monthly_chars) {
+                    (Some(b), Some(l)) => Some(b + l.saturating_sub(u.chars)),
+                    _ => None,
+                };
+            }
+        }
+        Ok(json!({
+            "mods": mods, "skipped": skipped, "pack": pack,
+            "game_dir": g.game_dir().display().to_string(),
+            "running": unilang_games::running(g.process_names()),
+            "mt_engines": mt_ready, "mt_budget": budget,
+        }))
     })
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;

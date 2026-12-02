@@ -363,3 +363,47 @@ async fn serves_embedded_ui_with_security_headers() {
         404
     );
 }
+
+/// 界面里管理引擎：新增、改、排序、删除；不需要密钥的本地大模型不碰钥匙串。
+#[tokio::test(flavor = "multi_thread")]
+async fn engines_crud_from_ui() {
+    let t = start().await;
+    let (_, list) = t.get("/api/engines").await;
+    assert_eq!((list["configured"].as_bool(), list["items"].as_array().unwrap().len()), (Some(false), 0));
+
+    for id in ["local", "local2"] {
+        let (code, r) = t
+            .send(reqwest::Method::PUT, &format!("/api/engines/{id}"), json!({ "kind": "openai", "base_url": "http://127.0.0.1:9/v1", "model": "m" }))
+            .await;
+        assert_eq!(code, 200, "{r}");
+    }
+    let (code, _) = t
+        .send(reqwest::Method::PUT, "/api/engines/local", json!({ "enabled": false, "limit_set": true, "monthly_chars": 1000 }))
+        .await;
+    assert_eq!(code, 200);
+    let (code, _) = t
+        .send(reqwest::Method::POST, "/api/engines/order", json!({ "ids": ["local2", "local"] }))
+        .await;
+    assert_eq!(code, 200);
+    let (_, list) = t.get("/api/engines").await;
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items[0]["id"], "local2");
+    assert_eq!((items[1]["enabled"].as_bool(), items[1]["limit"].as_u64()), (Some(false), Some(1000)));
+    assert_eq!(items[1]["kind"], "openai");
+
+    // 连不上的地址：试一句返回失败原因，列表里记住。
+    let (code, r) = t
+        .send(reqwest::Method::POST, "/api/engines/test", json!({ "id": "local2", "text": "Hello" }))
+        .await;
+    assert_eq!((code, r["ok"].as_bool()), (200, Some(false)), "{r}");
+    assert_eq!(r["error"]["code"], "network");
+    let (_, list) = t.get("/api/engines").await;
+    assert_eq!(list["items"][0]["error"]["label"], "连不上");
+
+    let (code, _) = t.send(reqwest::Method::PUT, "/api/engines/bad%20id", json!({ "kind": "deepl" })).await;
+    assert_eq!(code, 400);
+    let (code, _) = t.send(reqwest::Method::DELETE, "/api/engines/local", json!({})).await;
+    assert_eq!(code, 200);
+    let (code, _) = t.send(reqwest::Method::DELETE, "/api/engines/local", json!({})).await;
+    assert_eq!(code, 404);
+}

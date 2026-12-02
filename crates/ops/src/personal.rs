@@ -57,6 +57,10 @@ pub struct ModPlan {
     pub packed: usize,
     /// 还没有译文的条数。
     pub missing: usize,
+    /// 已有中文主要来自哪个包（可能是 mod 自己、游戏本体或别的汉化包）。只在试跑时算。
+    pub provider: Option<String>,
+    /// 还缺的条目的英文字符数（估算机翻用量）。只在试跑时算。
+    pub missing_chars: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -70,10 +74,30 @@ pub struct Report {
     pub removed_pack: bool,
 }
 
-fn parse_keyed(path: &Path) -> Option<Vec<(String, String)>> {
+type Parsed = std::sync::Arc<Vec<(String, String)>>;
+
+/// 解析结果按（路径、修改时间、大小）缓存：打包预览会反复读游戏本体的大文件。
+fn parse_keyed(path: &Path) -> Option<Parsed> {
+    use std::sync::{Mutex, OnceLock};
+    type Key = (PathBuf, Option<std::time::SystemTime>, u64);
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Key, Parsed)>>> = OnceLock::new();
+    let meta = std::fs::metadata(path).ok()?;
+    let key: Key = (path.to_path_buf(), meta.modified().ok(), meta.len());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((k, v)) = cache.lock().ok()?.get(path)
+        && *k == key
+    {
+        return Some(v.clone());
+    }
     let text = std::fs::read_to_string(path).ok()?;
     let p = unilang_formats::parse(FormatKind::XmlKeyed, &text).ok()?;
-    Some(p.entries.into_iter().map(|e| (e.key, e.value)).collect())
+    let v: Parsed = std::sync::Arc::new(p.entries.into_iter().map(|e| (e.key, e.value)).collect());
+    let mut c = cache.lock().ok()?;
+    if c.len() > 256 {
+        c.clear();
+    }
+    c.insert(path.to_path_buf(), (key, v.clone()));
+    Some(v)
 }
 
 /// 所有启用的包（含本体）里已有的目标语言 key → (译文, 提供者)。先出现的优先。
@@ -82,9 +106,10 @@ fn existing_target(mods: &[EnabledMod], lang: &str) -> HashMap<String, (String, 
     for m in mods {
         for t in m.texts.iter().filter(|t| t.lang == lang) {
             if let Some(entries) = parse_keyed(&rel_path(&m.root, &t.rel)) {
-                for (k, v) in entries {
+                for (k, v) in entries.iter() {
                     if !v.trim().is_empty() {
-                        out.entry(k).or_insert_with(|| (v, m.name.clone()));
+                        out.entry(k.clone())
+                            .or_insert_with(|| (v.clone(), m.name.clone()));
                     }
                 }
             }
@@ -107,7 +132,7 @@ pub fn sync(
     profile: &Profile,
     game: &dyn Game,
     mt: &[MtEngine],
-    llm: Option<&LlmEngine>,
+    llm: &[LlmEngine],
     opts: &Options,
 ) -> Result<Report> {
     if !opts.dry_run {
@@ -136,14 +161,25 @@ pub fn sync(
         }
         if opts.dry_run {
             let mut seen = std::collections::HashSet::new();
-            let keys: Vec<String> = files
+            // (key, 英文)
+            let keys: Vec<(String, String)> = files
                 .iter()
                 .filter_map(|f| parse_keyed(&rel_path(&m.root, f)))
-                .flatten()
-                .map(|(k, _)| k)
-                .filter(|k| seen.insert(k.clone()))
+                .flat_map(|v| v.iter().cloned().collect::<Vec<_>>())
+                .filter(|(k, _)| seen.insert(k.clone()))
                 .collect();
-            let covered = keys.iter().filter(|k| existing.contains_key(*k)).count();
+            let covered = keys.iter().filter(|(k, _)| existing.contains_key(k)).count();
+            // 中文主要由谁提供（条数最多的那个包）。
+            let mut by: HashMap<&str, usize> = HashMap::new();
+            for (k, _) in &keys {
+                if let Some((_, p)) = existing.get(k) {
+                    *by.entry(p.as_str()).or_default() += 1;
+                }
+            }
+            let provider = by
+                .into_iter()
+                .max_by_key(|(_, n)| *n)
+                .map(|(p, _)| p.to_owned());
             // 库里已经有的译文（以前同步过、或工作室模式翻过）也会进汉化包。
             let mod_id = match canonical_root(&m.root) {
                 Ok(root) => store.find_mod(&profile.id, &root.to_string_lossy())?,
@@ -159,8 +195,13 @@ pub fn sync(
             }
             let packed = keys
                 .iter()
-                .filter(|k| !existing.contains_key(*k) && have.contains(*k))
+                .filter(|(k, _)| !existing.contains_key(k) && have.contains(k))
                 .count();
+            let missing_chars = keys
+                .iter()
+                .filter(|(k, _)| !existing.contains_key(k) && !have.contains(k))
+                .map(|(_, s)| s.chars().count() as u64)
+                .sum();
             rep.mods.push(ModPlan {
                 name: m.name.clone(),
                 order: m.order,
@@ -169,6 +210,8 @@ pub fn sync(
                 covered,
                 packed,
                 missing: keys.len() - covered - packed,
+                provider,
+                missing_chars,
             });
             continue;
         }
@@ -259,7 +302,7 @@ pub fn sync(
     for (_, mod_id, _, _) in &tracked {
         rep.tm_filled += crate::tm::pretranslate(store, *mod_id)?.filled;
     }
-    if !mt.is_empty() || llm.is_some() {
+    if !mt.is_empty() || !llm.is_empty() {
         let mut total = translate::Report::default();
         for (_, mod_id, _, _) in &tracked {
             let r = translate::translate(store, profile, *mod_id, mt, llm, &opts.translate)?;
@@ -338,6 +381,40 @@ pub fn sync(
     }
     rep.install = Some(inst);
     Ok(rep)
+}
+
+/// 已安装的汉化包：（条数，最后修改时间 unix 秒）。没安装时为空。
+pub fn pack_info(game: &dyn Game) -> Option<(usize, i64)> {
+    let dir = game.pack_dir();
+    if !dir.exists() {
+        return None;
+    }
+    let (mut n, mut newest) = (0usize, 0i64);
+    let mut stack = vec![dir];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).ok()?.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if let Ok(t) = e.metadata().and_then(|m| m.modified())
+                && let Ok(s) = t.duration_since(std::time::UNIX_EPOCH)
+            {
+                newest = newest.max(s.as_secs() as i64);
+            }
+            let manifest = p
+                .file_name()
+                .is_some_and(|f| f.eq_ignore_ascii_case("filelist.xml"));
+            if !manifest
+                && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml"))
+                && let Some(v) = parse_keyed(&p)
+            {
+                n += v.len();
+            }
+        }
+    }
+    Some((n, newest))
 }
 
 /// 卸载个人汉化包。

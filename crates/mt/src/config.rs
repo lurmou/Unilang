@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::engine::{Engine, EngineError};
 use crate::engines::{Baidu, DeepL, Google, Microsoft, Tencent};
@@ -12,17 +12,32 @@ use crate::llm::OpenAiCompat;
 
 pub const KEYRING_SERVICE: &str = "unilang";
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Secret {
     /// 环境变量名。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<String>,
     /// 钥匙串条目名（服务名固定为 `unilang`）。用 `unilang engine set-key` 写入。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub keyring: Option<String>,
+    /// 只在内存里：界面「试一句」时用还没保存的密钥。不会读写配置文件。
+    #[serde(skip)]
+    pub value: Option<String>,
 }
 
 impl Secret {
+    /// 钥匙串里有没有这个条目（不读出内容的用途：界面显示「已保存」）。
+    pub fn is_set(&self) -> bool {
+        self.value.is_some() || self.resolve().is_ok()
+    }
+
     pub fn resolve(&self) -> Result<String, EngineError> {
+        if let Some(v) = &self.value
+            && !v.trim().is_empty()
+        {
+            return Ok(v.trim().to_owned());
+        }
         if let Some(name) = &self.env
             && let Ok(v) = std::env::var(name)
             && !v.trim().is_empty()
@@ -71,7 +86,7 @@ pub fn store_secret(name: &str, value: &str) -> Result<(), EngineError> {
         .map_err(|e| EngineError::Config(format!("写入钥匙串失败：{e}")))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Deepl,
@@ -83,7 +98,7 @@ pub enum Kind {
     Openai,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
     pub id: String,
@@ -92,18 +107,26 @@ pub struct EngineConfig {
     #[serde(default = "yes")]
     pub enabled: bool,
     /// 每月免费字符额度；超过后本月跳过。不填表示不限。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub monthly_chars: Option<u64>,
     /// 主密钥：DeepL / 微软 / Google 的 key，腾讯的 SecretId，百度的 appid，大模型的 API key。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<Secret>,
     /// 第二密钥：腾讯的 SecretKey、百度的密钥。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub secret: Option<Secret>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     /// 微软 / 腾讯的地域。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
     /// 大模型名。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
     /// 大模型是否发送 `response_format: json_object`（部分本地模型不支持时关掉）。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub json_mode: Option<bool>,
 }
 
@@ -111,7 +134,7 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnginesConfig {
     #[serde(default, rename = "engine")]
@@ -150,6 +173,15 @@ impl EnginesConfig {
 
     pub fn get(&self, id: &str) -> Option<&EngineConfig> {
         self.engines.iter().find(|e| e.id == id)
+    }
+
+    /// 写回 `engines.toml`（界面修改后保存）。原文件里的注释不保留。
+    pub fn to_toml(&self) -> Result<String, String> {
+        let body = toml::to_string(self).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "# Unilang 翻译引擎配置（界面里修改会写回这里；密钥在系统钥匙串，不在这个文件）\n\
+             # 机翻引擎按顺序使用，额度用完或出错时剩下的条目交给下一个；大模型同理。\n\n{body}"
+        ))
     }
 }
 
@@ -301,14 +333,31 @@ mod tests {
         unsafe { std::env::set_var("UNILANG_TEST_SECRET_X", " abc ") };
         let s = Secret {
             env: Some("UNILANG_TEST_SECRET_X".into()),
-            keyring: None,
+            ..Default::default()
         };
         assert_eq!(s.resolve().unwrap(), "abc");
         let none = Secret {
             env: Some("UNILANG_TEST_SECRET_NOPE".into()),
-            keyring: None,
+            ..Default::default()
         };
         assert!(matches!(none.resolve(), Err(EngineError::Config(_))));
+        let inline = Secret {
+            env: Some("UNILANG_TEST_SECRET_NOPE".into()),
+            value: Some(" k ".into()),
+            ..Default::default()
+        };
+        assert_eq!(inline.resolve().unwrap(), "k", "试一句用的临时密钥优先");
+    }
+
+    #[test]
+    fn to_toml_round_trips_without_inline_secret() {
+        let mut c = EnginesConfig::from_toml(TEMPLATE).unwrap();
+        c.engines[0].key.as_mut().unwrap().value = Some("明文".into());
+        let text = c.to_toml().unwrap();
+        assert!(!text.contains("明文"), "临时密钥不能写进文件");
+        let mut back = EnginesConfig::from_toml(&text).unwrap();
+        back.engines[0].key.as_mut().unwrap().value = Some("明文".into());
+        assert_eq!(back, c);
     }
 
     #[test]

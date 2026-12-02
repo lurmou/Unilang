@@ -124,7 +124,7 @@ fn texts(s: &Store, mod_id: i64) -> Vec<(String, Option<String>, State, bool)> {
 fn mt_fills_drafts_and_second_run_is_noop() {
     let (_d, mut s, p, id) = setup();
     let (e, raw) = fake("a", dict);
-    let rep = translate(&mut s, &p, id, &[e], None, &Options::default()).unwrap();
+    let rep = translate(&mut s, &p, id, &[e], &[], &Options::default()).unwrap();
     assert_eq!((rep.considered, rep.mt_filled, rep.failed.len()), (3, 3, 0));
     let t = texts(&s, id);
     assert_eq!(
@@ -136,7 +136,7 @@ fn mt_fills_drafts_and_second_run_is_noop() {
     assert_eq!(*raw.calls.borrow(), 1);
 
     let (e2, raw2) = fake("a", dict);
-    let rep2 = translate(&mut s, &p, id, &[e2], None, &Options::default()).unwrap();
+    let rep2 = translate(&mut s, &p, id, &[e2], &[], &Options::default()).unwrap();
     assert_eq!(rep2.considered, 0, "草稿不再重复翻译");
     assert_eq!(*raw2.calls.borrow(), 0);
 }
@@ -145,7 +145,7 @@ fn mt_fills_drafts_and_second_run_is_noop() {
 fn cache_avoids_second_call_for_same_text() {
     let (_d, mut s, p, id) = setup();
     let (e, _) = fake("a", dict);
-    translate(&mut s, &p, id, &[e], None, &Options::default()).unwrap();
+    translate(&mut s, &p, id, &[e], &[], &Options::default()).unwrap();
     // 把译文清回未翻译，模拟另一个 mod 有同样的原文。
     let r = &s.resources(id).unwrap()[0];
     for u in s.units(r.id).unwrap() {
@@ -153,7 +153,7 @@ fn cache_avoids_second_call_for_same_text() {
             .unwrap();
     }
     let (e2, raw2) = fake("a", dict);
-    let rep = translate(&mut s, &p, id, &[e2], None, &Options::default()).unwrap();
+    let rep = translate(&mut s, &p, id, &[e2], &[], &Options::default()).unwrap();
     assert_eq!((rep.mt_filled, rep.cache_hits), (3, 3));
     assert_eq!(*raw2.calls.borrow(), 0);
 }
@@ -163,7 +163,7 @@ fn quota_error_falls_through_and_is_remembered() {
     let (_d, mut s, p, id) = setup();
     let (a, _) = fake("a", |_| Err(EngineError::Quota("456".into())));
     let (b, _) = fake("b", dict);
-    let rep = translate(&mut s, &p, id, &[a, b], None, &Options::default()).unwrap();
+    let rep = translate(&mut s, &p, id, &[a, b], &[], &Options::default()).unwrap();
     assert_eq!(rep.mt_filled, 3);
     assert!(
         rep.skipped
@@ -181,7 +181,7 @@ fn monthly_limit_skips_engine() {
     let (mut a, raw) = fake("a", dict);
     a.config.monthly_chars = Some(5);
     let (b, _) = fake("b", dict);
-    let rep = translate(&mut s, &p, id, &[a, b], None, &Options::default()).unwrap();
+    let rep = translate(&mut s, &p, id, &[a, b], &[], &Options::default()).unwrap();
     assert_eq!(*raw.calls.borrow(), 0);
     assert_eq!(rep.mt_filled, 3);
 }
@@ -190,7 +190,7 @@ fn monthly_limit_skips_engine() {
 fn lost_placeholder_is_failure_without_llm() {
     let (_d, mut s, p, id) = setup();
     let (e, _) = fake("a", |t| dict(&t.replace("⟦0⟧", "")));
-    let rep = translate(&mut s, &p, id, &[e], None, &Options::default()).unwrap();
+    let rep = translate(&mut s, &p, id, &[e], &[], &Options::default()).unwrap();
     assert_eq!(rep.mt_filled, 2);
     assert_eq!(rep.failed.len(), 1);
     assert_eq!(rep.failed[0].0, "a.two");
@@ -207,7 +207,7 @@ fn term_violation_marks_doubt_without_llm() {
     )
     .unwrap();
     let (e, _) = fake("a", dict);
-    let rep = translate(&mut s, &p, id, &[e], None, &Options::default()).unwrap();
+    let rep = translate(&mut s, &p, id, &[e], &[], &Options::default()).unwrap();
     assert_eq!(rep.doubtful, 1);
     let t = texts(&s, id);
     assert!(t[0].3, "a.one 没用规定译法：标有疑问");
@@ -222,7 +222,7 @@ fn dry_run_and_limit() {
         &p,
         id,
         &[e],
-        None,
+        &[],
         &Options {
             dry_run: true,
             ..Default::default()
@@ -239,7 +239,7 @@ fn dry_run_and_limit() {
         &p,
         id,
         &[e],
-        None,
+        &[],
         &Options {
             limit: Some(2),
             ..Default::default()
@@ -309,7 +309,7 @@ fn llm_refines_with_terms_and_retries_problems() {
         )),
     };
     let (mt_e, _) = fake("a", dict);
-    let rep = translate(&mut s, &p, id, &[mt_e], Some(&llm), &Options::default()).unwrap();
+    let rep = translate(&mut s, &p, id, &[mt_e], std::slice::from_ref(&llm), &Options::default()).unwrap();
     assert_eq!(
         (rep.llm_filled, rep.mt_filled, rep.doubtful),
         (3, 0, 0),
@@ -353,4 +353,49 @@ fn llm_refines_with_terms_and_retries_problems() {
     );
     assert_eq!(retried[0]["source"], "Hello ⟦0⟧");
     assert!(retried[0]["problem"].as_str().unwrap().contains("[name]"));
+}
+
+/// 大模型主用出错（401）后，同一批交给备用。
+#[test]
+fn llm_falls_back_to_next() {
+    let (_d, mut s, p, id) = setup();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let bad = rt.block_on(MockServer::start());
+    let good = rt.block_on(MockServer::start());
+    rt.block_on(
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("bad key"))
+            .mount(&bad),
+    );
+    rt.block_on(
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(|r: &Request| {
+                let v: Value = serde_json::from_slice(&r.body).unwrap();
+                let user: Value =
+                    serde_json::from_str(v["messages"][1]["content"].as_str().unwrap()).unwrap();
+                let out: Vec<Value> = user["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|it| json!({"id": it["id"], "text": format!("备 {}", it["source"].as_str().unwrap())}))
+                    .collect();
+                let content = json!({ "translations": out }).to_string();
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices": [{"message": {"content": content}}]}))
+            })
+            .mount(&good),
+    );
+    let mk = |name: &str, uri: String| LlmEngine {
+        config: EngineConfig {
+            kind: Kind::Openai,
+            ..cfg(name, None)
+        },
+        engine: Rc::new(unilang_mt::llm::OpenAiCompat::new(name, uri, "m".into(), None)),
+    };
+    let llms = [mk("main", bad.uri()), mk("backup", good.uri())];
+    let rep = translate(&mut s, &p, id, &[], &llms, &Options::default()).unwrap();
+    assert!(rep.skipped.iter().any(|(e, _)| e == "main"), "{rep:?}");
+    assert!(rep.llm_filled > 0, "{rep:?}");
+    assert_eq!(rep.sent.get("main"), None);
+    assert!(rep.sent.get("backup").is_some_and(|n| *n > 0));
 }
