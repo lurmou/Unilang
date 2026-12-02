@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { api } from '../lib/api';
   import { app, go, submit, toast } from '../lib/app.svelte';
   import StatusPill from '../lib/StatusPill.svelte';
@@ -128,15 +129,31 @@
     if (v === seenVersion) return;
     seenVersion = v;
     if (app.changedMod !== null && app.changedMod !== modId) return;
-    const keep = items[selected]?.id;
     const count = Math.max(items.length, PAGE);
+    const my = gen;
     api
       .get<{ total: number; items: Unit[] }>(`/api/mods/${modId}/units?${params(0)}`.replace(`limit=${PAGE}`, `limit=${Math.min(count, 500)}`))
       .then((r) => {
+        if (my !== gen) return;
+        // 选中项在结果回来时再取：服务端的「已变更」通知常比按钮请求的响应先到，
+        // 早取的话会把「已经跳到下一条」又拉回上一条。
+        const keep = items[selected]?.id;
         total = r.total;
-        items = r.items;
+        // 同一条目保留原对象，只更新内容，避免详情面板重新加载闪一下。
+        const old = new Map(items.map((u) => [u.id, u]));
+        items = r.items.map((u) => {
+          const o = old.get(u.id);
+          return o ? Object.assign(o, u) : u;
+        });
         const i = items.findIndex((u) => u.id === keep);
         if (i >= 0) selected = i;
+        else selected = Math.min(selected, Math.max(items.length - 1, 0));
+        // 详情（历史、检查）静默更新，不清空。
+        const cur = items[selected];
+        if (cur && cur.id === keep)
+          api.get<UnitDetail>(`/api/units/${cur.id}`).then((d) => {
+            if (unit?.id === cur.id) detail = d;
+          }).catch(() => {});
       })
       .catch(() => {});
   });
@@ -178,13 +195,25 @@
   let saving = $state(false);
   let textEl = $state<HTMLTextAreaElement | null>(null);
 
+  // 同一条目的译文被别处改了（比如机翻任务）：没在编辑就跟着更新输入框。
+  let baseText = '';
   $effect(() => {
-    const u = unit;
+    const t = unit?.text ?? '';
+    untrack(() => {
+      if (draft === baseText) draft = t;
+      baseText = t;
+    });
+  });
+  // 只在换了条目时重新加载详情；同一条目内容刷新不清空，免得闪。
+  const unitId = $derived(unit?.id);
+  $effect(() => {
+    const id = unitId;
+    const u = untrack(() => unit);
     detail = null;
     qa = [];
     draft = u?.text ?? '';
-    if (!u) return;
-    const id = u.id;
+    baseText = draft;
+    if (!u || id === undefined) return;
     api
       .get<UnitDetail>(`/api/units/${id}`)
       .then((d) => {
@@ -262,6 +291,7 @@
     if (!unit) return;
     try {
       replace((await api.post<{ unit: Unit }>(`/api/units/${unit.id}/finalize`)).unit);
+      select(selected + 1);
     } catch (e) {
       toast((e as Error).message);
     }
@@ -590,19 +620,12 @@
   let compact = $state(localStorage.getItem('unilang.compact') === '1');
   const baseCol = $derived(hasBase && cols.base && !compact);
   const srcCol = $derived(cols.src || compact);
-  const tgtCol = $derived(cols.tgt || (!srcCol && !baseCol));
+  const tgtCol = $derived(cols.tgt || compact || (!srcCol && !baseCol));
   /** 当前显示的列，从左到右。 */
   const shown = $derived(
     ([['key', cols.key], ['src', srcCol], ['base', baseCol], ['tgt', tgtCol]] as [ColKey, boolean][]).filter(([, on]) => on).map(([k]) => k),
   );
-  // 紧凑模式的编辑框和 key 列右边对齐。
-  let keyPx = $state(0);
-  $effect(() => {
-    void widths;
-    void shown;
-    void listInnerW;
-    keyPx = headLine?.querySelector<HTMLElement>('[data-col="key"]')?.offsetWidth ?? 0;
-  });
+
   $effect(() => localStorage.setItem('unilang.compact', compact ? '1' : '0'));
   let showHelp = $state(false);
   let searchEl = $state<HTMLInputElement | null>(null);
@@ -838,8 +861,8 @@
         <div class="colmenu" role="menu" style="left:{colMenu.x}px;top:{colMenu.y}px">
           {#each (['key', 'src', 'base', 'tgt'] as ColKey[]) as k}
             {#if k !== 'base' || hasBase}
-              <label class="row small" title={compact && (k === 'src' || k === 'base') ? '紧凑模式下这一列固定' : undefined}>
-                <input type="checkbox" checked={cols[k]} disabled={compact && (k === 'src' || k === 'base')} onchange={() => toggleCol(k)} />{COL_LABEL[k]}
+              <label class="row small" title={compact && k !== 'key' ? '紧凑模式下这一列固定' : undefined}>
+                <input type="checkbox" checked={compact && k !== 'key' ? k !== 'base' : cols[k]} disabled={compact && k !== 'key'} onchange={() => toggleCol(k)} />{COL_LABEL[k]}
               </label>
             {/if}
           {/each}
@@ -862,7 +885,7 @@
               onkeydown={() => {}}
               title={open ? undefined : u.source}
             >
-              <div class="line">
+              <div class="line" class:big={open}>
                 <input class="pick" type="checkbox" checked={sel.has(u.id)} aria-label="选中" onclick={(e) => { e.stopPropagation(); toggleSel(i, e.shiftKey); }} />
                 <i class="st" style="background:{COLOR[u.state]}" title={UNIT_STATE[u.state]}></i>
                 {#if cols.key}<span class="k mono" style={fx('key')} title={u.key}>{u.key}</span>{/if}
@@ -870,7 +893,25 @@
                 {#if baseCol}
                   <span class="cell base" style={fx('base')} class:none={!u.baseline} title={u.baseline ?? undefined}>{open ? '' : u.diff === 'same' ? '＝ 和我的一致' : (u.baseline ?? '（自带里没有）')}</span>
                 {/if}
-                {#if tgtCol}<span class="cell" style={fx('tgt')} class:none={!u.text} title={open ? undefined : (u.text ?? undefined)}>{open ? '' : (u.text ?? '（未翻译）')}</span>{/if}
+                {#if tgtCol}
+                  {#if open}
+                    <!-- 紧凑模式：编辑框就在「我的译文」这一列里，和原文左右对照。 -->
+                    <div class="edit" style={fx('tgt')}>
+                      <textarea class="input" bind:this={textEl} bind:value={draft} placeholder="输入我的译文" aria-label="我的译文" disabled={u.state === 'obsolete'}></textarea>
+                      <div class="strip small">
+                        {#each candidates.slice(0, 3) as c, n}
+                          <button class="cand-chip" title="Ctrl+{n + 1} 采用：{c.text}" onclick={(e) => { e.stopPropagation(); useTm(c.text); }}><span class="num">{n + 1}</span><span class="tag {c.cls}">{c.label}</span>{c.text}</button>
+                        {/each}
+                        {#if qa.length}<span class="qa-one {qa[0].severity}" title={qa.map((f) => f.detail || f.kind).join('\n')}>● {qa[0].detail || qa[0].kind}{qa.length > 1 ? ` 等 ${qa.length} 项` : ''}</span>{/if}
+                        <span class="grow"></span>
+                        <button class="btn sm pri" disabled={saving} onclick={(e) => { e.stopPropagation(); save(true); }} title="Ctrl+Enter">保存并下一条</button>
+                        <button class="btn sm" disabled={!canReview} onclick={(e) => { e.stopPropagation(); review(); }} title="确认这条没问题，跳到下一条">校对通过</button>
+                      </div>
+                    </div>
+                  {:else}
+                    <span class="cell" style={fx('tgt')} class:none={!u.text} title={u.text ?? undefined}>{u.text ?? '（未翻译）'}</span>
+                  {/if}
+                {/if}
                 <span class="flags">
                   {#if u.diff === 'modified'}<span class="flag mod" title="和自带译文不同">改</span>{:else if u.diff === 'no_baseline'}<span class="flag new" title="自带译文里没有">新</span>{:else if u.diff === 'baseline_only'}<span class="flag" title="自带译文有，我这边没有">缺</span>{/if}
                   {#if u.lint}<span class="flag" title="有告警">!</span>{/if}
@@ -878,17 +919,6 @@
                   {#if u.locked}<span class="flag lock" title="人工改过，机器不会覆盖">人</span>{/if}
                 </span>
               </div>
-              {#if open}
-                <div class="inline" style="padding-left:{keyPx ? keyPx + 53 : 43}px">
-                  <textarea class="input" bind:this={textEl} bind:value={draft} placeholder="输入译文" aria-label="译文" disabled={u.state === 'obsolete'}></textarea>
-                  <div class="strip small">
-                    {#each candidates.slice(0, 3) as c, n}
-                      <button class="cand-chip" title="Ctrl+{n + 1} 采用" onclick={(e) => { e.stopPropagation(); useTm(c.text); }}><span class="num">{n + 1}</span><span class="tag {c.cls}">{c.label}</span>{c.text}</button>
-                    {/each}
-                    {#if qa.length}<span class="qa-one {qa[0].severity}" title={qa.map((f) => f.detail || f.kind).join('\n')}>● {qa[0].detail || qa[0].kind}{qa.length > 1 ? ` 等 ${qa.length} 项` : ''}</span>{/if}
-                  </div>
-                </div>
-              {/if}
             </div>
           {/each}
         </div>
@@ -1084,7 +1114,12 @@
   .r { flex-direction: column; align-items: stretch; padding: 0; }
   .line { height: var(--row-h); display: flex; gap: 10px; align-items: center; padding-right: 10px; flex: none; }
   .r.open { height: calc(var(--row-h) + 128px); cursor: default; background: var(--accent-bg); }
-  .r.open .line .cell:first-of-type { white-space: normal; }
+  .line.big { height: calc(var(--row-h) + 128px); align-items: flex-start; padding-top: 8px; padding-bottom: 8px; }
+  .line.big .cell { white-space: normal; max-height: 100%; overflow: auto; }
+  .line.big .st { align-self: stretch; }
+  .edit { display: flex; flex-direction: column; gap: 4px; height: 100%; }
+  .edit textarea { flex: 1; min-height: 0; resize: none; }
+  .edit .strip { flex-wrap: wrap; max-height: 44px; }
   .hc { position: relative; overflow: visible; white-space: nowrap; cursor: context-menu; }
   .rz { position: absolute; top: -4px; bottom: -4px; right: -8px; width: 7px; cursor: col-resize; z-index: 2; border-right: 1px solid var(--border); touch-action: none; }
   .rz:hover { border-right: 2px solid var(--accent); }
@@ -1092,8 +1127,6 @@
   .colmenu { position: fixed; z-index: 20; display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; min-width: 150px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--text); box-shadow: 0 8px 24px rgba(0, 0, 0, .25); }
   .colmenu label { cursor: pointer; white-space: nowrap; }
   .scrim { position: fixed; inset: 0; background: transparent; border: 0; z-index: 19; cursor: default; }
-  .inline { padding: 0 10px 8px calc(24% + 14px); display: flex; flex-direction: column; gap: 4px; }
-  .inline textarea { min-height: 64px; height: 64px; resize: none; }
   .strip { display: flex; gap: 6px; align-items: center; overflow: hidden; white-space: nowrap; }
   .cand-chip { display: inline-flex; gap: 4px; align-items: center; max-width: 34%; overflow: hidden; text-overflow: ellipsis; border: 1px solid var(--border); background: var(--panel); border-radius: 6px; padding: 0 6px; cursor: pointer; font-size: 12px; color: var(--text); }
   .num { min-width: 18px; height: 18px; border-radius: 4px; background: var(--panel2); display: inline-grid; place-items: center; font: 11px ui-monospace, Consolas, monospace; color: var(--muted); flex: none; }
