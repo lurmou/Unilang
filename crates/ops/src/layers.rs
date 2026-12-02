@@ -236,25 +236,44 @@ pub fn reimport(store: &mut Store, reg: &Registry, mod_id: i64) -> Result<Import
         .with_context(|| format!("没有 id 为 {mod_id} 的 mod"))?;
     let profile: &Profile = reg.get(&m.game_id)?;
     let root = PathBuf::from(&m.root);
-    let mut found: Vec<Discovered> = store
-        .resources(mod_id)?
-        .into_iter()
-        .filter(|r| rel_path(&root, &r.source_path).exists())
-        .map(|r| Discovered {
-            rule: r.rule,
-            source_rel: r.source_path,
-            target_rel: r.target_path,
-        })
-        .collect();
-    for d in profile.discover(&root)? {
-        if !found.iter().any(|f| f.source_rel == d.source_rel) {
-            found.push(d);
-        }
-    }
+    let found = merged_resources(store, profile, mod_id, &root)?;
     if found.is_empty() {
         bail!("{} 里找不到原文文件", root.display());
     }
     import_found(store, profile, &root, Some(&m.name), &found)
+}
+
+/// 库里登记的资源 + 配置重新发现的结果。同一原文以新发现的译文路径为准
+/// （旧版本记下的路径可能是推错的，例如 Baroverhaul 记成了不存在的 ChineseSimplified.xml）。
+pub fn merged_resources(
+    store: &Store,
+    profile: &Profile,
+    mod_id: i64,
+    root: &Path,
+) -> Result<Vec<Discovered>> {
+    let fresh = profile.discover(root)?;
+    let mut found: Vec<Discovered> = store
+        .resources(mod_id)?
+        .into_iter()
+        .filter(|r| rel_path(root, &r.source_path).exists())
+        .map(|r| {
+            let target = fresh
+                .iter()
+                .find(|d| d.source_rel == r.source_path)
+                .map_or(r.target_path, |d| d.target_rel.clone());
+            Discovered {
+                rule: r.rule,
+                source_rel: r.source_path,
+                target_rel: target,
+            }
+        })
+        .collect();
+    for d in fresh {
+        if !found.iter().any(|f| f.source_rel == d.source_rel) {
+            found.push(d);
+        }
+    }
+    Ok(found)
 }
 
 #[derive(Debug, Clone)]
