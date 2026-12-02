@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>第 1 期：编辑器提速 · 草图</title>
+<style>
+  :root {
+    --bg:#f6f7f9; --panel:#fff; --panel2:#f0f2f5; --text:#1d2129; --muted:#6b7280; --border:#e3e6ea;
+    --accent:#3b6ef5; --accent-bg:#e8efff; --ok:#1f9d55; --ok-bg:#e3f6ea; --warn:#b8740c; --warn-bg:#fdf1dc;
+    --danger:#d14343; --danger-bg:#fde8e8; --info:#6d5bd0; --info-bg:#eeeafd;
+  }
+  @media (prefers-color-scheme: dark) { :root {
+    --bg:#15171b; --panel:#1d2026; --panel2:#23272e; --text:#e6e8eb; --muted:#9aa1ab; --border:#2e333b;
+    --accent:#6f95ff; --accent-bg:#23304f; --ok:#4cc283; --ok-bg:#1d3328; --warn:#e2a640; --warn-bg:#3a2f1b;
+    --danger:#f07171; --danger-bg:#3d2222; --info:#a497f0; --info-bg:#2c2845; } }
+  * { box-sizing:border-box } body { margin:0; font:13px/1.55 system-ui,"Microsoft YaHei UI",sans-serif; background:var(--bg); color:var(--text) }
+  header { display:flex; gap:8px; align-items:center; padding:10px 18px; background:var(--panel); border-bottom:1px solid var(--border); position:sticky; top:0; z-index:9 }
+  header h1 { font-size:15px; margin:0 14px 0 0 } .tab { border:1px solid var(--border); background:var(--panel2); color:var(--text); padding:5px 12px; border-radius:6px; cursor:pointer; font:inherit }
+  .tab[aria-selected=true] { background:var(--accent); color:#fff; border-color:var(--accent) }
+  section { display:none; padding:14px 18px } section.on { display:block } .desc { color:var(--muted); max-width:1100px; margin:0 0 10px } .desc b { color:var(--text) }
+  .frame { border:1px solid var(--border); border-radius:10px; overflow:hidden; background:var(--panel); height:660px; display:grid; grid-template-columns:1fr 400px }
+  .list { border-right:1px solid var(--border); display:flex; flex-direction:column; min-width:0 }
+  .bar { display:flex; gap:6px; padding:8px 10px; border-bottom:1px solid var(--border); align-items:center; flex-wrap:wrap }
+  .chip { padding:2px 9px; border:1px solid var(--border); border-radius:99px; font-size:12px; color:var(--muted) } .chip.on { border-color:var(--accent); color:var(--accent); background:var(--accent-bg) }
+  .row { display:flex; gap:10px; align-items:center; height:36px; padding-right:10px; border-bottom:1px solid var(--border) } .row.on { background:var(--accent-bg) }
+  .row .st { width:4px; align-self:stretch } .k { width:24%; color:var(--muted); font:12px ui-monospace,Consolas,monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+  .c { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap } .flag { font-size:11px; padding:0 5px; border-radius:4px }
+  .det { overflow:auto; padding:12px; display:flex; flex-direction:column; gap:10px; background:var(--bg) }
+  .box { border:1px solid var(--border); border-radius:8px; padding:10px; background:var(--panel) } .box h4 { margin:0 0 6px; font-size:12px; color:var(--muted); display:flex; gap:6px; align-items:center }
+  .ph { display:inline-block; padding:0 5px; border-radius:4px; background:var(--warn-bg); color:var(--warn); font:12px ui-monospace,Consolas,monospace; border:1px solid var(--warn); cursor:pointer }
+  .ph sup { font-size:9px; margin-left:2px } .term { border-bottom:2px solid var(--info); cursor:pointer } .term:hover { background:var(--info-bg) }
+  .ta { border:1px solid var(--accent); border-radius:6px; padding:7px 8px; min-height:72px; background:var(--panel) }
+  .btn { border:1px solid var(--border); background:var(--panel); color:var(--text); padding:3px 9px; border-radius:6px; font:inherit; font-size:12px } .btn.pri { background:var(--accent); border-color:var(--accent); color:#fff }
+  .kbd { font:11px ui-monospace,Consolas,monospace; border:1px solid var(--border); border-bottom-width:2px; border-radius:4px; padding:0 4px; color:var(--muted); background:var(--panel) }
+  .cand { display:flex; gap:8px; padding:6px 4px; border-top:1px dashed var(--border); align-items:flex-start } .cand:first-of-type { border-top:0 }
+  .num { min-width:20px; height:20px; border-radius:5px; background:var(--panel2); display:grid; place-items:center; font:11px ui-monospace,Consolas,monospace; color:var(--muted) }
+  .src-tag { font-size:11px; padding:0 6px; border-radius:99px } .t-tm { background:var(--ok-bg); color:var(--ok) } .t-base { background:var(--info-bg); color:var(--info) } .t-mt { background:var(--accent-bg); color:var(--accent) } .t-van { background:var(--warn-bg); color:var(--warn) }
+  .del { background:var(--danger-bg); color:var(--danger); text-decoration:line-through } .ins { background:var(--ok-bg); color:var(--ok) }
+  .qa { display:flex; gap:6px; align-items:center; padding:3px 0 } .qa .x { margin-left:auto }
+  .muted { color:var(--muted) } .small { font-size:12px }
+  .overlay { position:absolute; inset:0; background:rgba(0,0,0,.35); display:grid; place-items:center }
+  .modal { background:var(--panel); border-radius:10px; padding:16px 18px; width:560px; box-shadow:0 10px 40px rgba(0,0,0,.3) } .modal table { width:100%; border-collapse:collapse } .modal td { padding:4px 6px; border-bottom:1px solid var(--border) }
+  /* 方案 B：紧凑模式 */
+  .zen { height:660px; border:1px solid var(--border); border-radius:10px; background:var(--panel); overflow:auto }
+  .zr { display:grid; grid-template-columns:28% 1fr 1fr 90px; gap:12px; padding:8px 14px; border-bottom:1px solid var(--border); align-items:start }
+  .zr.on { background:var(--accent-bg) } .zr .ta { min-height:40px }
+  .strip { grid-column:2 / 4; display:flex; gap:6px; flex-wrap:wrap }
+</style>
+</head>
+<body>
+<header>
+  <h1>第 1 期 · 编辑器提速</h1>
+  <button class="tab" aria-selected="true" data-t="a">方案 A · 编号候选侧栏</button>
+  <button class="tab" aria-selected="false" data-t="b">方案 B · 加一个紧凑模式</button>
+  <button class="tab" aria-selected="false" data-t="c">快捷键面板（两方案共用）</button>
+</header>
+
+<section class="on" id="a">
+  <p class="desc"><b>保留现在的三栏。</b>右栏把「自带译文 / 翻译记忆 / 本体官译 / 机翻」合成一个<b>编号候选列表</b>，Ctrl+1~9 直接采用；候选和我的译文之间用红绿标出差异。原文里的占位符变成带编号的彩色小块（Ctrl+Shift+1~9 插入），术语加下划线，点一下就插入译名。检查问题直接列在输入框下面，每条可以「忽略」。</p>
+  <div class="frame" style="position:relative">
+    <div class="list">
+      <div class="bar"><span class="chip">全部 1939</span><span class="chip on">已修订 1368</span><span class="chip">有告警 125</span><span style="flex:1"></span><span class="muted small">在当前筛选里跳转：<span class="kbd">Alt+↓</span> 下一条 · <span class="kbd">Alt+Shift+↓</span> 下一个有问题的</span></div>
+      <div class="row"><i class="st" style="background:var(--accent)"></i><span class="k">entityname.acidtank</span><span class="c">Sulphuric Acid Tank</span><span class="c">硫酸罐</span><span class="flag" style="background:var(--info-bg);color:var(--info)">改</span></div>
+      <div class="row on"><i class="st" style="background:var(--warn)"></i><span class="k">entitydescription.divingsuit</span><span class="c">Pressure rating [value] m. Hold [key] to toggle.</span><span class="c">耐压 [value] 米。按住切换</span><span class="flag" style="background:var(--danger-bg);color:var(--danger)">!</span></div>
+      <div class="row"><i class="st" style="background:var(--accent)"></i><span class="k">talentname.aimbot</span><span class="c">Aimbot</span><span class="c">自瞄</span></div>
+      <div class="row"><i class="st" style="background:var(--ok)"></i><span class="k">afflictionname.radiationsickness</span><span class="c">Radiation Sickness</span><span class="c">辐射病</span></div>
+    </div>
+    <div class="det">
+      <div class="box"><h4>原文 <span class="muted">entitydescription.divingsuit</span></h4>
+        <span class="term" title="Pressure → 耐压（术语，点击插入）">Pressure</span> rating <span class="ph">[value]<sup>1</sup></span> m. Hold <span class="ph">[key]<sup>2</sup></span> to toggle.
+        <div class="small muted" style="margin-top:4px">英文改过：Pressure rating <span class="del">6200</span><span class="ins">[value]</span> m.</div>
+      </div>
+      <div class="box"><h4>我的译文 <span class="src-tag t-base">已修订</span> <span style="flex:1"></span><span class="kbd">Ctrl+O</span> 复制原文</h4>
+        <div class="ta">耐压 <span class="ph">[value]<sup>1</sup></span> 米。按住切换</div>
+        <div class="qa small"><span style="color:var(--danger)">●</span> 缺占位符 <span class="ph">[key]<sup>2</sup></span> <span class="muted">— Ctrl+Shift+2 插入</span><button class="btn x">忽略</button></div>
+        <div style="display:flex;gap:6px;margin-top:6px"><button class="btn pri">保存并下一条 <span class="kbd">Ctrl+↵</span></button><button class="btn">校对通过 <span class="kbd">Ctrl+Shift+↵</span></button><button class="btn">标疑问 <span class="kbd">Ctrl+D</span></button></div>
+      </div>
+      <div class="box"><h4>候选 <span class="muted">· Ctrl+数字 采用</span></h4>
+        <div class="cand"><span class="num">1</span><div><span class="src-tag t-base">自带译文</span><br>耐压 <span class="ph">[value]</span> 米。按住 <span class="ph">[key]</span> 切换。</div></div>
+        <div class="cand"><span class="num">2</span><div><span class="src-tag t-tm">记忆 92%</span> <span class="muted small">Better Dive Suits</span><br>耐压 <span class="ph">[value]</span> 米，按住 <span class="ph">[key]</span> 开关。</div></div>
+        <div class="cand"><span class="num">3</span><div><span class="src-tag t-van">本体官译 78%</span><br>耐压等级：<span class="ph">[value]</span> 米</div></div>
+        <div class="cand"><span class="num">4</span><div><span class="src-tag t-mt">机翻 · deepl</span><br>额定压力 <span class="ph">[value]</span> 米。按住 <span class="ph">[key]</span> 可切换。</div></div>
+      </div>
+      <div class="box"><h4>术语</h4><span class="term">Pressure</span> → 耐压 <span class="muted small">（不要译成：压力）</span></div>
+    </div>
+  </div>
+</section>
+
+<section id="b">
+  <p class="desc"><b>在方案 A 之外，再加一个「紧凑模式」</b>（按 Ctrl+K 切换）：去掉侧栏，每条一行，译文就地编辑，候选压成一排小标签。适合大批量过稿，比如审 1368 条「已修订」。需要细看时随时切回三栏。</p>
+  <div class="zen">
+    <div class="bar"><span class="chip on">已修订 1368</span><span class="muted small">紧凑模式 · <span class="kbd">Ctrl+K</span> 切回三栏</span></div>
+    <div class="zr"><span class="k">entityname.acidtank</span><span>Sulphuric Acid Tank</span><span>硫酸罐</span><span class="flag" style="background:var(--info-bg);color:var(--info)">改</span></div>
+    <div class="zr on"><span class="k">entitydescription.divingsuit</span><span><span class="term">Pressure</span> rating <span class="ph">[value]<sup>1</sup></span> m. Hold <span class="ph">[key]<sup>2</sup></span> to toggle.</span><div class="ta">耐压 <span class="ph">[value]</span> 米。按住切换</div><span class="flag" style="background:var(--danger-bg);color:var(--danger)">缺 [key]</span>
+      <div class="strip small"><span class="num">1</span><span class="src-tag t-base">自带</span> 耐压 [value] 米。按住 [key] 切换。 <span class="num">2</span><span class="src-tag t-tm">92%</span> 耐压 [value] 米，按住 [key] 开关。</div></div>
+    <div class="zr"><span class="k">talentname.aimbot</span><span>Aimbot</span><span>自瞄</span><span></span></div>
+    <div class="zr"><span class="k">afflictionname.radiationsickness</span><span>Radiation Sickness</span><span>辐射病</span><span></span></div>
+  </div>
+</section>
+
+<section id="c">
+  <p class="desc"><b>按 ? 弹出。</b>两个方案共用同一套快捷键。</p>
+  <div style="position:relative;height:520px;border:1px solid var(--border);border-radius:10px;background:var(--panel2)">
+    <div class="overlay"><div class="modal"><h3 style="margin:0 0 8px">快捷键</h3><table>
+      <tr><td><span class="kbd">Ctrl+↵</span></td><td>保存并下一条</td><td><span class="kbd">Ctrl+Shift+↵</span></td><td>校对通过并下一条</td></tr>
+      <tr><td><span class="kbd">Ctrl+1~9</span></td><td>采用第 n 个候选</td><td><span class="kbd">Ctrl+Shift+1~9</span></td><td>插入第 n 个占位符</td></tr>
+      <tr><td><span class="kbd">Ctrl+O</span></td><td>复制原文到译文</td><td><span class="kbd">Ctrl+D</span></td><td>标 / 取消疑问</td></tr>
+      <tr><td><span class="kbd">Alt+↓ / ↑</span></td><td>筛选内下一条 / 上一条</td><td><span class="kbd">Alt+Shift+↓</span></td><td>下一个有问题的</td></tr>
+      <tr><td><span class="kbd">Ctrl+F</span></td><td>搜索条目</td><td><span class="kbd">Ctrl+K</span></td><td>紧凑模式</td></tr>
+      <tr><td><span class="kbd">Esc</span></td><td>撤销未保存的修改</td><td><span class="kbd">?</span></td><td>显示本面板</td></tr>
+    </table></div></div>
+  </div>
+</section>
+<script>
+for (const b of document.querySelectorAll('.tab')) b.onclick = () => {
+  for (const x of document.querySelectorAll('.tab')) x.setAttribute('aria-selected', x === b);
+  for (const s of document.querySelectorAll('section')) s.classList.toggle('on', s.id === b.dataset.t);
+};
+</script>
+</body>
+</html>

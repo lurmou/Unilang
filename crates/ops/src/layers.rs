@@ -101,6 +101,8 @@ pub struct ReviewPage {
 struct Linter {
     placeholders: Vec<regex::Regex>,
     matchers: HashMap<i64, Matcher>,
+    /// 人工忽略的检查项（原文没变才有效）。
+    ignored: HashMap<i64, Vec<String>>,
 }
 
 impl Linter {
@@ -118,6 +120,7 @@ impl Linter {
         Ok(Linter {
             placeholders: profile.placeholders.clone(),
             matchers,
+            ignored: store.qa_ignored_for_mod(mod_id)?,
         })
     }
 
@@ -145,6 +148,12 @@ impl Linter {
         )
         .into_iter()
         .filter(|f| f.severity != Severity::Info)
+        .filter(|f| {
+            !self
+                .ignored
+                .get(&u.unit_id)
+                .is_some_and(|k| k.iter().any(|k| k == f.kind.as_str()))
+        })
         .collect()
     }
 }
