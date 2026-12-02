@@ -330,18 +330,18 @@ fn engines_for(
     required: bool,
 ) -> Result<(
     Vec<unilang_ops::translate::MtEngine>,
-    Option<unilang_ops::translate::LlmEngine>,
+    Vec<unilang_ops::translate::LlmEngine>,
     Vec<String>,
 )> {
     if !paths.engines.exists() {
         if required {
             anyhow::bail!("还没有引擎配置：先运行 `unilang engine init` 并启用引擎");
         }
-        return Ok((Vec::new(), None, Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     let cfg = unilang_ops::env::load_engines(&paths.engines)?;
     let r = unilang_ops::env::select_engines(&cfg, pick)?;
-    if required && r.0.is_empty() && r.1.is_none() {
+    if required && r.0.is_empty() && r.1.is_empty() {
         anyhow::bail!("没有可用的引擎：检查密钥和启用状态");
     }
     Ok(r)
@@ -458,7 +458,7 @@ fn run(
                 reg.get(&m.game_id)?,
                 *mod_id,
                 &mt,
-                llm.as_ref(),
+                &llm,
                 &opts,
             )?;
             notes.extend(translate_lines(&r));
@@ -511,7 +511,7 @@ fn run(
             };
             let g = unilang_games::open(game, dir)?;
             let (mt, llm, mut notes) = if *no_engines {
-                (Vec::new(), None, Vec::new())
+                (Vec::new(), Vec::new(), Vec::new())
             } else {
                 engines_for(paths, &ops::env::Pick::default(), false)?
             };
@@ -528,7 +528,7 @@ fn run(
                     .unwrap_or_default(),
             };
             let r =
-                ops::personal::sync(store, reg.get(game)?, g.as_ref(), &mt, llm.as_ref(), &opts)?;
+                ops::personal::sync(store, reg.get(game)?, g.as_ref(), &mt, &llm, &opts)?;
             for m in &r.mods {
                 notes.push(format!(
                     "{}：{} 条，已有中文 {}，汉化包 {}，仍缺 {}",

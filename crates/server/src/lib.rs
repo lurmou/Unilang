@@ -121,6 +121,8 @@ pub(crate) struct AppState {
     pub engines_path: PathBuf,
     /// 慢的只读操作（打包预览要读很多游戏文件）用单独的连接，不占住主连接。
     pub db_path: PathBuf,
+    /// 最近一次「试一句」失败的原因（引擎 id → 错误），列表里显示用；只在内存里。
+    pub engine_tests: Mutex<std::collections::HashMap<String, serde_json::Value>>,
 }
 
 fn random_token() -> Result<String> {
@@ -188,6 +190,7 @@ pub async fn serve(
         settings: Mutex::new(settings),
         engines_path: cfg.engines.clone(),
         db_path: cfg.db.clone(),
+        engine_tests: Default::default(),
     });
 
     let info = ServerInfo {

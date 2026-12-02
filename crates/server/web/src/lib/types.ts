@@ -54,9 +54,21 @@ export interface UnitDetail {
   placeholders: string[];
 }
 
+export type EngineKind = 'microsoft' | 'deepl' | 'google' | 'tencent' | 'baidu' | 'openai';
+export interface EngineError { code: string; label: string; detail: string }
 export interface EngineRow {
-  id: string; llm: boolean; enabled: boolean; ready: boolean; problem: string | null;
-  used: number; limit: number | null; exhausted: boolean;
+  id: string; kind: EngineKind; llm: boolean; enabled: boolean; ready: boolean; problem: string | null;
+  error: EngineError | null;
+  used: number; limit: number | null; exhausted: boolean; exhausted_note: string | null;
+  region: string | null; model: string | null; base_url: string | null; json_mode: boolean | null;
+  key_hint: string | null; secret_hint: string | null;
+}
+
+/** 用「万」显示字数：64万、1.2万、800。 */
+export function wan(n: number): string {
+  if (n < 10000) return String(n);
+  const w = n / 10000;
+  return (w >= 10 ? Math.round(w) : Math.round(w * 10) / 10) + ' 万';
 }
 
 export interface Settings { maintain_every_min: number; remote: boolean; auto_play: string[] }

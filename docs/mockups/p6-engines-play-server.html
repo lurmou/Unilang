@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>引擎 / 个人汉化包 / 服务器 · 草图 v2</title>
+<style>
+  :root { --bg:#15171b; --panel:#1d2026; --panel2:#23272e; --text:#e6e8eb; --muted:#9aa1ab; --border:#2e333b;
+    --accent:#6f95ff; --accent-bg:#23304f; --ok:#4cc283; --ok-bg:#1d3328; --warn:#e2a640; --warn-bg:#3a2f1b; --danger:#f07171; --danger-bg:#3d2222; --info:#a497f0; --info-bg:#2c2845; }
+  * { box-sizing:border-box } body { margin:0; font:13px/1.5 system-ui,"Microsoft YaHei UI",sans-serif; background:#0f1013; color:var(--text) }
+  .tabs { display:flex; gap:6px; padding:8px 12px; background:#0f1013 }
+  .tab { border:1px solid var(--border); background:var(--panel2); color:var(--muted); padding:3px 10px; border-radius:6px; cursor:pointer; font:12px system-ui } .tab[aria-selected=true] { color:#fff; border-color:var(--accent) }
+  .app { display:none; height:760px; margin:0 12px 12px; border:1px solid var(--border); border-radius:8px; overflow:hidden; background:var(--bg); grid-template-columns:58px 1fr; grid-template-rows:40px 1fr }
+  .app.on { display:grid }
+  .top { grid-column:1/3; display:flex; align-items:center; gap:8px; padding:0 14px; background:var(--panel); border-bottom:1px solid var(--border) } .top b { font-size:14px }
+  nav { background:var(--panel); border-right:1px solid var(--border); display:flex; flex-direction:column; gap:4px; padding:8px 6px } nav a { color:var(--muted); font-size:12px; text-align:center; padding:8px 0; border-radius:6px } nav a.on { background:var(--accent-bg); color:var(--accent) }
+  main { overflow:auto; padding:16px 22px; position:relative }
+  h2 { font-size:16px; margin:0 } h3 { font-size:13px; margin:0 }
+  .muted { color:var(--muted) } .small { font-size:12px } .tiny { font-size:11px } .row { display:flex; gap:8px; align-items:center } .grow { flex:1; min-width:0 }
+  .btn { border:1px solid var(--border); background:var(--panel); color:var(--text); padding:4px 12px; border-radius:6px; font:inherit; cursor:pointer; white-space:nowrap } .btn.pri { background:var(--accent); border-color:var(--accent); color:#0e1320 } .btn.sm { padding:1px 8px; font-size:12px } .btn.ghost { border-color:transparent; background:none; color:var(--muted) } .btn:disabled { opacity:.45 }
+  .link { color:var(--accent); cursor:pointer } .link.muted { color:var(--muted) }
+  .input { border:1px solid var(--border); background:var(--panel2); color:var(--text); border-radius:6px; padding:4px 8px; font:inherit; width:100% }
+  .pill { font-size:11px; padding:0 7px; border-radius:99px; background:var(--panel2); color:var(--muted); line-height:18px; white-space:nowrap } .pill.ok { background:var(--ok-bg); color:var(--ok) } .pill.warn { background:var(--warn-bg); color:var(--warn) } .pill.bad { background:var(--danger-bg); color:var(--danger) } .pill.info { background:var(--info-bg); color:var(--info) }
+  .q { display:inline-grid; place-items:center; width:14px; height:14px; border-radius:50%; border:1px solid var(--border); color:var(--muted); font-size:10px; cursor:help; margin-left:3px }
+  .sw { width:28px; height:16px; border-radius:99px; background:var(--ok); position:relative; flex:none } .sw::after { content:''; position:absolute; right:2px; top:2px; width:12px; height:12px; border-radius:50%; background:#fff } .sw.off { background:#3a404a } .sw.off::after { left:2px; right:auto }
+  .bar { height:5px; background:var(--panel2); border-radius:99px; overflow:hidden } .bar i { display:block; height:100% ; background:var(--accent) } .bar.full i { background:var(--warn) }
+
+  /* 引擎 */
+  .lane { margin-top:14px } .lane-h { display:flex; align-items:baseline; gap:8px; margin-bottom:6px }
+  .eng { display:grid; grid-template-columns:14px 22px 120px 1fr 120px 30px 16px; gap:10px; align-items:center; padding:8px 10px; border:1px solid var(--border); border-radius:8px; background:var(--panel) }
+  .eng.sel { border-color:var(--accent); background:var(--accent-bg) } .eng.dim { opacity:.6 }
+  .grip { color:#596170; cursor:grab; font-size:12px } .ord { width:20px; height:20px; border-radius:50%; background:var(--panel2); display:grid; place-items:center; font-size:11px; color:var(--muted) }
+  .flow { height:14px; margin-left:43px; border-left:1px dashed #3a404a; font-size:11px; color:#6b7380; padding-left:8px; line-height:14px }
+  .usage { display:flex; flex-direction:column; gap:3px } .usage span { font-size:11px; color:var(--muted); text-align:right }
+  .drawer { position:absolute; top:0; right:0; bottom:0; width:380px; background:var(--panel); border-left:1px solid var(--border); box-shadow:-10px 0 30px rgba(0,0,0,.35); padding:16px; display:flex; flex-direction:column; gap:12px; overflow:auto }
+  .field label { display:flex; align-items:center; font-size:12px; color:var(--muted); margin-bottom:3px } .field .hint { font-size:11px; color:#6b7380; margin-top:2px }
+  .test { border:1px solid var(--border); border-radius:8px; padding:8px; background:var(--panel2) }
+  .ok { color:var(--ok) } .warn { color:var(--warn) } .bad { color:var(--danger) }
+  .choose { display:grid; grid-template-columns:repeat(3, 1fr); gap:10px; max-width:760px }
+  .opt { border:1px solid var(--border); border-radius:10px; padding:12px; background:var(--panel); display:flex; flex-direction:column; gap:4px; cursor:pointer } .opt:hover { border-color:var(--accent) } .opt b { font-size:13px } .opt .tag { align-self:flex-start }
+  .empty { max-width:760px; margin:40px auto 0 }
+
+  /* 个人包 */
+  .status { display:flex; align-items:center; gap:14px; padding:12px 14px; border:1px solid var(--border); border-radius:10px; background:var(--panel); margin-top:12px }
+  .big { font-size:20px; font-weight:700 } .kv { display:flex; flex-direction:column } .kv span:first-child { font-size:11px; color:var(--muted) }
+  table { width:100%; border-collapse:collapse; margin-top:12px } th, td { padding:7px 8px; border-bottom:1px solid var(--border); text-align:left } th { color:var(--muted); font-size:12px; font-weight:600; white-space:nowrap } .num { text-align:right; font-variant-numeric:tabular-nums } tr.off td { opacity:.5 }
+  .mini { display:flex; height:6px; width:120px; border-radius:99px; overflow:hidden; background:var(--panel2) } .mini i { display:block; height:100% }
+  .foot { position:sticky; bottom:-16px; margin:14px -22px -16px; padding:10px 22px; background:var(--panel); border-top:1px solid var(--border); display:flex; align-items:center; gap:10px }
+  .pop { position:absolute; z-index:5; width:300px; padding:10px 12px; border:1px solid var(--border); border-radius:8px; background:var(--panel); box-shadow:0 10px 30px rgba(0,0,0,.4); font-size:12px; color:var(--muted) } .pop b { color:var(--text) }
+
+  /* 服务器 */
+  .sec { border:1px solid var(--border); border-radius:10px; background:var(--panel); padding:12px 14px; margin-top:12px }
+  .feat { display:grid; grid-template-columns:1fr auto; gap:4px 12px; padding:10px 0; border-top:1px solid var(--border) } .feat:first-of-type { border-top:0 }
+  .sug { display:flex; gap:8px; align-items:flex-start; margin-top:6px; padding:6px 8px; border-radius:6px; background:var(--panel2) }
+  .who { width:22px; height:22px; border-radius:50%; background:var(--info-bg); color:var(--info); display:grid; place-items:center; font-size:11px; flex:none }
+</style>
+</head>
+<body>
+<div class="tabs">
+  <button class="tab" aria-selected="true" data-t="a1">A1 引擎 · 日常</button>
+  <button class="tab" aria-selected="false" data-t="a2">A2 引擎 · 第一次 / 添加</button>
+  <button class="tab" aria-selected="false" data-t="b1">B1 个人包 · 有要补的</button>
+  <button class="tab" aria-selected="false" data-t="b2">B2 个人包 · 已装好</button>
+  <button class="tab" aria-selected="false" data-t="c1">C1 服务器设置</button>
+  <button class="tab" aria-selected="false" data-t="c2">C2 网页审校（别人看到的）</button>
+</div>
+
+<!-- ───────── A1 引擎日常：列表 + 右侧抽屉 ───────── -->
+<div class="app on" id="a1">
+  <div class="top"><b>Unilang</b><span class="grow"></span><span class="btn sm">检查更新</span></div>
+  <nav><a>看板</a><a>编辑</a><a>个人</a><a>术语</a><a class="on">引擎</a><a>任务</a><a>设置</a></nav>
+  <main style="padding-right:402px">
+    <div class="row"><h2>翻译引擎</h2><span class="muted small">12 月已用 114 万字</span><span class="grow"></span><button class="btn pri">＋ 添加引擎</button></div>
+
+    <div class="lane">
+      <div class="lane-h"><h3>机翻</h3><span class="muted tiny">从上往下用；额度用完、出错，剩下的条目交给下一个</span></div>
+      <div class="eng"><span class="grip">⋮⋮</span><span class="ord">1</span><div><b>微软翻译</b><div class="muted tiny">microsoft · eastasia</div></div><span><span class="pill ok">可用</span></span>
+        <div class="usage"><div class="bar"><i style="width:32%"></i></div><span>64 万 / 200 万</span></div><div class="sw"></div><span class="link muted">⋯</span></div>
+      <div class="flow">用完 ↓</div>
+      <div class="eng sel"><span class="grip">⋮⋮</span><span class="ord">2</span><div><b>DeepL</b><div class="muted tiny">deepl · Free</div></div><span><span class="pill warn">本月用完 · 1 日恢复</span></span>
+        <div class="usage"><div class="bar full"><i style="width:100%"></i></div><span>50 万 / 50 万</span></div><div class="sw"></div><span class="link muted">⋯</span></div>
+      <div class="flow">用完 ↓</div>
+      <div class="eng dim"><span class="grip">⋮⋮</span><span class="ord">3</span><div><b>百度翻译</b><div class="muted tiny">baidu</div></div><span><span class="pill bad">密钥无效</span> <span class="link small">重新填写</span></span>
+        <div class="usage"><div class="bar"><i style="width:0"></i></div><span>0 / 不限</span></div><div class="sw off"></div><span class="link muted">⋯</span></div>
+    </div>
+
+    <div class="lane">
+      <div class="lane-h"><h3>大模型精修</h3><span class="muted tiny">拿机翻结果统一术语、润色；主用出错或用完自动换备用</span></div>
+      <div class="eng"><span class="grip">⋮⋮</span><span class="ord">主</span><div><b>DeepSeek</b><div class="muted tiny">deepseek-chat</div></div><span><span class="pill ok">可用</span></span>
+        <div class="usage"><div class="bar"><i style="width:0"></i></div><span>12 万 / 不限</span></div><div class="sw"></div><span class="link muted">⋯</span></div>
+      <div class="flow">出错 ↓</div>
+      <div class="eng"><span class="grip">⋮⋮</span><span class="ord">备</span><div><b>本地 Ollama</b><div class="muted tiny">qwen2.5:14b · 本机</div></div><span><span class="pill">未连接</span> <span class="muted tiny">Ollama 没在运行</span></span>
+        <div class="usage"><div class="bar"><i style="width:0"></i></div><span>不计费</span></div><div class="sw off"></div><span class="link muted">⋯</span></div>
+    </div>
+
+    <!-- 右侧抽屉：点某行打开 -->
+    <aside class="drawer">
+      <div class="row"><h3 class="grow">DeepL</h3><span class="pill warn">本月用完</span><span class="link muted">✕</span></div>
+      <div class="field"><label>名称</label><input class="input" value="DeepL"></div>
+      <div class="field"><label>套餐</label><select class="input"><option>Free（每月 50 万字）</option><option>Pro</option></select></div>
+      <div class="field"><label>Authentication Key<span class="q" title="DeepL 账户 → API Keys">?</span></label>
+        <div class="row"><input class="input" value="••••••••••••••••:fx"><button class="btn sm">换</button></div>
+        <div class="hint">在 <span class="link">deepl.com/your-account/keys</span> 复制；保存在 Windows 凭据管理器</div></div>
+      <div class="field"><label>每月上限<span class="q" title="到了就不再调用，交给下一个引擎；留空=不限">?</span></label>
+        <div class="row"><input class="input" value="500000" style="width:140px"><span class="muted small">字符</span></div></div>
+      <div class="test">
+        <div class="row"><input class="input" value="Insert the Power Core into the reactor."><button class="btn sm">试一句</button></div>
+        <div class="small" style="margin-top:6px"><span class="warn">● 额度已用完（456 Quota exceeded）</span><br><span class="muted tiny">不是密钥问题。下月 1 日自动恢复，期间由「微软翻译」接手。</span></div>
+      </div>
+      <span class="grow"></span>
+      <div class="row"><span class="link small" style="color:var(--danger)">删除</span><span class="grow"></span><button class="btn">取消</button><button class="btn pri">保存</button></div>
+    </aside>
+  </main>
+</div>
+
+<!-- ───────── A2 第一次：空状态即引导；添加时选类型 ───────── -->
+<div class="app" id="a2">
+  <div class="top"><b>Unilang</b></div>
+  <nav><a>看板</a><a>编辑</a><a>个人</a><a>术语</a><a class="on">引擎</a><a>任务</a><a>设置</a></nav>
+  <main>
+    <div class="empty">
+      <h2>添加一个翻译引擎</h2>
+      <p class="muted small" style="margin:4px 0 14px">没有引擎也能用：翻译记忆和本体官译照常填充。引擎用来补剩下的。</p>
+      <div class="choose">
+        <div class="opt"><span class="pill ok tag">推荐先加</span><b>微软翻译</b><span class="muted small">每月 200 万字免费，注册 Azure 即可</span><span class="muted tiny">需要：key + 地域</span></div>
+        <div class="opt"><span class="pill tag">机翻</span><b>DeepL</b><span class="muted small">每月 50 万字免费，句子更通顺</span><span class="muted tiny">需要：Authentication Key</span></div>
+        <div class="opt"><span class="pill info tag">精修</span><b>DeepSeek</b><span class="muted small">按量付费，懂上下文，统一术语</span><span class="muted tiny">需要：API key</span></div>
+        <div class="opt"><span class="pill tag">机翻</span><b>腾讯 / 百度</b><span class="muted small">国内直连，各有免费额度</span><span class="muted tiny">需要：Id + Key</span></div>
+        <div class="opt"><span class="pill info tag">精修</span><b>OpenAI 兼容</b><span class="muted small">OpenAI、硅基流动、OpenRouter、Groq…</span><span class="muted tiny">需要：地址 + key + 模型名</span></div>
+        <div class="opt"><span class="pill info tag">精修 · 免费</span><b>本地 Ollama</b><span class="muted small">不联网、不花钱，需要显卡</span><span class="muted tiny">自动检测本机 11434 端口</span></div>
+      </div>
+
+      <div class="sec" style="max-width:760px">
+        <div class="row"><b class="grow">微软翻译</b><span class="link muted small">← 换一个</span></div>
+        <div class="row" style="margin-top:10px; gap:12px; align-items:flex-start">
+          <div class="field grow"><label>Key<span class="q" title="Azure 门户 → 翻译器资源 → 密钥和终结点">?</span></label><input class="input" placeholder="粘贴 32 位密钥"><div class="hint"><span class="link">怎么申请（3 分钟）</span></div></div>
+          <div class="field" style="width:180px"><label>地域</label><select class="input"><option>eastasia（香港）</option><option>global</option><option>southeastasia</option></select></div>
+        </div>
+        <div class="row" style="margin-top:10px"><input class="input grow" value="Insert the Power Core into the reactor."><button class="btn">试一句</button></div>
+        <div class="small" style="margin-top:6px"><span class="ok">●</span> 将能源核心插入反应堆。 <span class="muted tiny">· 0.4 秒</span></div>
+        <div class="row" style="margin-top:12px"><span class="grow"></span><button class="btn pri">添加</button></div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<!-- ───────── B1 个人包：有要补的 ───────── -->
+<div class="app" id="b1">
+  <div class="top"><b>Unilang</b></div>
+  <nav><a>看板</a><a>编辑</a><a class="on">个人</a><a>术语</a><a>引擎</a><a>任务</a><a>设置</a></nav>
+  <main>
+    <div class="row"><h2>个人汉化包</h2><span class="q" title="点开看说明">?</span><span class="grow"></span><select class="input" style="width:160px"><option>Barotrauma</option></select></div>
+    <div class="pop" style="left:150px; top:44px"><b>这是给自己玩游戏用的。</b><br>把你启用的 mod 里还没中文的条目补上，打成一个「Unilang 自动汉化」包放在加载列表最后。不改任何原 mod 文件，随时可卸载。<br><br>给作者交稿请用 <b>编辑 → 导出给作者</b>。</div>
+
+    <div class="status">
+      <div class="kv"><span>状态</span><span class="big">未安装</span></div>
+      <div class="kv" style="margin-left:18px"><span>启用的 mod</span><b>5</b></div>
+      <div class="kv"><span>已有中文</span><b>2 个</b></div>
+      <div class="kv"><span>需要补</span><b class="warn">1 个 · 200 条</b></div>
+      <span class="grow"></span>
+      <span class="muted tiny">游戏目录 E:\SteamLibrary\…\Barotrauma <span class="link">更改</span></span>
+    </div>
+
+    <table>
+      <thead><tr><th style="width:34px"></th><th>启用的 mod</th><th>中文从哪来</th><th class="num">条目</th><th style="width:140px">覆盖</th><th class="num">还缺</th><th></th></tr></thead>
+      <tbody>
+        <tr><td><input type="checkbox" checked></td><td>Some Weapons Mod<div class="muted tiny">创意工坊 2981…</div></td><td class="small">库里已译 120 条</td><td class="num">320</td>
+          <td><div class="mini"><i style="width:37%;background:var(--accent)"></i></div></td><td class="num warn">200</td><td><span class="link small">看条目</span></td></tr>
+        <tr><td><input type="checkbox" checked></td><td>Baroverhaul<div class="muted tiny">创意工坊 3279470465</div></td><td class="small muted">酒吧大修汉化（你启用的汉化包）</td><td class="num">1939</td>
+          <td><div class="mini"><i style="width:100%;background:var(--ok)"></i></div></td><td class="num ok">0</td><td></td></tr>
+        <tr><td><input type="checkbox" checked></td><td>XenoEnergistics<div class="muted tiny">本地</div></td><td class="small muted">mod 自带</td><td class="num">508</td>
+          <td><div class="mini"><i style="width:100%;background:var(--ok)"></i></div></td><td class="num ok">0</td><td></td></tr>
+        <tr class="off"><td><input type="checkbox"></td><td>BEEP 界面</td><td class="small" colspan="4">不汉化</td><td></td></tr>
+      </tbody>
+    </table>
+    <div class="muted tiny" style="margin-top:6px">另有 1 个纯汉化包（酒吧大修汉化）没有英文，不需要处理。</div>
+
+    <div class="foot">
+      <span class="small">补 <b>200</b> 条：翻译记忆 <b>34</b>，机翻 <b>166</b>（约 1.1 万字 · 微软额度够）</span>
+      <span class="grow"></span>
+      <label class="small row" style="gap:4px"><input type="checkbox" checked>用机翻</label>
+      <button class="btn pri">安装汉化包</button>
+    </div>
+  </main>
+</div>
+
+<!-- ───────── B2 个人包：已装好 / 游戏运行中 ───────── -->
+<div class="app" id="b2">
+  <div class="top"><b>Unilang</b></div>
+  <nav><a>看板</a><a>编辑</a><a class="on">个人</a><a>术语</a><a>引擎</a><a>任务</a><a>设置</a></nav>
+  <main>
+    <div class="row"><h2>个人汉化包</h2><span class="q">?</span><span class="grow"></span><select class="input" style="width:160px"><option>Barotrauma</option></select></div>
+    <div class="status">
+      <div class="kv"><span>状态</span><span class="big ok">已安装</span></div>
+      <div class="kv" style="margin-left:18px"><span>包里</span><b>200 条 · 1 个 mod</b></div>
+      <div class="kv"><span>加载顺序</span><b>最后（第 6 个）</b></div>
+      <div class="kv"><span>上次更新</span><b>12-02 18:40</b></div>
+      <span class="grow"></span>
+      <span class="pill warn">游戏运行中 · 退出后才能更新</span>
+    </div>
+
+    <table>
+      <thead><tr><th style="width:34px"></th><th>启用的 mod</th><th>中文从哪来</th><th class="num">条目</th><th style="width:140px">覆盖</th><th class="num">还缺</th><th></th></tr></thead>
+      <tbody>
+        <tr><td><input type="checkbox" checked></td><td>Some Weapons Mod <span class="pill info">有更新</span></td><td class="small">汉化包 200 · 新增 12</td><td class="num">332</td>
+          <td><div class="mini"><i style="width:96%;background:var(--ok)"></i><i style="width:4%;background:var(--warn)"></i></div></td><td class="num warn">12</td><td><span class="link small">看条目</span></td></tr>
+        <tr><td><input type="checkbox" checked></td><td>Baroverhaul</td><td class="small muted">酒吧大修汉化</td><td class="num">1939</td><td><div class="mini"><i style="width:100%;background:var(--ok)"></i></div></td><td class="num ok">0</td><td></td></tr>
+        <tr><td><input type="checkbox" checked></td><td>XenoEnergistics</td><td class="small muted">mod 自带</td><td class="num">508</td><td><div class="mini"><i style="width:100%;background:var(--ok)"></i></div></td><td class="num ok">0</td><td></td></tr>
+      </tbody>
+    </table>
+
+    <div class="foot">
+      <span class="small">mod 更新后多了 <b>12</b> 条没中文</span>
+      <label class="small row" style="gap:4px; margin-left:12px"><input type="checkbox" checked>每次维护后自动更新<span class="q" title="后台定时检查；游戏运行时会跳过">?</span></label>
+      <span class="grow"></span>
+      <button class="btn ghost">卸载</button>
+      <button class="btn pri" disabled title="游戏运行中">更新汉化包</button>
+    </div>
+  </main>
+</div>
+
+<!-- ───────── C1 服务器设置 ───────── -->
+<div class="app" id="c1">
+  <div class="top"><b>Unilang</b></div>
+  <nav><a>看板</a><a>编辑</a><a>个人</a><a>术语</a><a>引擎</a><a>任务</a><a class="on">设置</a></nav>
+  <main>
+    <h2>设置</h2>
+    <div class="sec">
+      <div class="row"><h3 class="grow">服务器</h3><span class="pill ok">已连接 · 2 台设备</span></div>
+      <div class="row" style="margin-top:10px">
+        <input class="input grow" value="https://unilang.example.com">
+        <input class="input" value="••••••••••" style="width:180px">
+        <button class="btn">断开</button>
+      </div>
+      <div class="muted tiny" style="margin-top:4px">服务器上运行 <span style="font-family:monospace">unilang hub</span>，第一次启动会打印令牌。<span class="link">部署说明</span></div>
+
+      <div style="margin-top:10px">
+        <div class="feat"><div><b>多台电脑同步</b><div class="muted small">翻译记忆、术语、译文和状态。两边改了同一条时都保留，在编辑器里选一个。</div></div><div class="sw"></div>
+          <div class="muted tiny">2 分钟前 · 上传 12 · 下载 3 · <span class="warn">1 条冲突</span> <span class="link">去处理</span></div><span></span></div>
+        <div class="feat"><div><b>网页审校</b><div class="muted small">给 mod 生成分享链接，别人只能提建议；采用与否由你决定。</div></div><div class="sw"></div>
+          <div class="muted tiny">Baroverhaul · 3 条新建议 · <span class="link">复制链接</span> · <span class="link">管理链接</span></div><span></span></div>
+        <div class="feat"><div><b>更新提醒</b><div class="muted small">服务器每小时查一次创意工坊，电脑关着也能收到。</div></div><div class="sw off"></div>
+          <div class="row tiny"><span class="muted">发到</span><select class="input" style="width:200px; padding:1px 6px"><option>邮件</option><option>Webhook（QQ 机器人 / 飞书）</option><option>Server 酱（微信）</option></select><span class="link">发一条测试</span></div><span></span></div>
+      </div>
+    </div>
+    <div class="sec">
+      <h3>后台服务</h3>
+      <div class="row small" style="margin-top:8px"><span class="muted" style="width:120px">定时维护</span><input class="input" value="30" style="width:70px"><span class="muted">分钟 · 0 为关闭</span></div>
+    </div>
+  </main>
+</div>
+
+<!-- ───────── C2 网页审校 ───────── -->
+<div class="app" id="c2" style="grid-template-columns:1fr">
+  <div class="top" style="grid-column:1"><b>Baroverhaul 汉化 · 审校</b><span class="muted small">由 lurmou 分享</span><span class="grow"></span><span class="muted small">你的名字：</span><input class="input" value="小王" style="width:100px"></div>
+  <main style="grid-column:1">
+    <div class="row"><input class="input" placeholder="搜原文 / 译文" style="width:280px"><span class="pill">全部 1939</span><span class="pill info">已修订 1368</span><span class="pill">有疑问 4</span><span class="grow"></span><span class="muted tiny">点译文就能提建议</span></div>
+    <table>
+      <thead><tr><th style="width:38%">原文</th><th>当前译文</th></tr></thead>
+      <tbody>
+        <tr><td>Alien Artifact Case</td><td>异星遗物箱</td></tr>
+        <tr><td>A case to ease the transportation of alien artifacts.</td>
+          <td>一个便于运输异星遗物的箱子。
+            <div class="sug"><span class="who">王</span><div class="grow"><div>一个方便运输外星遗物的箱子。</div><div class="muted tiny">小王 · 和本体的「外星」统一 · 👍 2</div></div></div>
+          </td></tr>
+        <tr><td>Alien Armor</td><td><textarea class="input" rows="2">异星护甲</textarea><div class="row" style="margin-top:4px"><input class="input grow" placeholder="理由（可选）"><button class="btn sm pri">提交建议</button></div></td></tr>
+      </tbody>
+    </table>
+  </main>
+</div>
+
+<script>
+for (const b of document.querySelectorAll('.tab')) b.onclick = () => {
+  for (const x of document.querySelectorAll('.tab')) x.setAttribute('aria-selected', x === b);
+  for (const s of document.querySelectorAll('.app')) s.classList.toggle('on', s.id === b.dataset.t);
+};
+</script>
+</body>
+</html>

@@ -120,6 +120,7 @@ impl Report {
     }
 }
 
+#[derive(Clone)]
 struct Pending {
     unit_id: i64,
     key: String,
@@ -514,7 +515,7 @@ pub fn translate(
     profile: &Profile,
     mod_id: i64,
     mt: &[MtEngine],
-    llm: Option<&LlmEngine>,
+    llm: &[LlmEngine],
     opts: &Options,
 ) -> Result<Report> {
     let m = store
@@ -611,10 +612,29 @@ pub fn translate(
                 for e in mt {
                     rt.block_on(run_mt(e, chunk, &mut cands, &cx, &mut down, &mut rep))?;
                 }
-                let refined = match llm {
-                    Some(l) => rt.block_on(run_llm(l, chunk, &cands, &cx, &mut down, &mut rep))?,
-                    None => HashMap::new(),
-                };
+                // 大模型按顺序：前一个停用（出错、额度用完）后，没精修到的条目交给下一个。
+                let mut refined: HashMap<usize, Candidate> = HashMap::new();
+                for l in llm {
+                    if down.contains(&l.config.id) {
+                        continue;
+                    }
+                    let rest: Vec<usize> =
+                        (0..chunk.len()).filter(|i| !refined.contains_key(i)).collect();
+                    if rest.is_empty() {
+                        break;
+                    }
+                    let sub: Vec<Pending> = rest.iter().map(|&i| chunk[i].clone()).collect();
+                    let sub_mt: Vec<Option<Candidate>> =
+                        rest.iter().map(|&i| cands[i].clone()).collect();
+                    let got =
+                        rt.block_on(run_llm(l, &sub, &sub_mt, &cx, &mut down, &mut rep))?;
+                    for (j, c) in got {
+                        refined.insert(rest[j], c);
+                    }
+                    if !down.contains(&l.config.id) {
+                        break;
+                    }
+                }
                 let picks: Vec<Option<(Candidate, Origin)>> = (0..chunk.len())
                     .map(|i| pick(refined.get(&i), cands[i].as_ref()))
                     .collect();
@@ -666,7 +686,7 @@ pub fn translate(
                 Ok(())
             })?;
             if mt.iter().all(|e| down.contains(&e.config.id))
-                && llm.is_none_or(|l| down.contains(&l.config.id))
+                && llm.iter().all(|l| down.contains(&l.config.id))
             {
                 return Ok(rep);
             }
