@@ -1,0 +1,164 @@
+<script lang="ts">
+  import { api } from '../lib/api';
+  import { app, go, submit } from '../lib/app.svelte';
+  import StatusPill from '../lib/StatusPill.svelte';
+  import { num, when, type EngineRow, type ModRow, type ModStatus } from '../lib/types';
+
+  const columns: { title: string; hint: string; statuses: ModStatus[] }[] = [
+    { title: '有更新', hint: '原文变了或创意工坊有新版本', statuses: ['has_update'] },
+    { title: '翻译中', hint: '还有没翻译的条目', statuses: ['new', 'in_progress'] },
+    { title: '待校对', hint: '全部有译文，还有草稿或未校对', statuses: ['awaiting_review'] },
+    { title: '完成', hint: '全部校对或已打包发布', statuses: ['complete', 'published'] },
+    { title: '已删除', hint: '创意工坊上找不到了', statuses: ['removed'] },
+  ];
+
+  const mods = $derived(app.overview?.mods ?? []);
+  const pending = $derived(mods.reduce((a, m) => a + m.counts.needs_review + m.counts.draft + m.doubt, 0));
+
+  let engines = $state<EngineRow[] | null>(null);
+  let packs = $state<{ id: string; installed: boolean; error?: string }[]>([]);
+
+  $effect(() => {
+    void app.version;
+    api.get<{ items: EngineRow[] }>('/api/engines').then((r) => (engines = r.items)).catch(() => (engines = []));
+    api.get<{ items: { id: string; game_dir: string | null }[] }>('/api/games').then(async (r) => {
+      packs = await Promise.all(
+        r.items.map(async (g) => {
+          if (!g.game_dir) return { id: g.id, installed: false, error: '没找到游戏' };
+          try {
+            const d = await api.get<{ pack_installed: boolean }>(`/api/games/${g.id}/mods`);
+            return { id: g.id, installed: d.pack_installed };
+          } catch (e) {
+            return { id: g.id, installed: false, error: (e as Error).message };
+          }
+        }),
+      );
+    });
+  });
+
+  const used = $derived((engines ?? []).reduce((a, e) => a + e.used, 0));
+
+  function hasUntranslated(m: ModRow) {
+    return m.counts.untranslated + m.counts.needs_review > 0;
+  }
+
+  // 收录 mod
+  let showImport = $state(false);
+  let impGame = $state('barotrauma');
+  let impRoot = $state('');
+  async function doImport() {
+    if (!impRoot.trim()) return;
+    await submit({ kind: 'import', game: impGame, root: impRoot.trim() });
+    showImport = false;
+    impRoot = '';
+  }
+
+  function exportMod(m: ModRow) {
+    if (confirm(`把译文写回「${m.name}」的 mod 目录？\n\n${m.root}\n\n只改译文文件；原文文件不动。`)) {
+      submit({ kind: 'export', mod_id: m.id });
+    }
+  }
+</script>
+
+<div class="board">
+  <div class="strip">
+    <div class="stat"><div class="muted">收录的 mod</div><div class="v">{mods.length}</div><div class="muted">TM {num(app.overview?.tm_count ?? 0)} 条</div></div>
+    <div class="stat">
+      <div class="muted">待人工处理</div>
+      <div class="v" class:warn={pending > 0}>{pending}</div>
+      <div class="muted">需复核、草稿、有疑问</div>
+    </div>
+    <div class="stat">
+      <div class="muted">本月机翻用量</div>
+      <div class="v">{num(used)}</div>
+      <div class="muted">
+        {#if engines === null}读取中…{:else if engines.length === 0}还没有配置引擎（<a href="#/engines">查看</a>）{:else}{engines.filter((e) => e.enabled).map((e) => e.id).join('、') || '没有启用的引擎'}{/if}
+      </div>
+    </div>
+    <div class="stat">
+      <div class="muted">个人汉化包</div>
+      {#each packs as p}
+        <div class="row"><span class="v sm" class:ok={p.installed}>{p.installed ? '已安装' : '未安装'}</span><span class="muted">{p.id}{p.error ? '：' + p.error : ''}</span></div>
+      {:else}<div class="muted">—</div>{/each}
+      <a href="#/play">管理</a>
+    </div>
+  </div>
+
+  <div class="toolbar row">
+    <button class="btn pri" onclick={() => (showImport = !showImport)}>收录 mod</button>
+    <button class="btn" onclick={() => submit({ kind: 'tm_rebuild' })} title="把库里所有现成译文收进翻译记忆">重建翻译记忆</button>
+    <span class="grow"></span>
+    <span class="muted">共 {mods.length} 个 mod</span>
+  </div>
+  {#if showImport}
+    <form class="import box row" onsubmit={(e) => { e.preventDefault(); doImport(); }}>
+      <select class="input" style="width:150px" bind:value={impGame} aria-label="游戏">
+        {#each app.overview?.games ?? [] as g}<option value={g.id}>{g.name}</option>{/each}
+      </select>
+      <input class="input grow" bind:value={impRoot} placeholder="mod 文件夹路径，例如 E:\SteamLibrary\steamapps\common\Barotrauma\LocalMods\XenoEnergistics" aria-label="mod 文件夹路径" />
+      <button class="btn pri" type="submit" disabled={!impRoot.trim()}>收录</button>
+      <button class="btn" type="button" onclick={() => (showImport = false)}>取消</button>
+    </form>
+  {/if}
+
+  {#if mods.length === 0}
+    <div class="empty">还没有收录任何 mod。点「收录 mod」，或者去「个人」页一键汉化当前游戏启用的 mod。</div>
+  {:else}
+    <div class="cols">
+      {#each columns as c}
+        {@const list = mods.filter((m) => c.statuses.includes(m.status))}
+        <section class="col" aria-label={c.title}>
+          <h3 title={c.hint}>{c.title} <span class="muted">{list.length}</span></h3>
+          {#each list as m (m.id)}
+            <article class="card">
+              <div class="row"><a class="n grow" href={'#/mod/' + m.id} title={m.root}>{m.name}</a><StatusPill status={m.status} /></div>
+              <div class="muted small">{m.game_id}{m.workshop_id ? ' · 创意工坊 ' + m.workshop_id : ''}</div>
+              <div class="bar" title="有译文的比例"><i style="width:{m.percent}%"></i></div>
+              <div class="muted small">
+                {m.counts.untranslated + m.counts.draft + m.counts.translated + m.counts.reviewed + m.counts.final_ + m.counts.needs_review} 条 · 有译文 {m.percent}%
+                {#if m.counts.needs_review}· <span class="warn">需复核 {m.counts.needs_review}</span>{/if}
+                {#if m.counts.draft}· 草稿 {m.counts.draft}{/if}
+                {#if m.doubt}· <span class="danger">有疑问 {m.doubt}</span>{/if}
+              </div>
+              {#if m.remote_time_updated && m.status === 'has_update'}<div class="muted small">创意工坊更新于 {when(m.remote_time_updated)}</div>{/if}
+              <div class="row acts">
+                <button class="btn sm pri" onclick={() => go('#/mod/' + m.id)}>审校</button>
+                {#if hasUntranslated(m)}
+                  <button class="btn sm" onclick={() => submit({ kind: 'pretranslate', mod_id: m.id })} title="用翻译记忆里完全相同的原文填草稿，不花额度">记忆填充</button>
+                  <button class="btn sm" onclick={() => submit({ kind: 'translate', mod_id: m.id })} title="用已启用的机翻引擎和大模型翻译剩下的条目">机翻</button>
+                {/if}
+                <button class="btn sm" onclick={() => exportMod(m)} title="把译文写回 mod 目录">导出</button>
+              </div>
+            </article>
+          {:else}
+            <div class="muted small pad">（无）</div>
+          {/each}
+        </section>
+      {/each}
+    </div>
+  {/if}
+</div>
+
+<style>
+  .board { height: 100%; display: flex; flex-direction: column; overflow: auto; }
+  .strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  .stat { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; min-width: 0; }
+  .v { font-size: 22px; font-weight: 700; }
+  .v.sm { font-size: 15px; }
+  .warn { color: var(--warn); }
+  .ok { color: var(--ok); }
+  .danger { color: var(--danger); }
+  .toolbar { padding: 10px 14px 0; }
+  .import { margin: 10px 14px 0; }
+  .cols { flex: 1; display: grid; grid-template-columns: repeat(5, minmax(200px, 1fr)); gap: 10px; padding: 12px 14px; align-items: start; }
+  .col { background: var(--panel2); border-radius: 8px; padding: 8px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  .col h3 { margin: 2px 4px; font-size: 12px; display: flex; justify-content: space-between; cursor: help; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 9px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .n { font-weight: 600; color: var(--text); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .n:hover { color: var(--accent); }
+  .small { font-size: 12px; }
+  .acts { flex-wrap: wrap; gap: 6px; }
+  .pad { padding: 4px; }
+  a { color: var(--accent); }
+  @media (max-width: 1100px) { .cols { grid-template-columns: repeat(3, minmax(200px, 1fr)); } .strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+</style>

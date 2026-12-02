@@ -1,0 +1,84 @@
+// 与 crates/server/src/api.rs 的 JSON 一致。
+
+export type UnitState = 'untranslated' | 'draft' | 'translated' | 'reviewed' | 'final' | 'needs_review' | 'obsolete';
+export type ModStatus = 'new' | 'in_progress' | 'awaiting_review' | 'complete' | 'has_update' | 'published' | 'removed';
+
+export interface Counts {
+  untranslated: number; draft: number; translated: number; reviewed: number;
+  final_: number; needs_review: number; obsolete: number;
+}
+
+export interface ModRow {
+  id: number; game_id: string; name: string; root: string;
+  counts: Counts; status: ModStatus; percent: number; doubt: number;
+  workshop_id: number | null; title: string | null;
+  remote_time_updated: number | null; last_checked: number | null;
+}
+
+export type JobState = 'queued' | 'running' | 'done' | 'failed';
+export interface Job {
+  id: number; label: string; kind: Record<string, unknown> & { kind: string };
+  state: JobState; summary: string; created_at: number; finished_at: number | null; scheduled: boolean;
+}
+
+export interface Overview {
+  mods: ModRow[]; tm_count: number; jobs_active: number; recent_jobs: Job[];
+  games: { id: string; name: string }[];
+}
+
+export interface Unit {
+  id: number; resource: string; key: string; source: string; text: string | null;
+  state: UnitState; locked: boolean; doubt: boolean; origin: string | null; updated_at: number | null;
+}
+
+export interface Finding { kind: string; severity: 'error' | 'warning' | 'info'; detail: string }
+
+export interface UnitDetail {
+  unit: Unit; mod_id: number;
+  terms: { source: string; target: string; forbidden: string[]; note: string | null }[];
+  tm: { score: number; source: string; target: string; quality: string; game: string; mod: string | null }[];
+  history: { at: number; kind: string; actor: string; old: string | null; new: string | null }[];
+  qa: Finding[];
+}
+
+export interface EngineRow {
+  id: string; llm: boolean; enabled: boolean; ready: boolean; problem: string | null;
+  used: number; limit: number | null; exhausted: boolean;
+}
+
+export interface Settings { maintain_every_min: number; remote: boolean; auto_play: string[] }
+
+export interface Term {
+  id: number; scope: string; source: string; target: string; pos: string | null; note: string | null;
+  forbidden: string[]; case_sensitive: boolean; approved: boolean;
+}
+
+export const UNIT_STATE: Record<UnitState, string> = {
+  untranslated: '未翻译', draft: '草稿', translated: '已翻译', reviewed: '已校对',
+  final: '定稿', needs_review: '需复核', obsolete: '已废弃',
+};
+
+export const MOD_STATUS: Record<ModStatus, { label: string; cls: string }> = {
+  new: { label: '新收录', cls: 'new' },
+  in_progress: { label: '翻译中', cls: 'prog' },
+  awaiting_review: { label: '待校对', cls: 'rev' },
+  complete: { label: '已完成', cls: 'pub' },
+  has_update: { label: '有更新', cls: 'upd' },
+  published: { label: '已发布', cls: 'pub' },
+  removed: { label: '已删除', cls: 'del' },
+};
+
+export const ORIGIN: Record<string, string> = {
+  human: '人工', import: '导入', tm: '翻译记忆', mt: '机翻', llm: '大模型',
+};
+
+export function when(ts: number | null | undefined): string {
+  if (!ts) return '—';
+  const d = new Date(ts * 1000);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+export function num(n: number): string {
+  return n >= 10000 ? (n / 1000).toFixed(0) + 'k' : String(n);
+}
