@@ -38,6 +38,8 @@ pub enum Kind {
     TermMissing,
     /// 译文用了禁用译法。
     TermForbidden,
+    /// 译文里有真换行，原文没有（游戏里应写成 `\n`）。
+    RealNewline,
 }
 
 impl Kind {
@@ -51,6 +53,7 @@ impl Kind {
             Kind::SameAsSource => "same-as-source",
             Kind::TermMissing => "term-missing",
             Kind::TermForbidden => "term-forbidden",
+            Kind::RealNewline => "real-newline",
         }
     }
 
@@ -60,6 +63,7 @@ impl Kind {
             Kind::MissingKey | Kind::OrphanKey | Kind::EmptyTranslation | Kind::TermMissing => {
                 Severity::Warning
             }
+            Kind::RealNewline => Severity::Warning,
             Kind::SameAsSource => Severity::Info,
         }
     }
@@ -188,6 +192,14 @@ pub fn check(
                 &t.key,
                 t.line,
                 fmt_diff(&ps, &pt),
+            );
+        }
+        if t.value.contains('\n') && !s.value.contains('\n') {
+            push(
+                Kind::RealNewline,
+                &t.key,
+                t.line,
+                "译文里有真换行；原文没有，游戏里应写成 \\n".into(),
             );
         }
         if t.value == s.value && s.value.chars().any(|c| c.is_ascii_alphabetic()) {

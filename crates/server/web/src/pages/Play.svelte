@@ -44,6 +44,7 @@
         {#if typeof d === 'object'}
           {#if d.running}<span class="pill warn" title="游戏运行时不能写入">游戏运行中</span>{/if}
           <span class="pill" class:ok={d.pack_installed}>{d.pack_installed ? '汉化包已安装' : '未安装汉化包'}</span>
+          <button class="btn" onclick={() => submit({ kind: 'vanilla', game: g.id })} title="把游戏本体的官方中文收进翻译记忆，物品、天赋等名称收进术语库">导入本体官译</button>
           <button class="btn pri" disabled={!!d.running} onclick={() => submit({ kind: 'play_sync', game: g.id })} title={d.running ? '先退出游戏' : '翻译缺少中文的条目并安装汉化包'}>更新汉化包</button>
           {#if d.pack_installed}<button class="btn danger" disabled={!!d.running} onclick={() => remove(g.id)}>卸载</button>{/if}
         {/if}

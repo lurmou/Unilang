@@ -191,7 +191,45 @@ CREATE TABLE mod_publish (
     target       TEXT NOT NULL
 ) STRICT;
 "#,
+    r#"
+-- 工作副本：译文从这里读写；mod 目录里的译文文件只作基线（原作者手里的版本）。
+ALTER TABLE resource ADD COLUMN working_path TEXT;
+
+-- 基线：mod 目录里自带的译文（每次导入时刷新）。只读，不参与状态机。
+CREATE TABLE baseline_text (
+    unit_id    INTEGER PRIMARY KEY REFERENCES unit(id) ON DELETE CASCADE,
+    text       TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+) STRICT;
+
+-- 基线里有、但英文里已经没有的 key（交给作者时算「移除」）。
+CREATE TABLE baseline_orphan (
+    resource_id INTEGER NOT NULL REFERENCES resource(id) ON DELETE CASCADE,
+    key         TEXT NOT NULL,
+    text        TEXT NOT NULL,
+    PRIMARY KEY (resource_id, key)
+) STRICT;
+
+-- 交稿记录：每次「导出给作者」时的英文与译文快照。
+CREATE TABLE delivery (
+    id     INTEGER PRIMARY KEY,
+    mod_id INTEGER NOT NULL REFERENCES mod(id) ON DELETE CASCADE,
+    at     INTEGER NOT NULL,
+    note   TEXT
+) STRICT;
+CREATE TABLE delivery_unit (
+    delivery_id INTEGER NOT NULL REFERENCES delivery(id) ON DELETE CASCADE,
+    unit_id     INTEGER NOT NULL,
+    key         TEXT NOT NULL,
+    source      TEXT NOT NULL,
+    text        TEXT,
+    PRIMARY KEY (delivery_id, unit_id)
+) STRICT;
+"#,
 ];
+
+mod layers;
+pub use layers::{Delivery, DeliveryUnit, Sibling};
 
 mod tracking;
 pub use tracking::{ModSource, ModVersion};
@@ -230,6 +268,8 @@ pub struct ResourceRow {
     pub target_path: String,
     pub source_lang: String,
     pub target_lang: String,
+    /// 工作副本（绝对路径）。设置后译文从这里读、导出写到这里；mod 目录里的译文文件只作基线。
+    pub working_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,7 +450,7 @@ impl Store {
 
     pub fn resources(&self, mod_id: i64) -> Result<Vec<ResourceRow>> {
         let mut st = self.conn.prepare(
-            "SELECT id, mod_id, rule, format, source_path, target_path, source_lang, target_lang
+            "SELECT id, mod_id, rule, format, source_path, target_path, source_lang, target_lang, working_path
              FROM resource WHERE mod_id = ?1 ORDER BY source_path",
         )?;
         let rows = st.query_map([mod_id], |r| {
@@ -423,6 +463,7 @@ impl Store {
                 target_path: r.get(5)?,
                 source_lang: r.get(6)?,
                 target_lang: r.get(7)?,
+                working_path: r.get(8)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)

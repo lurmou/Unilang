@@ -4,6 +4,7 @@
 
 pub mod hash;
 pub mod lang;
+pub mod loose;
 pub mod model;
 pub mod state;
 

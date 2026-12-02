@@ -1,0 +1,428 @@
+//! 三路对照：英文原文 × 基线（mod 自带译文）× 工作副本（我的译文）。
+//!
+//! - 基线在每次导入时从 mod 目录里的译文文件刷新，只读，不进状态机；
+//! - 工作副本可以放在任何地方，设置后译文从那里读、写回那里；
+//! - 「已修订」等差异在查询时算出来，不改变条目状态。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use unilang_core::State;
+use unilang_core::loose::loose_eq;
+use unilang_formats::Entry;
+use unilang_profiles::{Discovered, Profile, Registry};
+use unilang_qa::{Finding, Options as QaOptions, Severity};
+use unilang_store::{Store, UnitFilter, UnitView};
+use unilang_termbase::Matcher;
+
+use crate::terms::{self, Langs};
+use crate::{ImportReport, import_found, rel_path};
+
+/// 和基线比较的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Diff {
+    /// 和基线一致（宽松比较时忽略标点与空白）。
+    Same,
+    /// 我改过，和基线不同。
+    Modified,
+    /// 我有、基线没有（多半是新版本加的条目）。
+    NoBaseline,
+    /// 基线有、我没有。
+    BaselineOnly,
+}
+
+impl Diff {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Diff::Same => "same",
+            Diff::Modified => "modified",
+            Diff::NoBaseline => "no_baseline",
+            Diff::BaselineOnly => "baseline_only",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Diff> {
+        [
+            Diff::Same,
+            Diff::Modified,
+            Diff::NoBaseline,
+            Diff::BaselineOnly,
+        ]
+        .into_iter()
+        .find(|d| d.as_str() == s)
+    }
+}
+
+pub fn diff(text: Option<&str>, baseline: Option<&str>, loose: bool) -> Option<Diff> {
+    match (text, baseline) {
+        (Some(t), Some(b)) if t == b || (loose && loose_eq(t, b)) => Some(Diff::Same),
+        (Some(_), Some(_)) => Some(Diff::Modified),
+        (Some(_), None) => Some(Diff::NoBaseline),
+        (None, Some(_)) => Some(Diff::BaselineOnly),
+        (None, None) => None,
+    }
+}
+
+const ACTIVE: [State; 6] = [
+    State::Untranslated,
+    State::Draft,
+    State::Translated,
+    State::Reviewed,
+    State::Final,
+    State::NeedsReview,
+];
+
+#[derive(Debug, Clone, Default)]
+pub struct ReviewFilter {
+    /// 状态、疑问、搜索、分页。
+    pub base: UnitFilter,
+    pub diff: Option<Diff>,
+    /// 只看有告警（错误或警告）的。
+    pub lint: bool,
+    /// 比较时忽略标点与空白。
+    pub loose: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewItem {
+    pub unit: UnitView,
+    pub diff: Option<Diff>,
+    pub lint: Vec<Finding>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewPage {
+    pub total: usize,
+    pub items: Vec<ReviewItem>,
+}
+
+/// 逐条检查用的上下文（每个资源一份）。
+struct Linter {
+    placeholders: Vec<regex::Regex>,
+    matchers: HashMap<i64, Matcher>,
+}
+
+impl Linter {
+    fn new(store: &Store, reg: &Registry, mod_id: i64) -> Result<Linter> {
+        let m = store
+            .get_mod(mod_id)?
+            .with_context(|| format!("没有 id 为 {mod_id} 的 mod"))?;
+        let profile = reg.get(&m.game_id)?;
+        let resources = store.resources(mod_id)?;
+        let mut matchers = HashMap::new();
+        for r in &resources {
+            let l = Langs::new(&r.source_lang, &r.target_lang);
+            matchers.insert(r.id, terms::matcher(store, &m.game_id, Some(mod_id), &l)?);
+        }
+        Ok(Linter {
+            placeholders: profile.placeholders.clone(),
+            matchers,
+        })
+    }
+
+    fn check(&self, u: &UnitView) -> Vec<Finding> {
+        let Some(text) = &u.text else {
+            return Vec::new();
+        };
+        let src = [Entry {
+            key: u.key.clone(),
+            value: u.source.clone(),
+            line: 0,
+        }];
+        let tgt = [Entry {
+            key: u.key.clone(),
+            value: text.clone(),
+            line: 0,
+        }];
+        unilang_qa::check(
+            &src,
+            &tgt,
+            &[],
+            &self.placeholders,
+            self.matchers.get(&u.resource_id),
+            QaOptions::default(),
+        )
+        .into_iter()
+        .filter(|f| f.severity != Severity::Info)
+        .collect()
+    }
+}
+
+/// 带三路对照与告警的条目浏览。
+pub fn browse(store: &Store, reg: &Registry, mod_id: i64, f: &ReviewFilter) -> Result<ReviewPage> {
+    let linter = Linter::new(store, reg, mod_id)?;
+    let item = |u: UnitView| {
+        let d = diff(u.text.as_deref(), u.baseline.as_deref(), f.loose);
+        let lint = linter.check(&u);
+        ReviewItem {
+            unit: u,
+            diff: d,
+            lint,
+        }
+    };
+    if f.diff.is_none() && !f.lint {
+        let page = store.browse_units(mod_id, &f.base)?;
+        return Ok(ReviewPage {
+            total: page.total,
+            items: page.items.into_iter().map(item).collect(),
+        });
+    }
+    // 差异和告警要逐条算：取全部再筛（一个 mod 通常几千条以内）。
+    let all = store.browse_units(
+        mod_id,
+        &UnitFilter {
+            offset: 0,
+            limit: 0,
+            ..f.base.clone()
+        },
+    )?;
+    let kept: Vec<ReviewItem> = all
+        .items
+        .into_iter()
+        .map(item)
+        .filter(|i| f.diff.is_none_or(|d| i.diff == Some(d)) && (!f.lint || !i.lint.is_empty()))
+        .collect();
+    let total = kept.len();
+    let limit = if f.base.limit == 0 {
+        usize::MAX
+    } else {
+        f.base.limit.clamp(1, 500)
+    };
+    let items = kept.into_iter().skip(f.base.offset).take(limit).collect();
+    Ok(ReviewPage { total, items })
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewCounts {
+    pub modified: usize,
+    pub no_baseline: usize,
+    pub baseline_only: usize,
+    pub same: usize,
+    pub lint: usize,
+    /// 有基线的条目数；为 0 表示这个 mod 没有自带译文，三路对照不适用。
+    pub with_baseline: usize,
+}
+
+pub fn counts(store: &Store, reg: &Registry, mod_id: i64, loose: bool) -> Result<ReviewCounts> {
+    let linter = Linter::new(store, reg, mod_id)?;
+    let all = store.browse_units(
+        mod_id,
+        &UnitFilter {
+            states: ACTIVE.to_vec(),
+            limit: 0,
+            ..Default::default()
+        },
+    )?;
+    let mut c = ReviewCounts::default();
+    for u in &all.items {
+        c.with_baseline += u.baseline.is_some() as usize;
+        match diff(u.text.as_deref(), u.baseline.as_deref(), loose) {
+            Some(Diff::Same) => c.same += 1,
+            Some(Diff::Modified) => c.modified += 1,
+            Some(Diff::NoBaseline) => c.no_baseline += 1,
+            Some(Diff::BaselineOnly) => c.baseline_only += 1,
+            None => {}
+        }
+        c.lint += !linter.check(u).is_empty() as usize;
+    }
+    Ok(c)
+}
+
+/// 按库里登记的资源重新导入一个 mod（加上配置新发现的文件）。
+pub fn reimport(store: &mut Store, reg: &Registry, mod_id: i64) -> Result<ImportReport> {
+    let m = store
+        .get_mod(mod_id)?
+        .with_context(|| format!("没有 id 为 {mod_id} 的 mod"))?;
+    let profile: &Profile = reg.get(&m.game_id)?;
+    let root = PathBuf::from(&m.root);
+    let mut found: Vec<Discovered> = store
+        .resources(mod_id)?
+        .into_iter()
+        .filter(|r| rel_path(&root, &r.source_path).exists())
+        .map(|r| Discovered {
+            rule: r.rule,
+            source_rel: r.source_path,
+            target_rel: r.target_path,
+        })
+        .collect();
+    for d in profile.discover(&root)? {
+        if !found.iter().any(|f| f.source_rel == d.source_rel) {
+            found.push(d);
+        }
+    }
+    if found.is_empty() {
+        bail!("{} 里找不到原文文件", root.display());
+    }
+    import_found(store, profile, &root, Some(&m.name), &found)
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkingReport {
+    pub resource: String,
+    pub path: Option<PathBuf>,
+    /// 工作副本原来不存在，从 mod 自带的译文复制了一份。
+    pub copied_from_baseline: bool,
+    pub import: ImportReport,
+}
+
+/// 设置（或清除）工作副本，然后重新导入。
+///
+/// `resource_id` 为空时要求 mod 只有一个资源。工作副本不存在时，从 mod 自带的译文复制一份；
+/// mod 也没有自带译文时，用配置的模板新建。
+pub fn set_working(
+    store: &mut Store,
+    reg: &Registry,
+    mod_id: i64,
+    resource_id: Option<i64>,
+    path: Option<&Path>,
+) -> Result<WorkingReport> {
+    let m = store
+        .get_mod(mod_id)?
+        .with_context(|| format!("没有 id 为 {mod_id} 的 mod"))?;
+    let profile = reg.get(&m.game_id)?;
+    let resources = store.resources(mod_id)?;
+    let r = match resource_id {
+        Some(id) => resources
+            .iter()
+            .find(|r| r.id == id)
+            .with_context(|| format!("mod #{mod_id} 没有资源 #{id}"))?,
+        None if resources.len() == 1 => &resources[0],
+        None => bail!(
+            "mod #{mod_id} 有 {} 个文本文件，请指定是哪一个（资源 id）",
+            resources.len()
+        ),
+    };
+    let mut copied = false;
+    let stored = match path {
+        Some(p) => {
+            if !p.exists() {
+                if let Some(dir) = p.parent() {
+                    std::fs::create_dir_all(dir)
+                        .with_context(|| format!("创建 {}", dir.display()))?;
+                }
+                let upstream = rel_path(Path::new(&m.root), &r.target_path);
+                if upstream.exists() {
+                    std::fs::copy(&upstream, p).with_context(|| {
+                        format!("复制 {} 到 {}", upstream.display(), p.display())
+                    })?;
+                    copied = true;
+                } else {
+                    let rule = profile
+                        .rules
+                        .get(r.rule)
+                        .context("游戏配置缺少这条资源规则")?;
+                    let tpl = rule
+                        .template()
+                        .context("没有自带译文，配置也没有模板，无法新建工作副本")?;
+                    std::fs::write(p, tpl).with_context(|| format!("写入 {}", p.display()))?;
+                }
+            }
+            let full =
+                std::fs::canonicalize(p).with_context(|| format!("找不到 {}", p.display()))?;
+            // Windows 的 canonicalize 会加 `\\?\` 前缀：去掉，路径给人看、给别的程序用都更正常。
+            let s = full.to_string_lossy();
+            Some(PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s)))
+        }
+        None => None,
+    };
+    // 换了译文来源：先清掉之前从文件导入、没人动过的译文，再从新来源导入；
+    // 否则新来源里没有的条目会残留旧文件的文字，看起来像「一致」。
+    store.reset_imported(r.id, &r.target_lang, "working_switch")?;
+    store.set_working_path(
+        r.id,
+        stored.as_ref().map(|p| p.to_string_lossy()).as_deref(),
+    )?;
+    let import = reimport(store, reg, mod_id)?;
+    Ok(WorkingReport {
+        resource: r.source_path.clone(),
+        path: stored,
+        copied_from_baseline: copied,
+        import,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_cases() {
+        assert_eq!(
+            diff(Some("耐压 6200。"), Some("耐压6200."), true),
+            Some(Diff::Same)
+        );
+        assert_eq!(
+            diff(Some("耐压 6200。"), Some("耐压6200."), false),
+            Some(Diff::Modified)
+        );
+        assert_eq!(diff(Some("a"), None, true), Some(Diff::NoBaseline));
+        assert_eq!(diff(None, Some("a"), true), Some(Diff::BaselineOnly));
+        assert_eq!(diff(None, None, true), None);
+    }
+
+    /// Baroverhaul 式布局：中文叫 SimplifiedChinese.xml；工作副本在别处；改了一条、英文改了一条。
+    #[test]
+    fn three_way_flow() {
+        let d = tempfile::tempdir().unwrap();
+        let m = d.path().join("Mod/Localization");
+        std::fs::create_dir_all(&m).unwrap();
+        std::fs::write(m.join("English.xml"), "<infotexts language=\"English\">\n  <a>Depth 6200</a>\n  <b>Bed</b>\n  <c>New thing</c>\n</infotexts>\n").unwrap();
+        std::fs::write(m.join("SimplifiedChinese.xml"), "<infotexts language=\"Simplified Chinese\">\n  <a>耐压 6200</a>\n  <b>床</b>\n  <gone>旧条目</gone>\n</infotexts>\n").unwrap();
+        let reg = Registry::builtin().unwrap();
+        let mut s = Store::open_in_memory().unwrap();
+        let r = crate::import(
+            &mut s,
+            reg.get("barotrauma").unwrap(),
+            &d.path().join("Mod"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (r.imported, r.baseline),
+            (2, 2),
+            "按 language 属性找到了中文文件"
+        );
+
+        let work = d.path().join("work/SimplifiedChinese.xml");
+        let w = set_working(&mut s, &reg, r.mod_id, None, Some(&work)).unwrap();
+        assert!(w.copied_from_baseline && work.exists());
+        std::fs::write(&work, "<infotexts language=\"Simplified Chinese\">\n  <a>耐压 6200</a>\n  <b>睡床</b>\n  <c>新东西</c>\n</infotexts>\n").unwrap();
+        reimport(&mut s, &reg, r.mod_id).unwrap();
+
+        let c = counts(&s, &reg, r.mod_id, true).unwrap();
+        assert_eq!(
+            (c.same, c.modified, c.no_baseline, c.baseline_only),
+            (1, 1, 1, 0),
+            "{c:?}"
+        );
+        let page = browse(
+            &s,
+            &reg,
+            r.mod_id,
+            &ReviewFilter {
+                diff: Some(Diff::Modified),
+                loose: true,
+                base: UnitFilter {
+                    limit: 50,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page.items[0].unit.key, "b");
+        assert_eq!(page.items[0].unit.baseline.as_deref(), Some("床"));
+        let res = &s.resources(r.mod_id).unwrap()[0];
+        assert_eq!(
+            s.orphans(res.id).unwrap(),
+            vec![("gone".to_owned(), "旧条目".to_owned())]
+        );
+        // mod 目录里的文件没被动过。
+        assert!(
+            std::fs::read_to_string(m.join("SimplifiedChinese.xml"))
+                .unwrap()
+                .contains("<b>床</b>")
+        );
+    }
+}

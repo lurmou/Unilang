@@ -45,6 +45,19 @@ $u = ".\target\release\unilang.exe"
 
 密钥不会写进配置文件。某个引擎本月额度用完会自动换下一个。
 
+## 校对 mod 自带的汉化并交给原作者
+
+```powershell
+& $u import -g barotrauma <mod目录>                 # 自带的中文自动作为对照基线
+& $u working <mod_id> D:\汉化\SimplifiedChinese.xml  # 设置工作副本（不存在就从自带译文复制）
+& $u compare <mod_id>                              # 已修订 / 新增 / 缺失 / 告警 各多少
+& $u deliver <mod_id>                              # 按英文结构导出，并记一次交稿
+& $u changelog <mod_id> -o 改动说明.md              # 发给作者的改动说明；--since-delivery 对照上次交稿
+& $u vanilla barotrauma                            # 本体官译进翻译记忆和术语库
+```
+
+界面里同样有：编辑页的「工作副本」「导出给作者」「改动说明」按钮，以及「已修订 / 新增 / 我这边缺 / 有告警」筛选。
+
 ## 桌面版
 
 ```powershell

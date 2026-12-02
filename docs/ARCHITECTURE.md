@@ -213,3 +213,14 @@ M4 第二、三部分（2026-12-02）：
 - 网页界面：Svelte 5 + Vite（`crates/server/web`），构建产物 `web/dist` 随仓库提交并用 rust-embed 编译进程序。布局按方案 A+B：首页看板，进入 mod 后为三栏编辑器（虚拟滚动、键盘操作、边输入边检查）。
 - 桌面外壳 `crates/desktop`（Tauri 2）：进程内启动后台服务（已有服务在跑就直接连接），窗口打开 `http://127.0.0.1:<端口>/`；关窗口隐藏到托盘，服务和定时维护继续；托盘菜单可切换开机自启（以 `--hidden` 启动，不弹窗口）；单实例。窗口加载本机网页，不授予任何 Tauri IPC 权限。
 - 打包：`cargo tauri build`（需另装 `tauri-cli`）出 NSIS 安装包；尚未执行。
+
+三路对照与交稿（2026-12-02）：
+
+- 场景：mod 自带一份（往往是旧的）中文；我在别处有一份工作副本，校对后交给原作者合入。
+- 模型：英文原文是主索引；**基线** = mod 目录里自带的译文（每次导入刷新，只读，存 `baseline_text`，英文里已没有的 key 存 `baseline_orphan`）；**工作副本** = `resource.working_path`（可在任何位置，设置后译文从它读、导出写它；切换来源时先清掉未经人工处理的导入译文）。和基线的差异（一致 / 已修订 / 新增 / 我这边缺）在查询时算出，不进状态机；可选「忽略标点与空白」（`unilang_core::loose`）。英文变化仍走原有的「需复核」，界面按词标出新旧英文。
+- 文件识别：Barotrauma 配置新增 `target_lang_attr`，文件名推不出译文文件时按根元素 `language` 属性找（Baroverhaul 的 `SimplifiedChinese.xml`）。
+- 交稿：`deliver::export_mirror` 以英文文件为底稿逐条替换（注释、`<Override>`、顺序与英文一致，废弃 key 自然消失，未译保留英文，真换行写成 `\n`，根元素属性按配置 `mirror_root_attrs` 改写），可记交稿快照（`delivery` / `delivery_unit`）。`deliver::changelog` 生成 Markdown 改动说明，对照基线或上次交稿，按 key 前缀分组。
+- 参考：`reference::import_vanilla` 把本体中英文按 key 配对进翻译记忆（`origin = vanilla`，定稿级），名称类 key（物品、天赋、病症、职业、技能）进游戏术语库（只补不改）。
+- QA 新增「真换行」警告。编辑器新增「英文相同的其他条目」一键同步。
+- 实测（Baroverhaul 3279470465 + 本地汉化包副本，输出在临时目录）：基线 1924 条；一致 555、已修订 1368、新增 15、缺 1；英文 8 处重复 key；按英文结构导出 2042 行，与 `English.xml` 行数一致，读回逐字节一致；改动说明：新增 15、修订 1368、移除 6；本体对照 11543 条，翻译记忆 +10713，术语 +1944。
+- 未核实：Barotrauma 文本 key 是否大小写不敏感、同一 key 重复时哪个生效；目前重复 key 报错、取第一次出现。

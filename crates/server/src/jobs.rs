@@ -56,6 +56,29 @@ pub enum JobKind {
         game_dir: Option<String>,
     },
     TmRebuild,
+    /// 设置或清除工作副本（path 为空表示清除），然后重新导入。
+    SetWorking {
+        mod_id: i64,
+        resource_id: Option<i64>,
+        path: Option<String>,
+    },
+    /// 按英文结构导出给原作者。
+    Deliver {
+        mod_id: i64,
+        out: Option<String>,
+        #[serde(default)]
+        in_place: bool,
+        #[serde(default)]
+        keep_newlines: bool,
+        #[serde(default = "yes")]
+        record: bool,
+        note: Option<String>,
+    },
+    /// 本体官译进翻译记忆和术语库。
+    Vanilla {
+        game: String,
+        game_dir: Option<String>,
+    },
     TermExtract {
         mod_id: i64,
         min: Option<usize>,
@@ -76,6 +99,14 @@ impl JobKind {
             JobKind::PlaySync { game, .. } => format!("更新个人汉化包（{game}）"),
             JobKind::PlayRemove { game, .. } => format!("卸载个人汉化包（{game}）"),
             JobKind::TmRebuild => "重建 TM".into(),
+            JobKind::SetWorking {
+                mod_id,
+                path: Some(_),
+                ..
+            } => format!("设置工作副本 mod #{mod_id}"),
+            JobKind::SetWorking { mod_id, .. } => format!("取消工作副本 mod #{mod_id}"),
+            JobKind::Deliver { mod_id, .. } => format!("导出给作者 mod #{mod_id}"),
+            JobKind::Vanilla { game, .. } => format!("导入本体官译（{game}）"),
             JobKind::TermExtract { mod_id, .. } => format!("提取候选术语 mod #{mod_id}"),
         }
     }
@@ -497,6 +528,110 @@ fn run(
                 None,
             )
         }
+        JobKind::SetWorking {
+            mod_id,
+            resource_id,
+            path,
+        } => {
+            let w = ops::layers::set_working(
+                store,
+                reg,
+                *mod_id,
+                *resource_id,
+                path.as_deref().map(std::path::Path::new),
+            )?;
+            let head = match &w.path {
+                Some(p) => format!(
+                    "{} 的工作副本：{}{}",
+                    w.resource,
+                    p.display(),
+                    if w.copied_from_baseline {
+                        "（从自带译文复制）"
+                    } else {
+                        ""
+                    }
+                ),
+                None => format!("{} 已取消工作副本", w.resource),
+            };
+            (
+                format!(
+                    "{head}\n重新导入：译文 {} 条，基线 {} 条，冲突 {} 条",
+                    w.import.imported,
+                    w.import.baseline,
+                    w.import.conflicts.len()
+                ),
+                Some(*mod_id),
+            )
+        }
+        JobKind::Deliver {
+            mod_id,
+            out,
+            in_place,
+            keep_newlines,
+            record,
+            note,
+        } => {
+            let m = store
+                .get_mod(*mod_id)?
+                .with_context(|| format!("没有 mod #{mod_id}"))?;
+            ops::deliver::ensure_has_text(store, *mod_id)?;
+            let dest = if *in_place {
+                ops::deliver::MirrorOut::InPlace {
+                    backup_dir: paths.backups.join("working"),
+                }
+            } else {
+                let safe: String = m
+                    .name
+                    .chars()
+                    .map(|c| {
+                        if c.is_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let dir = match out {
+                    Some(o) => PathBuf::from(o),
+                    None => paths
+                        .backups
+                        .parent()
+                        .map(|p| p.join("exports").join(&safe))
+                        .unwrap_or_else(|| PathBuf::from("exports").join(&safe)),
+                };
+                ops::deliver::MirrorOut::Dir(dir)
+            };
+            let opts = ops::deliver::MirrorOptions {
+                out: dest,
+                escape_newlines: !keep_newlines,
+                deliver: *record,
+                note: note.clone(),
+            };
+            let files = ops::deliver::export_mirror(store, reg.get(&m.game_id)?, *mod_id, &opts)?;
+            let mut v: Vec<String> = files
+                .iter()
+                .map(|f| format!("已写入 {}（译文 {} 条）", f.path.display(), f.updated))
+                .collect();
+            if *record {
+                v.push("已记一次交稿".into());
+            }
+            (lines(v), Some(*mod_id))
+        }
+        JobKind::Vanilla { game, game_dir } => {
+            let dir = match game_dir {
+                Some(d) => PathBuf::from(d),
+                None => ops::personal::locate_game(game, None)?,
+            };
+            let g = unilang_games::open(game, dir)?;
+            let r = ops::reference::import_vanilla(store, g.as_ref(), "en", "zh-Hans")?;
+            (
+                format!(
+                    "本体中英对照 {} 条；翻译记忆新增 {}；术语新增 {}",
+                    r.pairs, r.tm_added, r.terms_added
+                ),
+                None,
+            )
+        }
         JobKind::TermExtract { mod_id, min } => {
             let r = ops::terms::extract(store, *mod_id, min.unwrap_or(3))?;
             (
@@ -524,4 +659,8 @@ pub fn change_text(c: &unilang_ops::maintain::Change) -> String {
         Change::RemoteMissing => "创意工坊上已找不到".into(),
         Change::LocalMissing => "本地目录不见了".into(),
     }
+}
+
+fn yes() -> bool {
+    true
 }

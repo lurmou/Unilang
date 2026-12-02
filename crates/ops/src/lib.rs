@@ -14,10 +14,13 @@ use unilang_profiles::{Discovered, Profile, Rule};
 use unilang_qa::{Finding, Options as QaOptions};
 use unilang_store::{EventRec, Store, StoreError};
 
+pub mod deliver;
 pub mod edit;
 pub mod env;
+pub mod layers;
 pub mod maintain;
 pub mod personal;
+pub mod reference;
 pub mod terms;
 pub mod tm;
 pub mod translate;
@@ -140,6 +143,10 @@ pub struct ImportReport {
     pub conflicts: Vec<String>,
     /// 本次收进 TM 的新条目数。
     pub tm_added: usize,
+    /// 有基线（mod 目录自带译文）的条目数。
+    pub baseline: usize,
+    /// 设置了但找不到的工作副本。
+    pub working_missing: Vec<String>,
 }
 
 fn record(
@@ -209,21 +216,40 @@ pub fn import_found(
     found: &[Discovered],
 ) -> Result<ImportReport> {
     let root = root.to_path_buf();
+    let root_str = root.to_string_lossy().into_owned();
+    // 已设置的工作副本：译文从那里读；mod 目录里的译文文件只作基线。
+    let working: HashMap<String, String> = match store.find_mod(&profile.id, &root_str)? {
+        Some(id) => store
+            .resources(id)?
+            .into_iter()
+            .filter_map(|r| r.working_path.map(|w| (r.source_path, w)))
+            .collect(),
+        None => HashMap::new(),
+    };
     // 先在事务外解析全部文件：解析失败时数据库不受影响。
     let mut parsed = Vec::new();
+    let mut working_missing = Vec::new();
     for d in found {
         let rule = &profile.rules[d.rule];
         let src = parse_file(rule.format, &rel_path(&root, &d.source_rel))?;
         let tpath = rel_path(&root, &d.target_rel);
-        let tgt = if tpath.exists() {
+        let upstream = if tpath.exists() {
             Some(parse_file(rule.format, &tpath)?)
         } else {
             None
         };
-        parsed.push((d, rule, src, tgt));
+        let work = match working.get(&d.source_rel) {
+            Some(w) if Path::new(w).exists() => Some(parse_file(rule.format, Path::new(w))?),
+            Some(w) => {
+                working_missing.push(w.clone());
+                None
+            }
+            None => None,
+        };
+        let has_working = working.contains_key(&d.source_rel);
+        parsed.push((d, rule, src, upstream, work, has_working));
     }
 
-    let root_str = root.to_string_lossy().into_owned();
     let mod_name = name
         .map(str::to_owned)
         .or_else(|| root.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -237,14 +263,67 @@ pub fn import_found(
             resources: parsed.len(),
             ..Default::default()
         };
-        for (d, rule, src, tgt) in &parsed {
-            import_resource(s, mod_id, d, rule, src, tgt.as_ref(), &mut rep)?;
+        for (d, rule, src, upstream, work, has_working) in &parsed {
+            // 有工作副本时译文只从工作副本读（副本暂时找不到就不导入译文，避免把基线当成译文）。
+            let tgt = if *has_working {
+                work.as_ref()
+            } else {
+                upstream.as_ref()
+            };
+            import_resource(s, mod_id, d, rule, src, tgt, &mut rep)?;
+            rep.baseline += refresh_baseline(s, mod_id, &d.source_rel, upstream.as_ref())?;
         }
+        rep.working_missing = working_missing;
         Ok(rep)
     })?;
     // 导入的现成译文立即进 TM，供其他 mod / 个人模式复用。
     rep.tm_added = tm::harvest(store, Some(rep.mod_id))?.inserted;
     Ok(rep)
+}
+
+/// 用 mod 目录里自带的译文文件刷新基线。返回有基线的条目数。
+fn refresh_baseline(
+    s: &Store,
+    mod_id: i64,
+    source_rel: &str,
+    upstream: Option<&Parsed>,
+) -> Result<usize> {
+    let Some(r) = s
+        .resources(mod_id)?
+        .into_iter()
+        .find(|r| r.source_path == source_rel)
+    else {
+        return Ok(0);
+    };
+    let units = s.units(r.id)?;
+    let up: HashMap<&str, &str> = upstream
+        .map(|p| {
+            first_by_key(&p.entries)
+                .into_iter()
+                .map(|e| (e.key.as_str(), e.value.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut n = 0;
+    let mut known = std::collections::HashSet::new();
+    for u in &units {
+        known.insert(u.key.as_str());
+        match up.get(u.key.as_str()).filter(|v| !v.trim().is_empty()) {
+            Some(v) => {
+                s.put_baseline(u.id, v)?;
+                n += 1;
+            }
+            None => s.clear_baseline(u.id)?,
+        }
+    }
+    let mut orphans: Vec<(String, String)> = up
+        .iter()
+        .filter(|(k, _)| !known.contains(**k))
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    orphans.sort();
+    s.replace_orphans(r.id, &orphans)?;
+    Ok(n)
 }
 
 fn import_resource(
@@ -387,7 +466,11 @@ pub fn export(
             .rules
             .get(r.rule)
             .with_context(|| format!("游戏配置 `{}` 已没有第 {} 条资源规则", profile.id, r.rule))?;
-        let base_path = rel_path(&mod_root, &r.target_path);
+        // 有工作副本就以它为底稿、原地写回它；mod 目录里的文件不动。
+        let base_path = match &r.working_path {
+            Some(w) => PathBuf::from(w),
+            None => rel_path(&mod_root, &r.target_path),
+        };
         let dest = match out_root {
             Some(o) => rel_path(o, &r.target_path),
             None => base_path.clone(),

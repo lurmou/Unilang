@@ -225,6 +225,77 @@ fn valid_name(key: &str) -> bool {
     chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
 }
 
+/// 改根元素的属性（已有就改值，没有就加在标签末尾），其余字节不动。
+pub fn set_root_attrs(text: &str, attrs: &[(&str, &str)]) -> Result<String, FormatError> {
+    let off = bom_len(text);
+    let body = &text[off..];
+    let mut reader = Reader::from_str(body);
+    let (start, end) = loop {
+        let before = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(Event::Start(_)) | Ok(Event::Empty(_)) => {
+                break (before + off, reader.buffer_position() as usize + off);
+            }
+            Ok(Event::Eof) => return Err(FormatError::NoRoot),
+            Err(e) => {
+                return Err(FormatError::Syntax {
+                    line: line_of(text, reader.error_position() as usize + off),
+                    msg: e.to_string(),
+                });
+            }
+            _ => {}
+        }
+    };
+    let mut tag = text[start..end].to_owned();
+    for (k, v) in attrs {
+        let val = escape(v).replace('"', "&quot;");
+        let re = regex_lite(k);
+        if let Some((a, b)) = re(&tag) {
+            tag.replace_range(a..b, &format!("{k}=\"{val}\""));
+        } else {
+            let close = if tag.ends_with("/>") {
+                tag.len() - 2
+            } else {
+                tag.len() - 1
+            };
+            tag.insert_str(close, &format!(" {k}=\"{val}\""));
+        }
+    }
+    let mut out = text.to_owned();
+    out.replace_range(start..end, &tag);
+    Ok(out)
+}
+
+/// 在标签文本里找 `name="..."`（或单引号）的区间。不引入正则依赖。
+fn regex_lite(name: &str) -> impl Fn(&str) -> Option<(usize, usize)> + '_ {
+    move |tag: &str| {
+        let bytes = tag.as_bytes();
+        let mut i = 0;
+        while let Some(p) = tag[i..].find(name) {
+            let a = i + p;
+            let before_ok = a > 0 && bytes[a - 1].is_ascii_whitespace();
+            let mut j = a + name.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if before_ok && j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let q = bytes[j];
+                    if let Some(e) = tag[j + 1..].bytes().position(|c| c == q) {
+                        return Some((a, j + 1 + e + 1));
+                    }
+                }
+            }
+            i = a + name.len();
+        }
+        None
+    }
+}
+
 pub(crate) fn write(text: &str, updates: &[(String, String)]) -> Result<WriteOutcome, FormatError> {
     let doc = parse(text)?;
     let mut index: HashMap<&str, usize> = HashMap::new();
@@ -451,6 +522,29 @@ mod override_tests {
             out.text.contains("  <new.k>新</new.k>\n</infotexts>"),
             "{}",
             out.text
+        );
+    }
+}
+
+#[cfg(test)]
+mod root_attr_tests {
+    use super::*;
+
+    #[test]
+    fn replaces_and_adds_root_attrs() {
+        let src = "<?xml version=\"1.0\"?>\n<!-- c -->\n<infotexts language=\"English\" nowhitespace='false' translatedname=\"English\">\n  <a>x</a>\n</infotexts>\n";
+        let out = set_root_attrs(
+            src,
+            &[
+                ("language", "Simplified Chinese"),
+                ("nowhitespace", "true"),
+                ("extra", "1"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            src.replace("language=\"English\" nowhitespace='false' translatedname=\"English\"", "language=\"Simplified Chinese\" nowhitespace=\"true\" translatedname=\"English\" extra=\"1\"")
         );
     }
 }

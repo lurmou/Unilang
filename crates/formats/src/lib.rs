@@ -90,6 +90,8 @@ pub enum FormatError {
     NoRoot,
 }
 
+pub use xml::set_root_attrs as set_xml_root_attrs;
+
 pub fn parse(kind: FormatKind, text: &str) -> Result<Parsed, FormatError> {
     match kind {
         FormatKind::XmlKeyed => xml::parse(text).map(|d| d.parsed),
