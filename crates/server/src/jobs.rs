@@ -538,7 +538,9 @@ fn run(
                 reg,
                 *mod_id,
                 *resource_id,
-                path.as_deref().map(std::path::Path::new),
+                // Windows「复制为路径」会带双引号：去掉。
+                path.as_deref()
+                    .map(|p| std::path::Path::new(p.trim().trim_matches('"'))),
             )?;
             let head = match &w.path {
                 Some(p) => format!(

@@ -419,7 +419,7 @@
             </div>
             <div class="row">
               <input class="input grow" placeholder="工作副本完整路径，例如 D:\汉化\Baroverhaul\SimplifiedChinese.xml" bind:value={workPath[r.id]} aria-label="工作副本路径" />
-              <button class="btn sm pri" disabled={!workPath[r.id]?.trim()} onclick={() => setWorking(r.id, workPath[r.id].trim())}>设置</button>
+              <button class="btn sm pri" disabled={!workPath[r.id]?.trim()} onclick={() => setWorking(r.id, workPath[r.id].trim().replace(/^"+|"+$/g, ''))}>设置</button>
               {#if r.working_path}<button class="btn sm" onclick={() => setWorking(r.id, null)}>取消</button>{/if}
             </div>
           {/each}
