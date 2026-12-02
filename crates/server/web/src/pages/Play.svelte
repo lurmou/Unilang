@@ -25,7 +25,10 @@
     });
   });
 
-  const LANG: Record<string, string> = { en: '英', 'zh-Hans': '简中', 'zh-Hant': '繁中', ja: '日', ko: '韩', ru: '俄' };
+  const LANG: Record<string, string> = {
+    en: '英', 'zh-Hans': '简中', 'zh-Hant': '繁中', ja: '日', ko: '韩', ru: '俄', german: '德', french: '法',
+    polish: '波兰', turkish: '土耳其', 'brazilian portuguese': '巴葡', 'castilian spanish': '西', 'latinamerican spanish': '拉美西',
+  };
 
   function remove(id: string) {
     if (confirm('卸载个人汉化包，并把它从加载列表移除？\n\n加载列表会先备份。')) submit({ kind: 'play_remove', game: id });
@@ -61,7 +64,7 @@
                 <td class="muted">{m.order}</td>
                 <td>{m.name}{#if m.core}<span class="muted">（游戏本体）</span>{/if}</td>
                 <td>
-                  {#each m.langs.filter((l) => LANG[l]) as l}<span class="pill lang" class:zh={l === 'zh-Hans'}>{LANG[l]}</span> {/each}
+                  {#each m.langs as l}<span class="pill lang" class:zh={l === 'zh-Hans'}>{LANG[l] ?? l}</span> {/each}
                   {#if !m.langs.includes('zh-Hans') && !m.core}<span class="warn small">缺简中</span>{/if}
                 </td>
                 <td class="muted small">{m.workshop_id ? '创意工坊 ' + m.workshop_id : '本地'}</td>
