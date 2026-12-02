@@ -140,6 +140,22 @@ impl Store {
         Ok(n as u64)
     }
 
+    /// 一个 mod 未废弃条目的原文字符数：(全部, 还要翻的)。
+    /// 「还要翻的」= 没有译文或需复核，和机翻任务挑条目的规则一致。
+    pub fn char_counts(&self, mod_id: i64) -> Result<(u64, u64)> {
+        let (all, todo): (i64, i64) = self.conn.query_row(
+            "SELECT COALESCE(SUM(length(u.source)), 0),
+                    COALESCE(SUM(CASE WHEN t.text IS NULL OR t.state IN ('untranslated','needs_review')
+                                      THEN length(u.source) ELSE 0 END), 0)
+             FROM unit u JOIN resource r ON r.id = u.resource_id
+             LEFT JOIN translation t ON t.unit_id = u.id AND t.lang = r.target_lang
+             WHERE r.mod_id = ?1 AND u.obsolete = 0",
+            [mod_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((all as u64, todo as u64))
+    }
+
     /// 单条详情；返回 (mod id, 目标语言, 视图)。
     pub fn unit_view(&self, unit_id: i64) -> Result<Option<(i64, String, UnitView)>> {
         let sql = format!(

@@ -2,6 +2,9 @@
   import { api } from '../lib/api';
   import { app, go, submit } from '../lib/app.svelte';
   import StatusPill from '../lib/StatusPill.svelte';
+  import StackBar, { SEGMENTS } from '../lib/StackBar.svelte';
+  import AdvicePill from '../lib/AdvicePill.svelte';
+  import Welcome from '../lib/Welcome.svelte';
   import { num, when, type EngineRow, type ModRow, type ModStatus } from '../lib/types';
 
   const columns: { title: string; hint: string; statuses: ModStatus[] }[] = [
@@ -36,6 +39,7 @@
     });
   });
 
+  const totalChars = $derived(mods.reduce((a, m) => a + m.chars, 0));
   const used = $derived((engines ?? []).reduce((a, e) => a + e.used, 0));
 
   function hasUntranslated(m: ModRow) {
@@ -88,7 +92,13 @@
     <button class="btn pri" onclick={() => (showImport = !showImport)}>收录 mod</button>
     <button class="btn" onclick={() => submit({ kind: 'tm_rebuild' })} title="把库里所有现成译文收进翻译记忆">重建翻译记忆</button>
     <span class="grow"></span>
-    <span class="muted">共 {mods.length} 个 mod</span>
+    {#if mods.length}
+      <div class="legend" aria-hidden="true">
+        {#each SEGMENTS as s}<span style="--c:{s.color}">{s.label}</span>{/each}
+      </div>
+      <span class="muted">共 {mods.length} 个 mod · {num(totalChars)} 字符</span>
+    {/if}
+    <AdvicePill />
   </div>
   {#if showImport}
     <form class="import box row" onsubmit={(e) => { e.preventDefault(); doImport(); }}>
@@ -102,7 +112,7 @@
   {/if}
 
   {#if mods.length === 0}
-    <div class="empty">还没有收录任何 mod。点「收录 mod」，或者去「个人」页一键汉化当前游戏启用的 mod。</div>
+    {#if !showImport}<Welcome onManual={() => (showImport = true)} />{/if}
   {:else}
     <div class="cols">
       {#each columns as c}
@@ -113,9 +123,10 @@
             <article class="card">
               <div class="row"><a class="n grow" href={'#/mod/' + m.id} title={m.root}>{m.name}</a><StatusPill status={m.status} /></div>
               <div class="muted small">{m.game_id}{m.workshop_id ? ' · 创意工坊 ' + m.workshop_id : ''}</div>
-              <div class="bar" title="有译文的比例"><i style="width:{m.percent}%"></i></div>
+              <StackBar counts={m.counts} />
               <div class="muted small">
-                {m.counts.untranslated + m.counts.draft + m.counts.translated + m.counts.reviewed + m.counts.final_ + m.counts.needs_review} 条 · 有译文 {m.percent}%
+                <span title="原文共 {m.chars} 字符，还要翻 {m.chars_todo} 字符">{m.counts.untranslated + m.counts.draft + m.counts.translated + m.counts.reviewed + m.counts.final_ + m.counts.needs_review} 条 · {num(m.chars)} 字符</span>
+                · <span title="有译文 = 除「未翻译」以外的全部，含草稿和需复核">有译文 {m.percent}%</span>
                 {#if m.counts.needs_review}· <span class="warn">需复核 {m.counts.needs_review}</span>{/if}
                 {#if m.counts.draft}· 草稿 {m.counts.draft}{/if}
                 {#if m.doubt}· <span class="danger">有疑问 {m.doubt}</span>{/if}
@@ -149,6 +160,9 @@
   .ok { color: var(--ok); }
   .danger { color: var(--danger); }
   .toolbar { padding: 10px 14px 0; }
+  .legend { display: flex; gap: 10px; font-size: 12px; color: var(--muted); }
+  .legend span::before { content: ''; display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; background: var(--c); border: 1px solid var(--border); }
+  @media (max-width: 1300px) { .legend { display: none; } }
   .import { margin: 10px 14px 0; }
   .cols { flex: 1; display: grid; grid-template-columns: repeat(5, minmax(200px, 1fr)); gap: 10px; padding: 12px 14px; align-items: start; }
   .col { background: var(--panel2); border-radius: 8px; padding: 8px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }

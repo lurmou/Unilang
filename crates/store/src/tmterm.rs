@@ -329,6 +329,16 @@ impl Store {
         Ok(true)
     }
 
+    /// 一个范围里有多少条术语（不分语言）。
+    pub fn term_count(&self, scope: &str) -> Result<u64> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM term WHERE scope = ?1", [scope], |r| {
+                r.get(0)
+            })?;
+        Ok(n as u64)
+    }
+
     pub fn terms(&self, scope: &str, source_lang: &str, target_lang: &str) -> Result<Vec<TermRow>> {
         let mut st = self.conn.prepare_cached(
             "SELECT id, scope, source, target, pos, note, forbidden, case_sensitive, approved FROM term

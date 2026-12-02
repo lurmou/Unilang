@@ -179,6 +179,7 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/games", get(games))
         .route("/api/games/{id}/mods", get(game_mods))
         .route("/api/engines", get(engines))
+        .route("/api/advice", get(advice))
         .route("/api/settings", get(settings_get).put(settings_put))
         .route_layer(middleware::from_fn_with_state(st, guard))
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "没有这个接口".into()) })
@@ -204,6 +205,9 @@ struct ModRowDto {
     status: ModStatus,
     percent: f64,
     doubt: u64,
+    /// 原文字符数：全部 / 还要翻的。
+    chars: u64,
+    chars_todo: u64,
     workshop_id: Option<u64>,
     title: Option<String>,
     remote_time_updated: Option<i64>,
@@ -217,7 +221,10 @@ fn mod_rows(store: &Store) -> Result<Vec<ModRowDto>, ApiError> {
         let active = m.counts.active().max(1) as f64;
         // 草稿也算「有译文」：进度条反映可用程度，状态字段反映审校程度。
         let with_text = (m.counts.active() - m.counts.untranslated) as f64;
+        let (chars, chars_todo) = store.char_counts(m.id)?;
         out.push(ModRowDto {
+            chars,
+            chars_todo,
             id: m.id,
             game_id: m.game_id,
             name: m.name,
@@ -1016,6 +1023,52 @@ async fn engines(State(st): S) -> R<Value> {
             }));
         }
         Ok(json!({ "configured": true, "path": path.display().to_string(), "month": month, "items": items }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+/// 看板右上角「N 项建议」。每条带一个 `sig`：数字变了，前端「不再提示」就失效。
+async fn advice(State(st): S) -> R<Value> {
+    let path = st.engines_path.clone();
+    let v = db(&st, move |s, _| {
+        let mut items = Vec::new();
+        let mut push = |id: String, sig: String, level: &str, text: String, href: Option<String>, job: Option<Value>| {
+            items.push(json!({ "id": id, "sig": sig, "level": level, "text": text, "href": href, "job": job }));
+        };
+        let mods = mod_rows(s)?;
+        for m in &mods {
+            if m.status == ModStatus::HasUpdate {
+                push(format!("upd:{}", m.id), m.remote_time_updated.unwrap_or(0).to_string(), "warn",
+                    format!("{} 有更新", m.name), Some(format!("#/mod/{}", m.id)), None);
+            }
+            if m.counts.needs_review > 0 {
+                push(format!("nr:{}", m.id), m.counts.needs_review.to_string(), "warn",
+                    format!("{} 有 {} 条需复核", m.name, m.counts.needs_review), Some(format!("#/mod/{}?f=needs_review", m.id)), None);
+            }
+            if m.doubt > 0 {
+                push(format!("doubt:{}", m.id), m.doubt.to_string(), "info",
+                    format!("{} 有 {} 条标了疑问", m.name, m.doubt), Some(format!("#/mod/{}?f=doubt", m.id)), None);
+            }
+        }
+        let ready = path.exists()
+            && unilang_ops::env::load_engines(&path)
+                .map(|c| c.engines.iter().any(|e| e.enabled && e.build().is_ok()))
+                .unwrap_or(false);
+        if !ready && !mods.is_empty() {
+            push("engines".into(), String::new(), "warn", "还没有可用的机翻引擎".into(), Some("#/engines".into()), None);
+        }
+        let mut games: Vec<&str> = mods.iter().map(|m| m.game_id.as_str()).collect();
+        games.sort();
+        games.dedup();
+        for g in games {
+            if g == "barotrauma" && s.term_count(&format!("game:{g}"))? == 0 {
+                push(format!("terms:{g}"), String::new(), "info",
+                    format!("{g} 的术语库是空的，可以导入本体官译"), None,
+                    Some(json!({ "kind": "vanilla", "game": g, "game_dir": null })));
+            }
+        }
+        Ok(json!({ "items": items }))
     })
     .await?;
     Ok(Json(v))

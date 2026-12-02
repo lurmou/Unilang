@@ -18,14 +18,18 @@ export const app = $state({
 export interface Route {
   page: 'board' | 'mod' | 'play' | 'terms' | 'engines' | 'jobs' | 'settings';
   id?: number;
+  /** `#/mod/2?f=needs_review`：打开时先套用这个筛选。 */
+  filter?: string;
 }
 
 function parse(h: string): Route {
-  const parts = h.replace(/^#\/?/, '').split('/');
+  const [path, qs = ''] = h.replace(/^#\/?/, '').split('?');
+  const parts = path.split('/');
   const p = parts[0] || 'board';
   if (p === 'mod') {
     const id = Number(parts[1]);
-    return { page: 'mod', id: Number.isFinite(id) && id > 0 ? id : undefined };
+    const filter = new URLSearchParams(qs).get('f') ?? undefined;
+    return { page: 'mod', id: Number.isFinite(id) && id > 0 ? id : undefined, filter };
   }
   if (['board', 'play', 'terms', 'engines', 'jobs', 'settings'].includes(p)) return { page: p as Route['page'] };
   return { page: 'board' };
