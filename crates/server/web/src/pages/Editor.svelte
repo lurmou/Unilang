@@ -34,11 +34,14 @@
     const f = app.route.filter;
     if (f && (f === 'doubt' || f === 'all' || f in UNIT_STATE)) filter = f as FilterKey;
   });
+  // 换 mod 时才清空；数据刷新时保留旧值直到新值回来，否则对照栏和「自带译文」列会消失再出现，整页闪一下。
+  let compareMod: number | undefined;
   $effect(() => {
     const id = modId;
     void app.version;
     const s = strict;
-    compare = null;
+    if (compareMod !== id) compare = null;
+    compareMod = id;
     if (!id) return;
     api.get<Compare>(`/api/mods/${id}/compare?strict=${s}`).then((c) => { if (modId === id) compare = c; }).catch(() => {});
   });
@@ -618,7 +621,7 @@
 
   // ── 紧凑模式、快捷键面板 ──
   let compact = $state(localStorage.getItem('unilang.compact') === '1');
-  const baseCol = $derived(hasBase && cols.base && !compact);
+  const baseCol = $derived(hasBase && cols.base);
   const srcCol = $derived(cols.src || compact);
   const tgtCol = $derived(cols.tgt || compact || (!srcCol && !baseCol));
   /** 当前显示的列，从左到右。 */
@@ -861,8 +864,9 @@
         <div class="colmenu" role="menu" style="left:{colMenu.x}px;top:{colMenu.y}px">
           {#each (['key', 'src', 'base', 'tgt'] as ColKey[]) as k}
             {#if k !== 'base' || hasBase}
-              <label class="row small" title={compact && k !== 'key' ? '紧凑模式下这一列固定' : undefined}>
-                <input type="checkbox" checked={compact && k !== 'key' ? k !== 'base' : cols[k]} disabled={compact && k !== 'key'} onchange={() => toggleCol(k)} />{COL_LABEL[k]}
+              {@const fixed = compact && (k === 'src' || k === 'tgt')}
+              <label class="row small" title={fixed ? '紧凑模式下这一列固定' : undefined}>
+                <input type="checkbox" checked={fixed || cols[k]} disabled={fixed} onchange={() => toggleCol(k)} />{COL_LABEL[k]}
               </label>
             {/if}
           {/each}
@@ -891,7 +895,7 @@
                 {#if cols.key}<span class="k mono" style={fx('key')} title={u.key}>{u.key}</span>{/if}
                 {#if srcCol}<span class="cell" style={fx('src')}>{#if open}<SourceText text={u.source} placeholders={detail?.placeholders ?? []} terms={detail?.terms ?? []} onInsert={insert} />{:else}{u.source}{/if}</span>{/if}
                 {#if baseCol}
-                  <span class="cell base" style={fx('base')} class:none={!u.baseline} title={u.baseline ?? undefined}>{open ? '' : u.diff === 'same' ? '＝ 和我的一致' : (u.baseline ?? '（自带里没有）')}</span>
+                  <span class="cell base" style={fx('base')} class:none={!u.baseline} title={open ? undefined : (u.baseline ?? undefined)}>{#if open && u.baseline}{u.baseline}{#if u.baseline !== draft}<button class="link tiny adopt" title="Ctrl+1" onclick={(e) => { e.stopPropagation(); useTm(u.baseline ?? ''); }}>采用</button>{/if}{:else}{u.diff === 'same' ? '＝ 和我的一致' : (u.baseline ?? '（自带里没有）')}{/if}</span>
                 {/if}
                 {#if tgtCol}
                   {#if open}
@@ -1128,6 +1132,8 @@
   .colmenu label { cursor: pointer; white-space: nowrap; }
   .scrim { position: fixed; inset: 0; background: transparent; border: 0; z-index: 19; cursor: default; }
   .strip { display: flex; gap: 6px; align-items: center; overflow: hidden; white-space: nowrap; }
+  .adopt { margin-left: 6px; font-size: 11px; }
+  .edit .cand-chip { max-width: 100%; }
   .cand-chip { display: inline-flex; gap: 4px; align-items: center; max-width: 34%; overflow: hidden; text-overflow: ellipsis; border: 1px solid var(--border); background: var(--panel); border-radius: 6px; padding: 0 6px; cursor: pointer; font-size: 12px; color: var(--text); }
   .num { min-width: 18px; height: 18px; border-radius: 4px; background: var(--panel2); display: inline-grid; place-items: center; font: 11px ui-monospace, Consolas, monospace; color: var(--muted); flex: none; }
   .tag { font-size: 11px; padding: 0 6px; border-radius: 99px; margin-right: 4px; }
