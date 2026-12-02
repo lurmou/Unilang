@@ -93,6 +93,32 @@ pub enum JobKind {
         mod_id: i64,
         min: Option<usize>,
     },
+    /// 导出成 ParaTranz 的 JSON 文件。
+    ParatranzExport {
+        mod_id: i64,
+        out: Option<String>,
+    },
+}
+
+/// mod 名字里只留字母数字和 `-_`，用作导出目录名。
+fn safe_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn exports_dir(paths: &Paths) -> PathBuf {
+    paths
+        .backups
+        .parent()
+        .map(|p| p.join("exports"))
+        .unwrap_or_else(|| PathBuf::from("exports"))
 }
 
 impl JobKind {
@@ -118,6 +144,7 @@ impl JobKind {
             JobKind::Deliver { mod_id, .. } => format!("导出给作者 mod #{mod_id}"),
             JobKind::Vanilla { game, .. } => format!("导入本体官译（{game}）"),
             JobKind::TermExtract { mod_id, .. } => format!("提取候选术语 mod #{mod_id}"),
+            JobKind::ParatranzExport { mod_id, .. } => format!("导出到 ParaTranz mod #{mod_id}"),
         }
     }
 }
@@ -224,6 +251,8 @@ pub struct Paths {
     pub db: PathBuf,
     pub engines: PathBuf,
     pub backups: PathBuf,
+    /// 运行时读取个人模式的排除列表。
+    pub settings: PathBuf,
 }
 
 fn emit(events: &broadcast::Sender<String>, n: &Notice) {
@@ -493,6 +522,10 @@ fn run(
                     limit: *limit,
                     ..Default::default()
                 },
+                exclude: crate::Settings::load(&paths.settings)?
+                    .play_exclude
+                    .remove(game)
+                    .unwrap_or_default(),
             };
             let r =
                 ops::personal::sync(store, reg.get(game)?, g.as_ref(), &mt, llm.as_ref(), &opts)?;
@@ -602,24 +635,9 @@ fn run(
                     backup_dir: paths.backups.join("working"),
                 }
             } else {
-                let safe: String = m
-                    .name
-                    .chars()
-                    .map(|c| {
-                        if c.is_alphanumeric() || c == '-' || c == '_' {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
                 let dir = match out {
                     Some(o) => PathBuf::from(o),
-                    None => paths
-                        .backups
-                        .parent()
-                        .map(|p| p.join("exports").join(&safe))
-                        .unwrap_or_else(|| PathBuf::from("exports").join(&safe)),
+                    None => exports_dir(paths).join(safe_name(&m.name)),
                 };
                 ops::deliver::MirrorOut::Dir(dir)
             };
@@ -653,6 +671,25 @@ fn run(
                 ),
                 None,
             )
+        }
+        JobKind::ParatranzExport { mod_id, out } => {
+            let m = store
+                .get_mod(*mod_id)?
+                .with_context(|| format!("没有 mod #{mod_id}"))?;
+            let dir = match out {
+                Some(o) => PathBuf::from(o),
+                None => exports_dir(paths)
+                    .join("paratranz")
+                    .join(safe_name(&m.name)),
+            };
+            let r = ops::paratranz::export(store, *mod_id, &dir)?;
+            let mut v: Vec<String> = r
+                .files
+                .iter()
+                .map(|(p, n)| format!("已写入 {}（{n} 条）", p.display()))
+                .collect();
+            v.push(format!("把 {} 里的文件上传到 ParaTranz 项目即可", dir.display()));
+            (lines(v), None)
         }
         JobKind::TermExtract { mod_id, min } => {
             let r = ops::terms::extract(store, *mod_id, min.unwrap_or(3))?;

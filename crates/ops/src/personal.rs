@@ -27,6 +27,22 @@ pub struct Options {
     pub backup_dir: PathBuf,
     /// 传给机翻流水线。
     pub translate: translate::Options,
+    /// 不要汉化的 mod 目录（和游戏列出的目录比，不分大小写和斜杠方向）。
+    pub exclude: Vec<String>,
+}
+
+fn norm_root(p: &str) -> String {
+    p.replace('/', "\\")
+        .trim_end_matches('\\')
+        .trim_start_matches(r"\\?\")
+        .to_lowercase()
+}
+
+impl Options {
+    fn excluded(&self, m: &EnabledMod) -> bool {
+        let r = norm_root(&m.root.to_string_lossy());
+        self.exclude.iter().any(|e| norm_root(e) == r)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -109,6 +125,10 @@ pub fn sync(
     // ① 导入每个启用 mod 的原文（同一目录与工作室模式共用一条 mod 记录）。
     let mut tracked: Vec<(EnabledMod, i64, PathBuf, Vec<String>)> = Vec::new();
     for m in mods.iter().filter(|m| !m.core) {
+        if opts.excluded(m) {
+            rep.skipped.push((m.name.clone(), "设为不汉化".into()));
+            continue;
+        }
         let files = source_files(m, &sl);
         if files.is_empty() {
             rep.skipped.push((m.name.clone(), "没有英文文本".into()));
@@ -124,13 +144,31 @@ pub fn sync(
                 .filter(|k| seen.insert(k.clone()))
                 .collect();
             let covered = keys.iter().filter(|k| existing.contains_key(*k)).count();
+            // 库里已经有的译文（以前同步过、或工作室模式翻过）也会进汉化包。
+            let mod_id = match canonical_root(&m.root) {
+                Ok(root) => store.find_mod(&profile.id, &root.to_string_lossy())?,
+                Err(_) => None,
+            };
+            let mut have = std::collections::HashSet::new();
+            if let Some(id) = mod_id {
+                for r in store.resources(id)? {
+                    for (k, _, _) in store.exportable(r.id, &r.target_lang)? {
+                        have.insert(k);
+                    }
+                }
+            }
+            let packed = keys
+                .iter()
+                .filter(|k| !existing.contains_key(*k) && have.contains(*k))
+                .count();
             rep.mods.push(ModPlan {
                 name: m.name.clone(),
                 order: m.order,
+                mod_id,
                 source_keys: keys.len(),
                 covered,
-                missing: keys.len() - covered,
-                ..Default::default()
+                packed,
+                missing: keys.len() - covered - packed,
             });
             continue;
         }

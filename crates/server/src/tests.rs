@@ -252,6 +252,19 @@ async fn import_browse_edit_and_terms() {
         )
         .await;
     assert_eq!((code, s["maintain_every_min"].as_u64()), (200, Some(0)));
+    // 个人模式排除列表：单独接口管理，保存普通设置时不会被清掉。
+    let (code, ex) = t
+        .send(reqwest::Method::PUT, "/api/games/barotrauma/exclude", json!({ "root": "C:\\Mods\\A", "exclude": true }))
+        .await;
+    assert_eq!((code, ex["exclude"][0].as_str()), (200, Some("C:\\Mods\\A")));
+    let (_, s) = t
+        .send(reqwest::Method::PUT, "/api/settings", json!({ "maintain_every_min": 0, "remote": false, "auto_play": [] }))
+        .await;
+    assert_eq!(s["play_exclude"]["barotrauma"][0], "C:\\Mods\\A");
+    let (_, ex) = t
+        .send(reqwest::Method::PUT, "/api/games/barotrauma/exclude", json!({ "root": "c:\\mods\\a", "exclude": false }))
+        .await;
+    assert!(ex["exclude"].as_array().unwrap().is_empty());
     let (code, _) = t
         .send(
             reqwest::Method::PUT,

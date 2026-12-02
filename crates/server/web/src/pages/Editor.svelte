@@ -311,6 +311,22 @@
   let dKeepNl = $state(false);
   let dRecord = $state(true);
   let dNote = $state('');
+  let ptPath = $state('');
+  async function ptImport() {
+    busy = true;
+    try {
+      const r = await api.post<{ files: number; updated: number; reviewed: number; unchanged: number; stale: number; unknown: number; failed: unknown[]; batch: number | null }>(
+        `/api/mods/${modId}/paratranz/import`, { path: ptPath },
+      );
+      const extra = [r.stale && `原文已变跳过 ${r.stale}`, r.unknown && `没有的 key ${r.unknown}`, r.failed.length && `失败 ${r.failed.length}`].filter(Boolean).join('，');
+      toast(`ParaTranz：${r.files} 个文件，更新 ${r.updated}，校对通过 ${r.reviewed}${extra ? '；' + extra : ''}`);
+      if (r.batch) lastUndo = { batch: r.batch, label: `ParaTranz 导入 ${r.updated + r.reviewed} 条` };
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      busy = false;
+    }
+  }
   function deliver() {
     if (dInPlace && !confirm('直接覆盖工作副本？原文件会先备份。')) return;
     submit({ kind: 'deliver', mod_id: modId, in_place: dInPlace, keep_newlines: dKeepNl, record: dRecord, note: dNote || null });
@@ -693,6 +709,14 @@
           <label class="row small"><input type="checkbox" checked={!dKeepNl} onchange={(e) => (dKeepNl = !(e.currentTarget as HTMLInputElement).checked)} /> 真换行写成 \n</label>
           <label class="row small"><input type="checkbox" bind:checked={dRecord} /> 记一次交稿（以后可以对照这一次生成改动说明）</label>
           <div class="row"><input class="input grow" bind:value={dNote} placeholder="备注（可选），例如 v1.4.27 校对" aria-label="交稿备注" /><button class="btn sm pri" onclick={deliver}>导出</button></div>
+          <details class="small pt">
+            <summary class="muted">ParaTranz 协作</summary>
+            <div class="row">
+              <button class="btn sm" onclick={() => submit({ kind: 'paratranz_export', mod_id: modId })} title="每个原文文件一份 JSON，写到 exports/paratranz，直接上传">导出 JSON</button>
+              <input class="input grow" bind:value={ptPath} placeholder="ParaTranz 下载的 JSON 文件或文件夹路径" aria-label="ParaTranz 文件路径" />
+              <button class="btn sm" disabled={!ptPath.trim() || busy} onclick={ptImport} title="按 key 对回；原文对不上的跳过；整次可撤销">导入</button>
+            </div>
+          </details>
         </div>
       {:else if panel === 'changelog'}
         <div class="panel">
@@ -943,6 +967,8 @@
   .list { position: relative; }
   .pick { margin: 0 0 0 6px; flex: none; opacity: 0.35; }
   .r:hover .pick, .pick:checked { opacity: 1; }
+  .pt { margin-top: 6px; }
+  .pt summary { cursor: pointer; margin-bottom: 6px; }
   .float { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); display: flex; gap: 6px; align-items: center; padding: 5px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel2); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3); font-size: 12px; z-index: 5; white-space: nowrap; }
   .chip.view { border-style: dashed; display: inline-flex; gap: 4px; align-items: center; }
   .link.plain { text-decoration: none; color: inherit; }
