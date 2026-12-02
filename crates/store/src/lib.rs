@@ -257,7 +257,30 @@ CREATE TABLE undo_unit (
     PRIMARY KEY (batch_id, unit_id)
 ) STRICT;
 "#,
+    r#"
+-- 只读的参考版本：导入的别人的汉化、旧稿，或「设为当前」前自动存下的我的译文。
+-- mod 自带译文仍在 baseline_text，上次交稿仍在 delivery_unit；界面把它们一并当作版本显示。
+CREATE TABLE version (
+    id          INTEGER PRIMARY KEY,
+    mod_id      INTEGER NOT NULL REFERENCES mod(id) ON DELETE CASCADE,
+    name        TEXT NOT NULL,
+    kind        TEXT NOT NULL,            -- import / snapshot
+    source_path TEXT,                     -- 导入来源；快照为空
+    fingerprint TEXT,                     -- 来源文件的大小与修改时间，用来提示「文件已变」
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+) STRICT;
+CREATE TABLE version_text (
+    version_id INTEGER NOT NULL REFERENCES version(id) ON DELETE CASCADE,
+    unit_id    INTEGER NOT NULL REFERENCES unit(id) ON DELETE CASCADE,
+    text       TEXT NOT NULL,
+    PRIMARY KEY (version_id, unit_id)
+) STRICT;
+"#,
 ];
+
+mod versions;
+pub use versions::VersionRow;
 
 mod undo;
 pub use undo::UndoBatch;

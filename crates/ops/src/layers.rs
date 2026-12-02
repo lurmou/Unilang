@@ -82,6 +82,20 @@ pub struct ReviewFilter {
     pub lint: bool,
     /// 比较时忽略标点与空白。
     pub loose: bool,
+    /// 和哪个版本比；为空 = mod 自带。
+    pub against: Option<crate::versions::Ref>,
+}
+
+/// 对照对象不是 mod 自带时，读出它的全部译文，用来替换条目里的「基线」。
+fn against_map(
+    store: &Store,
+    mod_id: i64,
+    r: Option<&crate::versions::Ref>,
+) -> Result<Option<HashMap<i64, String>>> {
+    match r {
+        None | Some(crate::versions::Ref::Base) => Ok(None),
+        Some(r) => crate::versions::texts(store, mod_id, r).map(Some),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -161,7 +175,11 @@ impl Linter {
 /// 带三路对照与告警的条目浏览。
 pub fn browse(store: &Store, reg: &Registry, mod_id: i64, f: &ReviewFilter) -> Result<ReviewPage> {
     let linter = Linter::new(store, reg, mod_id)?;
-    let item = |u: UnitView| {
+    let over = against_map(store, mod_id, f.against.as_ref())?;
+    let item = |mut u: UnitView| {
+        if let Some(m) = &over {
+            u.baseline = m.get(&u.unit_id).cloned();
+        }
         let d = diff(u.text.as_deref(), u.baseline.as_deref(), f.loose);
         let lint = linter.check(&u);
         ReviewItem {
@@ -213,9 +231,16 @@ pub struct ReviewCounts {
     pub with_baseline: usize,
 }
 
-pub fn counts(store: &Store, reg: &Registry, mod_id: i64, loose: bool) -> Result<ReviewCounts> {
+pub fn counts(
+    store: &Store,
+    reg: &Registry,
+    mod_id: i64,
+    loose: bool,
+    against: Option<&crate::versions::Ref>,
+) -> Result<ReviewCounts> {
     let linter = Linter::new(store, reg, mod_id)?;
-    let all = store.browse_units(
+    let over = against_map(store, mod_id, against)?;
+    let mut all = store.browse_units(
         mod_id,
         &UnitFilter {
             states: ACTIVE.to_vec(),
@@ -223,6 +248,11 @@ pub fn counts(store: &Store, reg: &Registry, mod_id: i64, loose: bool) -> Result
             ..Default::default()
         },
     )?;
+    if let Some(m) = &over {
+        for u in &mut all.items {
+            u.baseline = m.get(&u.unit_id).cloned();
+        }
+    }
     let mut c = ReviewCounts::default();
     for u in &all.items {
         c.with_baseline += u.baseline.is_some() as usize;
@@ -418,7 +448,7 @@ mod tests {
         std::fs::write(&work, "<infotexts language=\"Simplified Chinese\">\n  <a>耐压 6200</a>\n  <b>睡床</b>\n  <c>新东西</c>\n</infotexts>\n").unwrap();
         reimport(&mut s, &reg, r.mod_id).unwrap();
 
-        let c = counts(&s, &reg, r.mod_id, true).unwrap();
+        let c = counts(&s, &reg, r.mod_id, true, None).unwrap();
         assert_eq!(
             (c.same, c.modified, c.no_baseline, c.baseline_only),
             (1, 1, 1, 0),

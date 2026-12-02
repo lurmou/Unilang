@@ -26,6 +26,7 @@ pub mod reference;
 pub mod terms;
 pub mod tm;
 pub mod translate;
+pub mod versions;
 
 const ACTOR_IMPORT: &str = "import";
 

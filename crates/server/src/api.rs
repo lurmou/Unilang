@@ -169,6 +169,11 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/mods/{id}/replace/apply", post(mod_replace_apply))
         .route("/api/undo/{id}", post(undo_batch))
         .route("/api/mods/{id}/paratranz/import", post(paratranz_import))
+        .route("/api/mods/{id}/versions", get(versions_list).post(version_add))
+        .route("/api/mods/{id}/versions/preview", post(version_preview))
+        .route("/api/mods/{id}/versions/activate", post(version_activate))
+        .route("/api/mods/{id}/versions/{vid}", axum::routing::put(version_rename).delete(version_delete))
+        .route("/api/mods/{id}/versions/{vid}/reload", post(version_reload))
         .route("/api/mods/{id}/changelog", get(mod_changelog))
         .route("/api/terms", get(terms_list).post(terms_put))
         .route("/api/terms/{id}", axum::routing::delete(terms_delete))
@@ -320,6 +325,9 @@ struct UnitDto {
     diff: Option<&'static str>,
     /// 告警条数（只在列表里算）。
     lint: usize,
+    /// 额外版本列：版本 → 译文。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extra: Option<std::collections::BTreeMap<String, Option<String>>>,
 }
 
 impl From<UnitView> for UnitDto {
@@ -340,6 +348,7 @@ impl From<UnitView> for UnitDto {
             diff,
             baseline: v.baseline,
             lint: 0,
+            extra: None,
         }
     }
 }
@@ -359,6 +368,19 @@ struct UnitsQuery {
     lint: Option<bool>,
     /// 标点和空白差异也算修订。
     strict: Option<bool>,
+    /// 和哪个版本比：base（默认）/ d:last / v:<id>。
+    cmp: Option<String>,
+    /// 额外返回哪些版本的译文（逗号分隔），给列表多出的列用。
+    cols: Option<String>,
+}
+
+fn parse_ref(s: Option<&str>) -> Result<Option<unilang_ops::versions::Ref>, ApiError> {
+    match s.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(s) => unilang_ops::versions::Ref::parse(s)
+            .map(Some)
+            .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, format!("未知版本 `{s}`"))),
+    }
 }
 
 /// 列表查询参数 → 筛选条件（列表、批量操作、查找替换共用同一套筛选语义）。
@@ -396,6 +418,7 @@ fn review_filter(q: &UnitsQuery) -> Result<unilang_ops::layers::ReviewFilter, Ap
         diff,
         lint: q.lint.unwrap_or(false),
         loose: !q.strict.unwrap_or(false),
+        against: parse_ref(q.cmp.as_deref())?,
     })
 }
 
@@ -587,13 +610,24 @@ async fn units(State(st): S, Path(id): Path<i64>, Query(q): Query<UnitsQuery>) -
         let rf = review_filter(&q)?;
         let offset = rf.base.offset;
         let page = unilang_ops::layers::browse(s, &app.reg, id, &rf)?;
+        // 多出的版本列：每个版本读一次全部译文。
+        let mut cols: Vec<(String, std::collections::HashMap<i64, String>)> = Vec::new();
+        for c in q.cols.as_deref().unwrap_or("").split(',').map(str::trim).filter(|c| !c.is_empty()).take(8) {
+            if let Some(r) = parse_ref(Some(c))? {
+                cols.push((r.as_string(), unilang_ops::versions::texts(s, id, &r)?));
+            }
+        }
         let items: Vec<UnitDto> = page
             .items
             .into_iter()
             .map(|i| {
+                let uid = i.unit.unit_id;
                 let mut d = UnitDto::from(i.unit);
                 d.diff = i.diff.map(|x| x.as_str());
                 d.lint = i.lint.len();
+                if !cols.is_empty() {
+                    d.extra = Some(cols.iter().map(|(k, m)| (k.clone(), m.get(&uid).cloned())).collect());
+                }
                 d
             })
             .collect();
@@ -642,7 +676,17 @@ async fn unit_detail(State(st): S, Path(id): Path<i64>) -> R<Value> {
             .into_iter()
             .map(|x| json!({ "id": x.unit_id, "mod_id": x.mod_id, "mod": x.mod_name, "key": x.key, "text": x.text, "locked": x.locked }))
             .collect();
-        Ok(json!({ "unit": UnitDto::from(view), "mod_id": mod_id, "terms": terms, "tm": tm, "history": history, "qa": qa, "source_change": source_change, "siblings": siblings, "placeholders": unilang_ops::edit::placeholders(s, &app.reg, id)? }))
+        let mut versions: Vec<Value> = s
+            .unit_versions(id)?
+            .into_iter()
+            .map(|(vid, name, text)| json!({ "ref": format!("v:{vid}"), "name": name, "text": text }))
+            .collect();
+        if let Some(d) = s.last_delivery(mod_id)?
+            && let Some(t) = d.units.into_iter().find(|u| u.unit_id == id).and_then(|u| u.text)
+        {
+            versions.insert(0, json!({ "ref": "d:last", "name": "上次交稿", "text": t }));
+        }
+        Ok(json!({ "unit": UnitDto::from(view), "mod_id": mod_id, "versions": versions, "terms": terms, "tm": tm, "history": history, "qa": qa, "source_change": source_change, "siblings": siblings, "placeholders": unilang_ops::edit::placeholders(s, &app.reg, id)? }))
     })
     .await?;
     Ok(Json(v))
@@ -755,11 +799,13 @@ async fn unit_sync_siblings(
 struct StrictQuery {
     strict: Option<bool>,
     since_delivery: Option<bool>,
+    cmp: Option<String>,
 }
 
 async fn mod_compare(State(st): S, Path(id): Path<i64>, Query(q): Query<StrictQuery>) -> R<Value> {
     let v = db(&st, move |s, app| {
-        let c = unilang_ops::layers::counts(s, &app.reg, id, !q.strict.unwrap_or(false))?;
+        let against = parse_ref(q.cmp.as_deref())?;
+        let c = unilang_ops::layers::counts(s, &app.reg, id, !q.strict.unwrap_or(false), against.as_ref())?;
         let working: Vec<Value> = s
             .resources(id)?
             .into_iter()
@@ -773,6 +819,117 @@ async fn mod_compare(State(st): S, Path(id): Path<i64>, Query(q): Query<StrictQu
         }))
     })
     .await?;
+    Ok(Json(v))
+}
+
+// ───────────────────────────── 多版本 ─────────────────────────────
+
+async fn versions_list(State(st): S, Path(id): Path<i64>, Query(q): Query<StrictQuery>) -> R<Value> {
+    let v = db(&st, move |s, _| {
+        s.get_mod(id)?.ok_or_else(|| not_found("mod"))?;
+        let items: Vec<Value> = unilang_ops::versions::list(s, id, !q.strict.unwrap_or(false))?
+            .into_iter()
+            .map(|v| json!({
+                "ref": v.r.as_string(), "name": v.name, "kind": v.kind, "count": v.count,
+                "differs": v.differs, "source_path": v.source_path, "at": v.at, "stale": v.stale,
+            }))
+            .collect();
+        let c = s.counts(id)?;
+        let mine = c.active() - c.untranslated;
+        let working: Vec<Value> = s
+            .resources(id)?
+            .into_iter()
+            .map(|r| json!({ "id": r.id, "source": r.source_path, "target": r.target_path, "working_path": r.working_path }))
+            .collect();
+        Ok(json!({ "items": items, "mine": { "count": mine, "reviewed": c.reviewed + c.final_, "resources": working } }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct VersionBody {
+    path: Option<String>,
+    name: Option<String>,
+}
+
+fn clean_path(p: &Option<String>) -> Result<std::path::PathBuf, ApiError> {
+    let p = p.as_deref().map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty());
+    p.map(std::path::PathBuf::from)
+        .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "要给出文件或文件夹路径".into()))
+}
+
+async fn version_preview(State(st): S, Path(id): Path<i64>, Json(b): Json<VersionBody>) -> R<Value> {
+    let path = clean_path(&b.path)?;
+    let v = db(&st, move |s, app| {
+        let p = unilang_ops::versions::preview(s, &app.reg, id, &path)?;
+        let files: Vec<String> = p.files.iter().map(|f| f.display().to_string()).collect();
+        // 建议的名字：文件夹名或上一级文件夹名。
+        let name = path
+            .file_stem()
+            .filter(|_| path.is_dir())
+            .or_else(|| path.parent().and_then(|d| d.file_name()))
+            .map(|n| n.to_string_lossy().chars().take(40).collect::<String>());
+        Ok(json!({ "recognized": p.recognized, "matched": p.matched, "unknown": p.unknown, "differs": p.differs, "files": files, "name": name }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+async fn version_add(State(st): S, Path(id): Path<i64>, Json(b): Json<VersionBody>) -> R<Value> {
+    let path = clean_path(&b.path)?;
+    let name = b.name.clone().unwrap_or_default();
+    let v = db(&st, move |s, app| {
+        let vid = unilang_ops::versions::import(s, &app.reg, id, &path, &name)?;
+        Ok(json!({ "ref": format!("v:{vid}") }))
+    })
+    .await?;
+    st.runner.notify_changed(Some(id));
+    Ok(Json(v))
+}
+
+async fn version_reload(State(st): S, Path((id, vid)): Path<(i64, i64)>) -> R<Value> {
+    let v = db(&st, move |s, app| {
+        if s.version(vid)?.is_none_or(|v| v.mod_id != id) {
+            return Err(not_found("版本"));
+        }
+        let n = unilang_ops::versions::reload(s, &app.reg, vid)?;
+        Ok(json!({ "count": n }))
+    })
+    .await?;
+    st.runner.notify_changed(Some(id));
+    Ok(Json(v))
+}
+
+async fn version_rename(State(st): S, Path((id, vid)): Path<(i64, i64)>, Json(b): Json<VersionBody>) -> R<Value> {
+    let name = b.name.unwrap_or_default();
+    db(&st, move |s, _| Ok(unilang_ops::versions::rename(s, id, vid, &name)?)).await?;
+    st.runner.notify_changed(Some(id));
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn version_delete(State(st): S, Path((id, vid)): Path<(i64, i64)>) -> R<Value> {
+    db(&st, move |s, _| Ok(unilang_ops::versions::delete(s, id, vid)?)).await?;
+    st.runner.notify_changed(Some(id));
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ActivateBody {
+    #[serde(rename = "ref")]
+    r: String,
+    #[serde(default)]
+    clear_missing: bool,
+}
+
+async fn version_activate(State(st): S, Path(id): Path<i64>, Json(b): Json<ActivateBody>) -> R<Value> {
+    let v = db(&st, move |s, app| {
+        let r = parse_ref(Some(&b.r))?.ok_or_else(|| not_found("版本"))?;
+        let a = unilang_ops::versions::activate(s, &app.reg, id, &r, b.clear_missing)?;
+        Ok(json!({ "snapshot": format!("v:{}", a.snapshot), "changed": a.changed, "cleared": a.cleared, "skipped": a.skipped.len(), "batch": a.batch }))
+    })
+    .await?;
+    st.runner.notify_changed(Some(id));
     Ok(Json(v))
 }
 
