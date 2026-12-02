@@ -320,7 +320,42 @@
   const COL_LABEL: Record<ColKey, string> = { key: 'key', src: '原文', base: 'mod 自带译文', tgt: '我的译文' };
   let cols = $state<Record<ColKey, boolean>>({ key: true, src: true, base: true, tgt: true, ...JSON.parse(localStorage.getItem('unilang.cols') || '{}') });
   $effect(() => localStorage.setItem('unilang.cols', JSON.stringify(cols)));
-  let colMenu = $state(false);
+  let colMenu = $state<{ x: number; y: number } | null>(null);
+  function openColMenu(x: number, y: number) {
+    // 菜单约 170×150，别超出窗口。
+    colMenu = { x: Math.min(x, innerWidth - 180), y: Math.min(y, innerHeight - 160) };
+  }
+
+  // 列宽：每列一个权重（flex-grow），拖动时只在相邻两列之间挪。
+  const DEFAULT_W: Record<ColKey, number> = { key: 0.8, src: 1, base: 1, tgt: 1 };
+  let widths = $state<Record<ColKey, number>>({ ...DEFAULT_W, ...JSON.parse(localStorage.getItem('unilang.colw') || '{}') });
+  $effect(() => localStorage.setItem('unilang.colw', JSON.stringify(widths)));
+  const fx = (k: ColKey) => `flex:${widths[k]} 1 0;width:auto;min-width:0`;
+  let headLine = $state<HTMLDivElement | null>(null);
+  function startResize(e: PointerEvent, n: number) {
+    e.preventDefault();
+    e.stopPropagation();
+    const a = shown[n], b = shown[n + 1];
+    const el = (k: ColKey) => headLine?.querySelector<HTMLElement>(`[data-col="${k}"]`);
+    const pa = el(a)?.offsetWidth ?? 0, pb = el(b)?.offsetWidth ?? 0;
+    if (!pa || !pb) return;
+    const sum = widths[a] + widths[b], x0 = e.clientX, MIN = 48;
+    const move = (ev: PointerEvent) => {
+      const na = Math.min(Math.max(pa + ev.clientX - x0, MIN), pa + pb - MIN);
+      widths = { ...widths, [a]: (sum * na) / (pa + pb), [b]: (sum * (pa + pb - na)) / (pa + pb) };
+    };
+    const up = () => {
+      removeEventListener('pointermove', move);
+      removeEventListener('pointerup', up);
+      document.body.style.cursor = '';
+    };
+    document.body.style.cursor = 'col-resize';
+    addEventListener('pointermove', move);
+    addEventListener('pointerup', up);
+  }
+  function resetWidths() {
+    widths = { ...DEFAULT_W };
+  }
   function toggleCol(k: ColKey) {
     const next = { ...cols, [k]: !cols[k] };
     // 至少留一列文字。
@@ -556,6 +591,18 @@
   const baseCol = $derived(hasBase && cols.base && !compact);
   const srcCol = $derived(cols.src || compact);
   const tgtCol = $derived(cols.tgt || (!srcCol && !baseCol));
+  /** 当前显示的列，从左到右。 */
+  const shown = $derived(
+    ([['key', cols.key], ['src', srcCol], ['base', baseCol], ['tgt', tgtCol]] as [ColKey, boolean][]).filter(([, on]) => on).map(([k]) => k),
+  );
+  // 紧凑模式的编辑框和 key 列右边对齐。
+  let keyPx = $state(0);
+  $effect(() => {
+    void widths;
+    void shown;
+    void listInnerW;
+    keyPx = headLine?.querySelector<HTMLElement>('[data-col="key"]')?.offsetWidth ?? 0;
+  });
   $effect(() => localStorage.setItem('unilang.compact', compact ? '1' : '0'));
   let showHelp = $state(false);
   let searchEl = $state<HTMLInputElement | null>(null);
@@ -668,7 +715,7 @@
   {#if !modId || !mod}
     <div class="empty grow">{app.overview ? '在左边选一个 mod 开始审校。' : '加载中…'}</div>
   {:else}
-    <section class="list" class:nokey={!cols.key}>
+    <section class="list">
       <div class="filters">
         {#each filters as f}
           {#if f.key === 'all' || f.count > 0}
@@ -689,22 +736,6 @@
         <button class="btn sm" aria-pressed={panel === 'deliver'} onclick={() => (panel = panel === 'deliver' ? null : 'deliver')} title="按英文文件的结构导出，交给原作者">导出给作者</button>
         <button class="btn sm" aria-pressed={panel === 'changelog'} onclick={() => (panel = panel === 'changelog' ? null : 'changelog')}>改动说明</button>
         <button class="btn sm" aria-pressed={panel === 'replace'} onclick={() => (panel = panel === 'replace' ? null : 'replace')} title="查找替换（Ctrl+H）">替换</button>
-        <span class="colwrap">
-          <button class="btn sm" aria-expanded={colMenu} onclick={() => (colMenu = !colMenu)} title="选择列表显示哪些列">列 ▾</button>
-          {#if colMenu}
-            <button class="scrim" aria-label="关闭" onclick={() => (colMenu = false)}></button>
-            <div class="colmenu" role="menu">
-              {#each (['key', 'src', 'base', 'tgt'] as ColKey[]) as k}
-                {#if k !== 'base' || hasBase}
-                  <label class="row small" title={compact && (k === 'src' || k === 'base') ? '紧凑模式下这一列固定' : undefined}>
-                    <input type="checkbox" checked={cols[k]} disabled={compact && (k === 'src' || k === 'base')} onchange={() => toggleCol(k)} />{COL_LABEL[k]}
-                  </label>
-                {/if}
-              {/each}
-              <span class="muted small">悬停单元格看全文</span>
-            </div>
-          {/if}
-        </span>
         <button class="btn sm" aria-pressed={compact} onclick={() => (compact = !compact)} title="一行一条、就地编辑（Ctrl+K）">紧凑</button>
         <button class="btn sm" onclick={() => (showHelp = true)} title="快捷键（?）" aria-label="快捷键">?</button>
       </div>
@@ -786,17 +817,35 @@
         </div>
       {/if}
       <!-- 表头和行用同一套 .line 结构，列才能对齐；右边留出滚动条的宽度。 -->
-      <div class="head muted small" style="padding-right:{listOuterW - listInnerW}px">
-        <div class="line">
+      <!-- 拖分隔线改列宽，双击恢复；右键列名或点 ⋯ 选列。 -->
+      <div class="head muted small" style="padding-right:{listOuterW - listInnerW}px" role="row" tabindex="-1" oncontextmenu={(e) => { e.preventDefault(); openColMenu(e.clientX, e.clientY); }}>
+        <div class="line" bind:this={headLine}>
           <input class="pick" type="checkbox" tabindex="-1" aria-hidden="true" style="visibility:hidden" />
           <i class="st"></i>
-          {#if cols.key}<span class="k">key</span>{/if}
-          {#if srcCol}<span class="grow cell">原文</span>{/if}
-          {#if baseCol}<span class="grow cell">mod 自带译文</span>{/if}
-          {#if tgtCol}<span class="grow cell">{baseCol ? '我的译文（修订版）' : '译文'}</span>{/if}
-          <span class="flags">{total} 条</span>
+          {#each shown as k, n (k)}
+            <span class={k === 'key' ? 'k hc' : 'cell hc'} style={fx(k)} data-col={k} title="右键选择显示哪些列">
+              {k === 'tgt' ? (baseCol ? '我的译文（修订版）' : '译文') : COL_LABEL[k]}
+              {#if n < shown.length - 1}
+                <span class="rz" role="separator" aria-orientation="vertical" aria-label="拖动调整列宽" title="拖动调整列宽，双击恢复等宽" onpointerdown={(e) => startResize(e, n)} ondblclick={resetWidths}></span>
+              {/if}
+            </span>
+          {/each}
+          <span class="flags">{total} 条<button class="link more" title="选择显示哪些列" aria-label="选择显示哪些列" onclick={(e) => { const b = (e.currentTarget as HTMLElement).getBoundingClientRect(); openColMenu(b.right, b.bottom); }}>⋯</button></span>
         </div>
       </div>
+      {#if colMenu}
+        <button class="scrim" aria-label="关闭" onclick={() => (colMenu = null)}></button>
+        <div class="colmenu" role="menu" style="left:{colMenu.x}px;top:{colMenu.y}px">
+          {#each (['key', 'src', 'base', 'tgt'] as ColKey[]) as k}
+            {#if k !== 'base' || hasBase}
+              <label class="row small" title={compact && (k === 'src' || k === 'base') ? '紧凑模式下这一列固定' : undefined}>
+                <input type="checkbox" checked={cols[k]} disabled={compact && (k === 'src' || k === 'base')} onchange={() => toggleCol(k)} />{COL_LABEL[k]}
+              </label>
+            {/if}
+          {/each}
+          <button class="link small" onclick={() => { resetWidths(); colMenu = null; }}>列宽恢复等宽</button>
+        </div>
+      {/if}
       <div class="rows" bind:this={listEl} bind:clientHeight={viewH} bind:clientWidth={listInnerW} bind:offsetWidth={listOuterW} onscroll={onScroll} role="listbox" aria-label="条目" tabindex="-1">
         <div style="height:{items.length * ROW + extra()}px; position:relative">
           {#each visible as u, j (u.id)}
@@ -816,12 +865,12 @@
               <div class="line">
                 <input class="pick" type="checkbox" checked={sel.has(u.id)} aria-label="选中" onclick={(e) => { e.stopPropagation(); toggleSel(i, e.shiftKey); }} />
                 <i class="st" style="background:{COLOR[u.state]}" title={UNIT_STATE[u.state]}></i>
-                {#if cols.key}<span class="k mono" title={u.key}>{u.key}</span>{/if}
-                {#if srcCol}<span class="grow cell">{#if open}<SourceText text={u.source} placeholders={detail?.placeholders ?? []} terms={detail?.terms ?? []} onInsert={insert} />{:else}{u.source}{/if}</span>{/if}
+                {#if cols.key}<span class="k mono" style={fx('key')} title={u.key}>{u.key}</span>{/if}
+                {#if srcCol}<span class="cell" style={fx('src')}>{#if open}<SourceText text={u.source} placeholders={detail?.placeholders ?? []} terms={detail?.terms ?? []} onInsert={insert} />{:else}{u.source}{/if}</span>{/if}
                 {#if baseCol}
-                  <span class="grow cell base" class:none={!u.baseline} title={u.baseline ?? undefined}>{open ? '' : u.diff === 'same' ? '＝ 和我的一致' : (u.baseline ?? '（自带里没有）')}</span>
+                  <span class="cell base" style={fx('base')} class:none={!u.baseline} title={u.baseline ?? undefined}>{open ? '' : u.diff === 'same' ? '＝ 和我的一致' : (u.baseline ?? '（自带里没有）')}</span>
                 {/if}
-                {#if tgtCol}<span class="grow cell" class:none={!u.text} title={open ? undefined : (u.text ?? undefined)}>{open ? '' : (u.text ?? '（未翻译）')}</span>{/if}
+                {#if tgtCol}<span class="cell" style={fx('tgt')} class:none={!u.text} title={open ? undefined : (u.text ?? undefined)}>{open ? '' : (u.text ?? '（未翻译）')}</span>{/if}
                 <span class="flags">
                   {#if u.diff === 'modified'}<span class="flag mod" title="和自带译文不同">改</span>{:else if u.diff === 'no_baseline'}<span class="flag new" title="自带译文里没有">新</span>{:else if u.diff === 'baseline_only'}<span class="flag" title="自带译文有，我这边没有">缺</span>{/if}
                   {#if u.lint}<span class="flag" title="有告警">!</span>{/if}
@@ -830,7 +879,7 @@
                 </span>
               </div>
               {#if open}
-                <div class="inline">
+                <div class="inline" style="padding-left:{keyPx ? keyPx + 53 : 43}px">
                   <textarea class="input" bind:this={textEl} bind:value={draft} placeholder="输入译文" aria-label="译文" disabled={u.state === 'obsolete'}></textarea>
                   <div class="strip small">
                     {#each candidates.slice(0, 3) as c, n}
@@ -1036,11 +1085,13 @@
   .line { height: var(--row-h); display: flex; gap: 10px; align-items: center; padding-right: 10px; flex: none; }
   .r.open { height: calc(var(--row-h) + 128px); cursor: default; background: var(--accent-bg); }
   .r.open .line .cell:first-of-type { white-space: normal; }
-  .colwrap { position: relative; }
-  .colmenu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 20; display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; min-width: 150px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--text); box-shadow: 0 8px 24px rgba(0, 0, 0, .25); }
+  .hc { position: relative; overflow: visible; white-space: nowrap; cursor: context-menu; }
+  .rz { position: absolute; top: -4px; bottom: -4px; right: -8px; width: 7px; cursor: col-resize; z-index: 2; border-right: 1px solid var(--border); touch-action: none; }
+  .rz:hover { border-right: 2px solid var(--accent); }
+  .more { margin-left: 6px; padding: 0 2px; font-size: 13px; line-height: 1; }
+  .colmenu { position: fixed; z-index: 20; display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; min-width: 150px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--text); box-shadow: 0 8px 24px rgba(0, 0, 0, .25); }
   .colmenu label { cursor: pointer; white-space: nowrap; }
   .scrim { position: fixed; inset: 0; background: transparent; border: 0; z-index: 19; cursor: default; }
-  .list.nokey .inline { padding-left: 14px; }
   .inline { padding: 0 10px 8px calc(24% + 14px); display: flex; flex-direction: column; gap: 4px; }
   .inline textarea { min-height: 64px; height: 64px; resize: none; }
   .strip { display: flex; gap: 6px; align-items: center; overflow: hidden; white-space: nowrap; }
