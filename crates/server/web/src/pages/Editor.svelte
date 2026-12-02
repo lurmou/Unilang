@@ -3,6 +3,7 @@
   import { app, go, submit, toast } from '../lib/app.svelte';
   import StatusPill from '../lib/StatusPill.svelte';
   import WordDiff from '../lib/WordDiff.svelte';
+  import SourceText from '../lib/SourceText.svelte';
   import { ORIGIN, UNIT_STATE, when, type Compare, type Diff, type Finding, type Unit, type UnitDetail, type UnitState } from '../lib/types';
 
   let { modId }: { modId?: number } = $props();
@@ -134,6 +135,10 @@
       .catch(() => {});
   });
 
+  // 紧凑模式下选中的那一行展开，就地编辑；后面的行整体下移 EXTRA。
+  const EXTRA = 128;
+  const extra = () => (compact && items.length ? EXTRA : 0);
+  const topOf = (i: number) => i * ROW + (compact && i > selected ? EXTRA : 0);
   const first = $derived(Math.max(0, Math.floor(scrollTop / ROW) - 8));
   const last = $derived(Math.min(items.length, Math.ceil((scrollTop + viewH) / ROW) + 8));
   const visible = $derived(items.slice(first, last));
@@ -141,20 +146,21 @@
   function onScroll() {
     if (!listEl) return;
     scrollTop = listEl.scrollTop;
-    if (scrollTop + viewH > items.length * ROW - ROW * 20) load(false);
+    if (scrollTop + viewH > items.length * ROW + extra() - ROW * 20) load(false);
   }
 
   function ensureVisible(i: number) {
     if (!listEl) return;
-    const top = i * ROW;
+    const top = topOf(i);
+    const h = ROW + (compact && i === selected ? EXTRA : 0);
     if (top < listEl.scrollTop) listEl.scrollTop = top;
-    else if (top + ROW > listEl.scrollTop + viewH) listEl.scrollTop = top + ROW - viewH;
+    else if (top + h > listEl.scrollTop + viewH) listEl.scrollTop = top + h - viewH;
   }
 
   function select(i: number) {
     if (i < 0 || i >= items.length) return;
     selected = i;
-    ensureVisible(i);
+    queueMicrotask(() => ensureVisible(i));
     if (i > items.length - 20) load(false);
   }
 
@@ -329,15 +335,118 @@
     textEl?.focus();
   }
 
+  // ── 候选：自带译文 + 翻译记忆（含本体官译），按编号 Ctrl+1~9 采用 ──
+  type Cand = { label: string; cls: string; text: string; note?: string };
+  const candidates = $derived.by(() => {
+    const out: Cand[] = [];
+    if (unit?.baseline && unit.baseline !== draft) out.push({ label: '自带译文', cls: 'c-base', text: unit.baseline });
+    for (const t of detail?.tm ?? []) {
+      if (t.target === draft || out.some((c) => c.text === t.target)) continue;
+      const vanilla = t.mod === 'Vanilla';
+      out.push({ label: (vanilla ? '本体官译 ' : '记忆 ') + t.score + '%', cls: vanilla ? 'c-van' : 'c-tm', text: t.target, note: vanilla ? undefined : (t.mod ?? t.game) });
+    }
+    return out.slice(0, 9);
+  });
+
+  /** 在光标处插入文字（没有光标就加在末尾）。 */
+  function insert(s: string) {
+    const el = textEl;
+    if (!el) {
+      draft += s;
+      return;
+    }
+    const a = el.selectionStart ?? draft.length;
+    const b = el.selectionEnd ?? draft.length;
+    draft = draft.slice(0, a) + s + draft.slice(b);
+    queueMicrotask(() => {
+      el.focus();
+      el.setSelectionRange(a + s.length, a + s.length);
+    });
+  }
+
+  async function ignoreCheck(kind: string) {
+    if (!unit) return;
+    try {
+      qa = (await api.post<{ qa: Finding[] }>(`/api/units/${unit.id}/ignore`, { kind, on: true })).qa;
+      replace({ ...unit, lint: Math.max(0, unit.lint - 1) });
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  }
+  let qaOpen = $state(false);
+  $effect(() => {
+    void unit?.id;
+    qaOpen = false;
+  });
+
+  /** 有问题：有告警、有疑问、或英文变了待复核。 */
+  const problem = (u: Unit) => u.lint > 0 || u.doubt || u.state === 'needs_review';
+  function nextProblem(dir: 1 | -1) {
+    for (let i = selected + dir; i >= 0 && i < items.length; i += dir) {
+      if (problem(items[i])) return select(i);
+    }
+    toast(dir > 0 ? '后面已加载的条目里没有问题条目了' : '前面没有问题条目了');
+  }
+
+  // ── 紧凑模式、快捷键面板 ──
+  let compact = $state(localStorage.getItem('unilang.compact') === '1');
+  $effect(() => localStorage.setItem('unilang.compact', compact ? '1' : '0'));
+  let showHelp = $state(false);
+  let searchEl = $state<HTMLInputElement | null>(null);
+
   function onKey(e: KeyboardEvent) {
-    if (app.route.page !== 'mod' || !unit) return;
-    const inText = (e.target as HTMLElement)?.tagName === 'TEXTAREA' || (e.target as HTMLElement)?.tagName === 'INPUT';
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && e.shiftKey) {
+    if (app.route.page !== 'mod') return;
+    const tag = (e.target as HTMLElement)?.tagName;
+    const inText = tag === 'TEXTAREA' || tag === 'INPUT';
+    const ctrl = e.ctrlKey || e.metaKey;
+    const digit = /^Digit([1-9])$/.exec(e.code)?.[1];
+    if (e.key === 'Escape' && showHelp) {
+      showHelp = false;
+      return;
+    }
+    if (e.key === '?' && !inText) {
+      e.preventDefault();
+      showHelp = !showHelp;
+      return;
+    }
+    if (ctrl && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      compact = !compact;
+      return;
+    }
+    if (ctrl && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      searchEl?.focus();
+      return;
+    }
+    if (!unit) return;
+    if (e.key === 'Enter' && ctrl && e.shiftKey) {
       e.preventDefault();
       review();
-    } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+    } else if (e.key === 'Enter' && ctrl) {
       e.preventDefault();
       save(true);
+    } else if (ctrl && digit && e.shiftKey) {
+      e.preventDefault();
+      const p = detail?.placeholders[Number(digit) - 1];
+      if (p) insert(p);
+    } else if (ctrl && digit) {
+      e.preventDefault();
+      const c = candidates[Number(digit) - 1];
+      if (c) useTm(c.text);
+    } else if (ctrl && e.key.toLowerCase() === 'o') {
+      e.preventDefault();
+      draft = unit.source;
+      textEl?.focus();
+    } else if (ctrl && e.key.toLowerCase() === 'd') {
+      e.preventDefault();
+      toggleDoubt();
+    } else if (e.key === 'Escape' && inText && dirty) {
+      e.preventDefault();
+      draft = unit.text ?? '';
+    } else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && e.altKey && e.shiftKey) {
+      e.preventDefault();
+      nextProblem(e.key === 'ArrowDown' ? 1 : -1);
     } else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && (!inText || e.altKey)) {
       e.preventDefault();
       select(selected + (e.key === 'ArrowDown' ? 1 : -1));
@@ -360,7 +469,7 @@
 
 <svelte:window onkeydown={onKey} />
 
-<div class="ed">
+<div class="ed" class:compact>
   <aside class="mods">
     <div class="pad"><input class="input" bind:value={modQuery} placeholder="搜索 mod…" aria-label="搜索 mod" /></div>
     {#each mods as m (m.id)}
@@ -386,7 +495,7 @@
             <button class="chip" aria-pressed={filter === f.key} onclick={() => (filter = f.key)}>{f.label} {f.count}</button>
           {/if}
         {/each}
-        <input class="input search" bind:value={query} placeholder="搜原文 / 译文 / key" aria-label="搜索条目" />
+        <input class="input search" bind:this={searchEl} bind:value={query} placeholder="搜原文 / 译文 / key" aria-label="搜索条目" />
         <span class="grow"></span>
         {#if mod.counts.untranslated + mod.counts.needs_review > 0}
           <button class="btn sm" onclick={() => submit({ kind: 'translate', mod_id: mod.id })}>机翻剩余</button>
@@ -394,6 +503,8 @@
         <button class="btn sm" aria-pressed={panel === 'working'} onclick={() => (panel = panel === 'working' ? null : 'working')} title="译文从哪个文件读写">工作副本</button>
         <button class="btn sm" aria-pressed={panel === 'deliver'} onclick={() => (panel = panel === 'deliver' ? null : 'deliver')} title="按英文文件的结构导出，交给原作者">导出给作者</button>
         <button class="btn sm" aria-pressed={panel === 'changelog'} onclick={() => (panel = panel === 'changelog' ? null : 'changelog')}>改动说明</button>
+        <button class="btn sm" aria-pressed={compact} onclick={() => (compact = !compact)} title="一行一条、就地编辑（Ctrl+K）">紧凑</button>
+        <button class="btn sm" onclick={() => (showHelp = true)} title="快捷键（?）" aria-label="快捷键">?</button>
       </div>
       {#if compare && (compare.with_baseline > 0 || compare.lint > 0)}
         <div class="filters cmp">
@@ -445,27 +556,42 @@
       {/if}
       <div class="head row muted small"><span class="k">key</span><span class="grow">原文</span><span class="grow">译文</span><span>{total} 条</span></div>
       <div class="rows" bind:this={listEl} bind:clientHeight={viewH} onscroll={onScroll} role="listbox" aria-label="条目" tabindex="-1">
-        <div style="height:{items.length * ROW}px; position:relative">
+        <div style="height:{items.length * ROW + extra()}px; position:relative">
           {#each visible as u, j (u.id)}
             {@const i = first + j}
+            {@const open = compact && i === selected}
             <div
               class="r"
+              class:open
               role="option"
               aria-selected={i === selected}
               tabindex="-1"
-              style="top:{i * ROW}px"
+              style="top:{topOf(i)}px"
               onclick={() => select(i)}
               onkeydown={() => {}}
-              title={u.source}
+              title={open ? undefined : u.source}
             >
-              <i class="st" style="background:{COLOR[u.state]}" title={UNIT_STATE[u.state]}></i>
-              <span class="k mono">{u.key}</span>
-              <span class="grow cell">{u.source}</span>
-              <span class="grow cell" class:none={!u.text}>{u.text ?? '（未翻译）'}</span>
-              {#if u.diff === 'modified'}<span class="flag mod" title="和自带译文不同">改</span>{:else if u.diff === 'no_baseline'}<span class="flag new" title="自带译文里没有">新</span>{:else if u.diff === 'baseline_only'}<span class="flag" title="自带译文有，我这边没有">缺</span>{/if}
-              {#if u.lint}<span class="flag" title="有告警">!</span>{/if}
-              {#if u.doubt}<span class="flag" title="有疑问">?</span>{/if}
-              {#if u.locked}<span class="flag lock" title="人工改过，机器不会覆盖">人</span>{/if}
+              <div class="line">
+                <i class="st" style="background:{COLOR[u.state]}" title={UNIT_STATE[u.state]}></i>
+                <span class="k mono">{u.key}</span>
+                <span class="grow cell">{#if open}<SourceText text={u.source} placeholders={detail?.placeholders ?? []} terms={detail?.terms ?? []} onInsert={insert} />{:else}{u.source}{/if}</span>
+                <span class="grow cell" class:none={!u.text}>{open ? '' : (u.text ?? '（未翻译）')}</span>
+                {#if u.diff === 'modified'}<span class="flag mod" title="和自带译文不同">改</span>{:else if u.diff === 'no_baseline'}<span class="flag new" title="自带译文里没有">新</span>{:else if u.diff === 'baseline_only'}<span class="flag" title="自带译文有，我这边没有">缺</span>{/if}
+                {#if u.lint}<span class="flag" title="有告警">!</span>{/if}
+                {#if u.doubt}<span class="flag" title="有疑问">?</span>{/if}
+                {#if u.locked}<span class="flag lock" title="人工改过，机器不会覆盖">人</span>{/if}
+              </div>
+              {#if open}
+                <div class="inline">
+                  <textarea class="input" bind:this={textEl} bind:value={draft} placeholder="输入译文" aria-label="译文" disabled={u.state === 'obsolete'}></textarea>
+                  <div class="strip small">
+                    {#each candidates.slice(0, 3) as c, n}
+                      <button class="cand-chip" title="Ctrl+{n + 1} 采用" onclick={(e) => { e.stopPropagation(); useTm(c.text); }}><span class="num">{n + 1}</span><span class="tag {c.cls}">{c.label}</span>{c.text}</button>
+                    {/each}
+                    {#if qa.length}<span class="qa-one {qa[0].severity}" title={qa.map((f) => f.detail || f.kind).join('\n')}>● {qa[0].detail || qa[0].kind}{qa.length > 1 ? ` 等 ${qa.length} 项` : ''}</span>{/if}
+                  </div>
+                </div>
+              {/if}
             </div>
           {/each}
         </div>
@@ -473,58 +599,55 @@
       </div>
     </section>
 
+    {#if !compact}
     <section class="detail">
       {#if unit}
         <div class="box">
           <h4>原文 <span class="mono">{unit.key}</span></h4>
-          <div class="src">{unit.source}</div>
+          <div class="src"><SourceText text={unit.source} placeholders={detail?.placeholders ?? []} terms={detail?.terms ?? []} onInsert={insert} /></div>
           {#if detail?.source_change}
             <div class="chg small"><span class="warn">英文改过：</span><WordDiff old={detail.source_change.old} now={detail.source_change.new} /></div>
           {/if}
           <div class="muted small">{unit.resource}</div>
         </div>
-        {#if unit.baseline !== null}
-          <div class="box">
-            <h4>自带译文（只读）{#if unit.diff === 'same'}<span class="muted">· 和我的一致</span>{/if}</h4>
-            <div class="src">{unit.baseline}</div>
-            {#if unit.text !== unit.baseline}
-              {#if unit.text}<div class="chg small muted">我的改动：<WordDiff old={unit.baseline} now={draft} /></div>{/if}
-              <div class="row acts"><button class="btn sm" onclick={adoptBaseline}>采用自带版</button></div>
-            {/if}
-          </div>
-        {/if}
         <div class="box">
           <h4>
-            译文
+            我的译文
             <span class="pill st-{unit.state}">{UNIT_STATE[unit.state]}</span>
+            {#if unit.diff === 'modified'}<span class="pill c-base">已修订</span>{/if}
             {#if unit.origin}<span class="muted">· {ORIGIN[unit.origin] ?? unit.origin}</span>{/if}
-            {#if unit.locked}<span class="muted">· 人工锁定</span>{/if}
+            {#if unit.locked}<span class="muted" title="人工改过，机器不会覆盖">· 已锁定</span>{/if}
           </h4>
           <textarea class="input" bind:this={textEl} bind:value={draft} placeholder="输入译文" aria-label="译文" disabled={unit.state === 'obsolete'}></textarea>
+          {#if unit.baseline && unit.baseline !== draft && draft}
+            <div class="chg small muted" title="和自带译文相比">改动：<WordDiff old={unit.baseline} now={draft} /></div>
+          {/if}
           {#if qa.length}
-            <ul class="qa">
-              {#each qa as f}<li class={f.severity}>{f.detail || f.kind}</li>{/each}
-            </ul>
+            <div class="qa">
+              {#each qaOpen ? qa : qa.slice(0, 1) as f}
+                <div class="qa-line {f.severity}"><span>● {f.detail || f.kind}</span><button class="link" onclick={() => ignoreCheck(f.kind)} title="误报：这条以后不再提示（英文变了会重新检查）">忽略</button></div>
+              {/each}
+              {#if qa.length > 1}<button class="link small" onclick={() => (qaOpen = !qaOpen)}>{qaOpen ? '收起' : `还有 ${qa.length - 1} 项`}</button>{/if}
+            </div>
           {:else if draft.trim()}
-            <div class="muted small ok">✓ 占位符与术语检查通过</div>
+            <div class="muted small ok">✓ 检查通过</div>
           {/if}
           <div class="row acts">
-            <button class="btn pri" onclick={() => save(true)} disabled={saving || !dirty}>保存并下一条 <span class="kbd">Ctrl+↵</span></button>
-            <button class="btn" onclick={review} disabled={!canReview}>校对通过 <span class="kbd">Ctrl+Shift+↵</span></button>
+            <button class="btn pri" onclick={() => save(true)} disabled={saving || !dirty} title="Ctrl+Enter">保存并下一条</button>
+            <button class="btn" onclick={review} disabled={!canReview} title="Ctrl+Shift+Enter">校对通过</button>
             {#if unit.state === 'reviewed'}<button class="btn" onclick={finalize}>定稿</button>{/if}
-            <button class="btn" onclick={toggleDoubt} aria-pressed={unit.doubt}>{unit.doubt ? '取消疑问' : '标疑问'}</button>
+            <button class="btn" onclick={toggleDoubt} aria-pressed={unit.doubt} title="Ctrl+D">{unit.doubt ? '取消疑问' : '标疑问'}</button>
           </div>
-          <div class="muted small">↑↓ 换条（在输入框里用 Alt+↑↓）· Enter 开始编辑</div>
         </div>
         {#if detail}
           <div class="box">
-            <h4>翻译记忆</h4>
-            {#each detail.tm as t}
-              <button class="tm" onclick={() => useTm(t.target)} title="点击采用">
-                <span class="score" class:low={t.score < 85}>{t.score}%</span>
-                <span class="grow"><span class="muted">{t.source}</span><br /><b>{t.target}</b> <span class="muted small">· {t.quality} · {t.mod ?? t.game}</span></span>
+            <h4>候选 <span class="muted" title="按 Ctrl+数字 采用">· Ctrl+数字</span></h4>
+            {#each candidates as c, n}
+              <button class="tm" onclick={() => useTm(c.text)} title="Ctrl+{n + 1} 采用">
+                <span class="num">{n + 1}</span>
+                <span class="grow"><span class="tag {c.cls}">{c.label}</span>{#if c.note}<span class="muted small"> {c.note}</span>{/if}<br /><b>{c.text}</b></span>
               </button>
-            {:else}<div class="muted small">没有相近的已有译文</div>{/each}
+            {:else}<div class="muted small">没有可用的候选</div>{/each}
           </div>
           {#if detail.siblings.length}
             <div class="box">
@@ -551,8 +674,26 @@
         <div class="empty">选择一条</div>
       {/if}
     </section>
+    {/if}
   {/if}
 </div>
+
+{#if showHelp}
+  <div class="help-wrap" role="presentation" onclick={() => (showHelp = false)}>
+    <div class="help" role="dialog" aria-label="快捷键" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={() => {}}>
+      <table>
+        <tbody>
+          <tr><td><span class="kbd">Ctrl+↵</span></td><td>保存并下一条</td><td><span class="kbd">Ctrl+Shift+↵</span></td><td>校对通过并下一条</td></tr>
+          <tr><td><span class="kbd">Ctrl+1~9</span></td><td>采用第 n 个候选</td><td><span class="kbd">Ctrl+Shift+1~9</span></td><td>插入第 n 个占位符</td></tr>
+          <tr><td><span class="kbd">Ctrl+O</span></td><td>复制原文</td><td><span class="kbd">Ctrl+D</span></td><td>标 / 取消疑问</td></tr>
+          <tr><td><span class="kbd">↑ ↓</span></td><td>上 / 下一条（输入框里加 Alt）</td><td><span class="kbd">Alt+Shift+↓</span></td><td>下一个有问题的</td></tr>
+          <tr><td><span class="kbd">Ctrl+F</span></td><td>搜索条目</td><td><span class="kbd">Ctrl+K</span></td><td>紧凑模式</td></tr>
+          <tr><td><span class="kbd">Esc</span></td><td>撤销未保存的修改</td><td><span class="kbd">?</span></td><td>显示 / 关闭本面板</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+{/if}
 
 <style>
   .ed { height: 100%; display: grid; grid-template-columns: 240px minmax(0, 1fr) 380px; min-height: 0; }
@@ -612,4 +753,28 @@
   .st-needs_review { background: var(--warn-bg); color: var(--warn); }
   .st-obsolete { background: var(--panel2); color: var(--muted); }
   a { color: var(--accent); }
+  .ed.compact { grid-template-columns: 240px minmax(0, 1fr); }
+  .r { flex-direction: column; align-items: stretch; padding: 0; }
+  .line { height: var(--row-h); display: flex; gap: 10px; align-items: center; padding-right: 10px; flex: none; }
+  .r.open { height: calc(var(--row-h) + 128px); cursor: default; background: var(--accent-bg); }
+  .r.open .line .cell:first-of-type { white-space: normal; }
+  .inline { padding: 0 10px 8px calc(24% + 14px); display: flex; flex-direction: column; gap: 4px; }
+  .inline textarea { min-height: 64px; height: 64px; resize: none; }
+  .strip { display: flex; gap: 6px; align-items: center; overflow: hidden; white-space: nowrap; }
+  .cand-chip { display: inline-flex; gap: 4px; align-items: center; max-width: 34%; overflow: hidden; text-overflow: ellipsis; border: 1px solid var(--border); background: var(--panel); border-radius: 6px; padding: 0 6px; cursor: pointer; font-size: 12px; color: var(--text); }
+  .num { min-width: 18px; height: 18px; border-radius: 4px; background: var(--panel2); display: inline-grid; place-items: center; font: 11px ui-monospace, Consolas, monospace; color: var(--muted); flex: none; }
+  .tag { font-size: 11px; padding: 0 6px; border-radius: 99px; margin-right: 4px; }
+  .c-base { background: var(--info-bg); color: var(--info); }
+  .c-tm { background: var(--ok-bg); color: var(--ok); }
+  .c-van { background: var(--warn-bg); color: var(--warn); }
+  .qa { margin-top: 4px; font-size: 12px; }
+  .qa-line { display: flex; gap: 8px; align-items: center; }
+  .qa-line.error, .qa-one.error { color: var(--danger); }
+  .qa-line.warning, .qa-one.warning { color: var(--warn); }
+  .qa-one { overflow: hidden; text-overflow: ellipsis; }
+  .link { background: none; border: 0; padding: 0; color: var(--muted); cursor: pointer; font-size: 12px; text-decoration: underline; }
+  .link:hover { color: var(--accent); }
+  .help-wrap { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.25); display: grid; place-items: center; z-index: 20; }
+  .help { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; box-shadow: 0 10px 40px rgba(0, 0, 0, 0.3); }
+  .help td { padding: 3px 8px; font-size: 12px; }
 </style>

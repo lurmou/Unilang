@@ -53,6 +53,7 @@ fn qa_for(
         value: text.to_owned(),
         line: 0,
     }];
+    let ignored = store.qa_ignored(v.unit_id)?;
     Ok(unilang_qa::check(
         &src,
         &tgt,
@@ -60,7 +61,34 @@ fn qa_for(
         &profile.placeholders,
         Some(&matcher),
         QaOptions::default(),
-    ))
+    )
+    .into_iter()
+    .filter(|f| !ignored.iter().any(|k| k == f.kind.as_str()))
+    .collect())
+}
+
+/// 原文里的占位符，按出现顺序去重。给界面做编号插入（Ctrl+Shift+1~9）。
+pub fn placeholders(store: &Store, reg: &Registry, unit_id: i64) -> Result<Vec<String>> {
+    let (mod_id, _, v) = load(store, unit_id)?;
+    let m = store.get_mod(mod_id)?.context("条目所属的 mod 不存在")?;
+    let profile = reg.get(&m.game_id)?;
+    let mut hits: Vec<(usize, String)> = profile
+        .placeholders
+        .iter()
+        .flat_map(|re| {
+            re.find_iter(&v.source)
+                .map(|h| (h.start(), h.as_str().to_owned()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    hits.sort();
+    let mut out: Vec<String> = Vec::new();
+    for (_, h) in hits {
+        if !out.contains(&h) {
+            out.push(h);
+        }
+    }
+    Ok(out)
 }
 
 fn apply(

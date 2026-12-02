@@ -226,6 +226,16 @@ CREATE TABLE delivery_unit (
     PRIMARY KEY (delivery_id, unit_id)
 ) STRICT;
 "#,
+    r#"
+-- 被人工忽略的检查项（误报）。记下忽略时的原文哈希：原文一变，忽略自动失效。
+CREATE TABLE qa_ignore (
+    unit_id     INTEGER NOT NULL REFERENCES unit(id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    at          INTEGER NOT NULL,
+    PRIMARY KEY (unit_id, kind)
+) STRICT;
+"#,
 ];
 
 mod layers;

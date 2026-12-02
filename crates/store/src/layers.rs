@@ -206,6 +206,48 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// 忽略（或恢复）某条的某个检查项。忽略时记下当前原文哈希。
+    pub fn set_qa_ignored(&self, unit_id: i64, kind: &str, on: bool) -> Result<bool> {
+        if on {
+            Ok(self.conn.execute(
+                "INSERT INTO qa_ignore(unit_id, kind, source_hash, at)
+                 SELECT id, ?2, source_hash, ?3 FROM unit WHERE id = ?1
+                 ON CONFLICT(unit_id, kind) DO UPDATE SET source_hash = excluded.source_hash, at = excluded.at",
+                params![unit_id, kind, now()],
+            )? > 0)
+        } else {
+            Ok(self.conn.execute(
+                "DELETE FROM qa_ignore WHERE unit_id = ?1 AND kind = ?2",
+                params![unit_id, kind],
+            )? > 0)
+        }
+    }
+
+    /// 一个 mod 里仍然有效（原文没变）的忽略：unit_id → 检查项。
+    pub fn qa_ignored_for_mod(&self, mod_id: i64) -> Result<HashMap<i64, Vec<String>>> {
+        let mut st = self.conn.prepare(
+            "SELECT q.unit_id, q.kind FROM qa_ignore q
+             JOIN unit u ON u.id = q.unit_id AND u.source_hash = q.source_hash
+             JOIN resource r ON r.id = u.resource_id WHERE r.mod_id = ?1",
+        )?;
+        let mut out: HashMap<i64, Vec<String>> = HashMap::new();
+        for row in st.query_map([mod_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (u, k) = row?;
+            out.entry(u).or_default().push(k);
+        }
+        Ok(out)
+    }
+
+    pub fn qa_ignored(&self, unit_id: i64) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT q.kind FROM qa_ignore q JOIN unit u ON u.id = q.unit_id AND u.source_hash = q.source_hash WHERE q.unit_id = ?1",
+        )?;
+        let rows = st.query_map([unit_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// 最近一次原文变化：（旧英文，新英文）。
     pub fn last_source_change(&self, unit_id: i64) -> Result<Option<(String, String)>> {
         Ok(self

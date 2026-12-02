@@ -50,6 +50,7 @@ export interface UnitDetail {
   qa: Finding[];
   source_change: { old: string; new: string } | null;
   siblings: { id: number; mod_id: number; mod: string; key: string; text: string | null; locked: boolean }[];
+  placeholders: string[];
 }
 
 export interface EngineRow {

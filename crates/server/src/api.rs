@@ -160,6 +160,7 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/units/{id}/doubt", post(unit_doubt))
         .route("/api/units/{id}/check", post(unit_check))
         .route("/api/units/{id}/adopt-baseline", post(unit_adopt_baseline))
+        .route("/api/units/{id}/ignore", post(unit_ignore))
         .route("/api/units/{id}/sync-siblings", post(unit_sync_siblings))
         .route("/api/mods/{id}/compare", get(mod_compare))
         .route("/api/mods/{id}/changelog", get(mod_changelog))
@@ -435,7 +436,7 @@ async fn unit_detail(State(st): S, Path(id): Path<i64>) -> R<Value> {
             .into_iter()
             .map(|x| json!({ "id": x.unit_id, "mod_id": x.mod_id, "mod": x.mod_name, "key": x.key, "text": x.text, "locked": x.locked }))
             .collect();
-        Ok(json!({ "unit": UnitDto::from(view), "mod_id": mod_id, "terms": terms, "tm": tm, "history": history, "qa": qa, "source_change": source_change, "siblings": siblings }))
+        Ok(json!({ "unit": UnitDto::from(view), "mod_id": mod_id, "terms": terms, "tm": tm, "history": history, "qa": qa, "source_change": source_change, "siblings": siblings, "placeholders": unilang_ops::edit::placeholders(s, &app.reg, id)? }))
     })
     .await?;
     Ok(Json(v))
@@ -460,6 +461,33 @@ async fn unit_edit(State(st): S, Path(id): Path<i64>, Json(b): Json<EditBody>) -
             json!({ "unit": UnitDto::from(out.unit), "qa": findings_json(&out.findings) }),
             mod_id,
         ))
+    })
+    .await?;
+    st.runner.notify_changed(mod_id);
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct IgnoreBody {
+    kind: String,
+    #[serde(default = "default_true")]
+    on: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 忽略（或恢复）这条的某个检查项。原文变了忽略会自动失效。
+async fn unit_ignore(State(st): S, Path(id): Path<i64>, Json(b): Json<IgnoreBody>) -> R<Value> {
+    let (v, mod_id) = db(&st, move |s, app| {
+        let (mod_id, _, view) = s.unit_view(id)?.ok_or_else(|| not_found("条目"))?;
+        s.set_qa_ignored(id, &b.kind, b.on)?;
+        let qa = match &view.text {
+            Some(t) => findings_json(&unilang_ops::edit::preview(s, &app.reg, id, t)?),
+            None => Vec::new(),
+        };
+        Ok((json!({ "qa": qa }), Some(mod_id)))
     })
     .await?;
     st.runner.notify_changed(mod_id);
