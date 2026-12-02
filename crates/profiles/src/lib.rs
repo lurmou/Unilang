@@ -61,6 +61,9 @@ struct RawRule {
     target_lang: String,
     target_template: Option<String>,
     on_create_note: Option<String>,
+    target_lang_attr: Option<String>,
+    #[serde(default)]
+    mirror_root_attrs: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +102,10 @@ pub struct Rule {
     pub target_lang: String,
     pub target_template: Option<String>,
     pub on_create_note: Option<String>,
+    /// 按文件名推不出译文文件时，在原文同目录里找根元素 `language` 属性等于这个值的文件。
+    pub target_lang_attr: Option<String>,
+    /// 按原文结构导出时要改的根元素属性（如 `language`、`translatedname`）。
+    pub mirror_root_attrs: BTreeMap<String, String>,
 }
 
 impl Rule {
@@ -165,6 +172,8 @@ impl Profile {
                 target_lang: r.target_lang,
                 target_template: r.target_template,
                 on_create_note: r.on_create_note,
+                target_lang_attr: r.target_lang_attr,
+                mirror_root_attrs: r.mirror_root_attrs,
             });
         }
         let placeholders = raw
@@ -212,7 +221,13 @@ impl Profile {
                 .replace('\\', "/");
             for (i, rule) in self.rules.iter().enumerate() {
                 if rule.include.is_match(&rel) && !rule.exclude.is_match(&rel) {
-                    let target = rel.replace(&rule.rename_from, &rule.rename_to);
+                    let mut target = rel.replace(&rule.rename_from, &rule.rename_to);
+                    if let Some(want) = &rule.target_lang_attr
+                        && !root.join(&target).exists()
+                        && let Some(found) = find_by_lang(root, &rel, want)
+                    {
+                        target = found;
+                    }
                     if target != rel {
                         out.push(Discovered {
                             rule: i,
@@ -227,6 +242,40 @@ impl Profile {
         out.sort_by(|a, b| a.source_rel.cmp(&b.source_rel));
         Ok(out)
     }
+}
+
+/// 在原文同目录里找根元素声明了目标语言的 XML 文件（只看文件开头，不解析全文）。
+/// 例：Baroverhaul 的中文叫 `SimplifiedChinese.xml`，按 `English → ChineseSimplified` 推不出来。
+fn find_by_lang(root: &Path, source_rel: &str, want: &str) -> Option<String> {
+    let dir_rel = source_rel.rsplit_once('/').map_or("", |(d, _)| d);
+    let dir = if dir_rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(dir_rel)
+    };
+    let re = Regex::new(r#"(?is)<infotexts\b[^>]*?\blanguage\s*=\s*"([^"]*)""#).ok()?;
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.to_ascii_lowercase().ends_with(".xml"))
+        .collect();
+    names.sort();
+    names.into_iter().find_map(|n| {
+        let mut head = vec![0u8; 1024];
+        let len =
+            std::io::Read::read(&mut std::fs::File::open(dir.join(&n)).ok()?, &mut head).ok()?;
+        let text = String::from_utf8_lossy(&head[..len]);
+        let lang = re.captures(&text)?.get(1)?.as_str().trim().to_owned();
+        lang.eq_ignore_ascii_case(want).then(|| {
+            if dir_rel.is_empty() {
+                n
+            } else {
+                format!("{dir_rel}/{n}")
+            }
+        })
+    })
 }
 
 const BUILTIN: &[(&str, &str)] = &[

@@ -1,0 +1,221 @@
+//! 基线、工作副本、交稿记录、同原文条目。
+
+use std::collections::HashMap;
+
+use rusqlite::{OptionalExtension, params};
+
+use crate::{Result, Store, now};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryUnit {
+    pub unit_id: i64,
+    pub key: String,
+    pub source: String,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delivery {
+    pub id: i64,
+    pub at: i64,
+    pub note: Option<String>,
+    pub units: Vec<DeliveryUnit>,
+}
+
+/// 同一游戏里原文完全相同的另一条。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sibling {
+    pub unit_id: i64,
+    pub mod_id: i64,
+    pub mod_name: String,
+    pub key: String,
+    pub text: Option<String>,
+    pub locked: bool,
+}
+
+impl Store {
+    pub fn find_mod(&self, game_id: &str, root: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM mod WHERE game_id = ?1 AND root = ?2",
+                params![game_id, root],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_working_path(&self, resource_id: i64, path: Option<&str>) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE resource SET working_path = ?2 WHERE id = ?1",
+            params![resource_id, path],
+        )? > 0)
+    }
+
+    /// 清掉一个资源里「从文件导入、未锁定、未校对」的译文，记一条资源级事件。返回清掉的条数。
+    pub fn reset_imported(&self, resource_id: i64, lang: &str, reason: &str) -> Result<usize> {
+        let n = self.conn.execute(
+            "UPDATE translation SET text = NULL, state = 'untranslated', origin = NULL, updated_at = ?3
+             WHERE lang = ?2 AND origin = 'import' AND locked = 0 AND state IN ('translated', 'needs_review')
+               AND unit_id IN (SELECT id FROM unit WHERE resource_id = ?1)",
+            params![resource_id, lang, now()],
+        )?;
+        self.conn.execute(
+            "INSERT INTO event(at, unit_id, lang, kind, actor, old_text, new_text) VALUES (?1, NULL, ?2, ?3, 'layers', ?4, NULL)",
+            params![now(), lang, reason, format!("resource {resource_id}: reset {n}")],
+        )?;
+        Ok(n)
+    }
+
+    pub fn put_baseline(&self, unit_id: i64, text: &str) -> Result<()> {
+        self.conn
+            .prepare_cached(
+                "INSERT INTO baseline_text(unit_id, text, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(unit_id) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at
+                 WHERE baseline_text.text <> excluded.text",
+            )?
+            .execute(params![unit_id, text, now()])?;
+        Ok(())
+    }
+
+    pub fn clear_baseline(&self, unit_id: i64) -> Result<()> {
+        self.conn
+            .prepare_cached("DELETE FROM baseline_text WHERE unit_id = ?1")?
+            .execute([unit_id])?;
+        Ok(())
+    }
+
+    /// 一个资源里有基线的条目数。
+    pub fn baseline_count(&self, resource_id: i64) -> Result<u64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM baseline_text b JOIN unit u ON u.id = b.unit_id WHERE u.resource_id = ?1",
+            [resource_id],
+            |r| r.get(0),
+        )?;
+        Ok(n as u64)
+    }
+
+    pub fn baselines(&self, resource_id: i64) -> Result<HashMap<i64, String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT b.unit_id, b.text FROM baseline_text b JOIN unit u ON u.id = b.unit_id WHERE u.resource_id = ?1")?;
+        let rows = st.query_map([resource_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn replace_orphans(&self, resource_id: i64, orphans: &[(String, String)]) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM baseline_orphan WHERE resource_id = ?1",
+            [resource_id],
+        )?;
+        let mut st = self.conn.prepare_cached(
+            "INSERT OR REPLACE INTO baseline_orphan(resource_id, key, text) VALUES (?1, ?2, ?3)",
+        )?;
+        for (k, t) in orphans {
+            st.execute(params![resource_id, k, t])?;
+        }
+        Ok(())
+    }
+
+    pub fn orphans(&self, resource_id: i64) -> Result<Vec<(String, String)>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT key, text FROM baseline_orphan WHERE resource_id = ?1 ORDER BY key")?;
+        let rows = st.query_map([resource_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_delivery(
+        &self,
+        mod_id: i64,
+        note: Option<&str>,
+        units: &[DeliveryUnit],
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO delivery(mod_id, at, note) VALUES (?1, ?2, ?3)",
+            params![mod_id, now(), note],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        let mut st = self
+            .conn
+            .prepare_cached("INSERT INTO delivery_unit(delivery_id, unit_id, key, source, text) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+        for u in units {
+            st.execute(params![id, u.unit_id, u.key, u.source, u.text])?;
+        }
+        Ok(id)
+    }
+
+    pub fn last_delivery(&self, mod_id: i64) -> Result<Option<Delivery>> {
+        let head: Option<(i64, i64, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT id, at, note FROM delivery WHERE mod_id = ?1 ORDER BY id DESC LIMIT 1",
+                [mod_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((id, at, note)) = head else {
+            return Ok(None);
+        };
+        let mut st = self.conn.prepare(
+            "SELECT unit_id, key, source, text FROM delivery_unit WHERE delivery_id = ?1",
+        )?;
+        let units = st
+            .query_map([id], |r| {
+                Ok(DeliveryUnit {
+                    unit_id: r.get(0)?,
+                    key: r.get(1)?,
+                    source: r.get(2)?,
+                    text: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Some(Delivery {
+            id,
+            at,
+            note,
+            units,
+        }))
+    }
+
+    /// 同一游戏里原文完全相同的其他有效条目。
+    pub fn siblings(&self, unit_id: i64, limit: usize) -> Result<Vec<Sibling>> {
+        let mut st = self.conn.prepare(
+            "SELECT u2.id, m2.id, m2.name, u2.key, t2.text, COALESCE(t2.locked, 0)
+             FROM unit u
+             JOIN resource r ON r.id = u.resource_id
+             JOIN mod m ON m.id = r.mod_id
+             JOIN unit u2 ON u2.source = u.source AND u2.id <> u.id AND u2.obsolete = 0
+             JOIN resource r2 ON r2.id = u2.resource_id AND r2.target_lang = r.target_lang
+             JOIN mod m2 ON m2.id = r2.mod_id AND m2.game_id = m.game_id
+             LEFT JOIN translation t2 ON t2.unit_id = u2.id AND t2.lang = r2.target_lang
+             WHERE u.id = ?1
+             ORDER BY (m2.id = m.id) DESC, u2.key
+             LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![unit_id, limit as i64], |r| {
+            Ok(Sibling {
+                unit_id: r.get(0)?,
+                mod_id: r.get(1)?,
+                mod_name: r.get(2)?,
+                key: r.get(3)?,
+                text: r.get(4)?,
+                locked: r.get::<_, i64>(5)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 最近一次原文变化：（旧英文，新英文）。
+    pub fn last_source_change(&self, unit_id: i64) -> Result<Option<(String, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT old_text, new_text FROM event WHERE unit_id = ?1 AND kind = 'source_changed'
+                 AND old_text IS NOT NULL AND new_text IS NOT NULL ORDER BY id DESC LIMIT 1",
+                [unit_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+}

@@ -159,6 +159,10 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/units/{id}/finalize", post(unit_finalize))
         .route("/api/units/{id}/doubt", post(unit_doubt))
         .route("/api/units/{id}/check", post(unit_check))
+        .route("/api/units/{id}/adopt-baseline", post(unit_adopt_baseline))
+        .route("/api/units/{id}/sync-siblings", post(unit_sync_siblings))
+        .route("/api/mods/{id}/compare", get(mod_compare))
+        .route("/api/mods/{id}/changelog", get(mod_changelog))
         .route("/api/terms", get(terms_list).post(terms_put))
         .route("/api/terms/{id}", axum::routing::delete(terms_delete))
         .route("/api/terms/{id}/approve", post(terms_approve))
@@ -264,7 +268,7 @@ async fn mod_detail(State(st): S, Path(id): Path<i64>) -> R<Value> {
         let resources: Vec<Value> = s
             .resources(id)?
             .into_iter()
-            .map(|r| json!({ "id": r.id, "source": r.source_path, "target": r.target_path, "format": r.format, "target_lang": r.target_lang }))
+            .map(|r| json!({ "id": r.id, "source": r.source_path, "target": r.target_path, "format": r.format, "target_lang": r.target_lang, "working_path": r.working_path, "baseline": s.baseline_count(r.id).unwrap_or(0) }))
             .collect();
         let versions: Vec<Value> = s
             .mod_versions(id)?
@@ -291,10 +295,17 @@ struct UnitDto {
     doubt: bool,
     origin: Option<String>,
     updated_at: Option<i64>,
+    baseline: Option<String>,
+    /// 和基线比：same / modified / no_baseline / baseline_only。
+    diff: Option<&'static str>,
+    /// 告警条数（只在列表里算）。
+    lint: usize,
 }
 
 impl From<UnitView> for UnitDto {
     fn from(v: UnitView) -> Self {
+        let diff = unilang_ops::layers::diff(v.text.as_deref(), v.baseline.as_deref(), true)
+            .map(|d| d.as_str());
         UnitDto {
             id: v.unit_id,
             resource: v.resource,
@@ -306,6 +317,9 @@ impl From<UnitView> for UnitDto {
             doubt: v.status.doubt,
             origin: v.origin,
             updated_at: v.updated_at,
+            diff,
+            baseline: v.baseline,
+            lint: 0,
         }
     }
 }
@@ -319,11 +333,17 @@ struct UnitsQuery {
     resource: Option<i64>,
     offset: Option<usize>,
     limit: Option<usize>,
+    /// 和基线的差异：modified / no_baseline / baseline_only / same。
+    diff: Option<String>,
+    /// 只看有告警的。
+    lint: Option<bool>,
+    /// 标点和空白差异也算修订。
+    strict: Option<bool>,
 }
 
 async fn units(State(st): S, Path(id): Path<i64>, Query(q): Query<UnitsQuery>) -> R<Value> {
     let v =
-        db(&st, move |s, _| {
+        db(&st, move |s, app| {
             let mut states = Vec::new();
             for part in q
                 .state
@@ -345,9 +365,32 @@ async fn units(State(st): S, Path(id): Path<i64>, Query(q): Query<UnitsQuery>) -
                 offset: q.offset.unwrap_or(0),
                 limit: q.limit.unwrap_or(100),
             };
-            let page = s.browse_units(id, &f)?;
-            let items: Vec<UnitDto> = page.items.into_iter().map(UnitDto::from).collect();
-            Ok(json!({ "total": page.total, "offset": f.offset, "items": items }))
+            let diff = match q.diff.as_deref().filter(|d| !d.is_empty()) {
+                Some(d) => Some(unilang_ops::layers::Diff::parse(d).ok_or_else(|| {
+                    ApiError(StatusCode::BAD_REQUEST, format!("未知差异类型 `{d}`"))
+                })?),
+                None => None,
+            };
+            let loose = !q.strict.unwrap_or(false);
+            let offset = f.offset;
+            let rf = unilang_ops::layers::ReviewFilter {
+                base: f,
+                diff,
+                lint: q.lint.unwrap_or(false),
+                loose,
+            };
+            let page = unilang_ops::layers::browse(s, &app.reg, id, &rf)?;
+            let items: Vec<UnitDto> = page
+                .items
+                .into_iter()
+                .map(|i| {
+                    let mut d = UnitDto::from(i.unit);
+                    d.diff = i.diff.map(|x| x.as_str());
+                    d.lint = i.lint.len();
+                    d
+                })
+                .collect();
+            Ok(json!({ "total": page.total, "offset": offset, "items": items }))
         })
         .await?;
     Ok(Json(v))
@@ -386,7 +429,13 @@ async fn unit_detail(State(st): S, Path(id): Path<i64>) -> R<Value> {
             Some(t) => findings_json(&unilang_ops::edit::preview(s, &app.reg, id, t)?),
             None => Vec::new(),
         };
-        Ok(json!({ "unit": UnitDto::from(view), "mod_id": mod_id, "terms": terms, "tm": tm, "history": history, "qa": qa }))
+        let source_change = s.last_source_change(id)?.filter(|_| view.status.state == unilang_core::State::NeedsReview).map(|(old, new)| json!({ "old": old, "new": new }));
+        let siblings: Vec<Value> = s
+            .siblings(id, 30)?
+            .into_iter()
+            .map(|x| json!({ "id": x.unit_id, "mod_id": x.mod_id, "mod": x.mod_name, "key": x.key, "text": x.text, "locked": x.locked }))
+            .collect();
+        Ok(json!({ "unit": UnitDto::from(view), "mod_id": mod_id, "terms": terms, "tm": tm, "history": history, "qa": qa, "source_change": source_change, "siblings": siblings }))
     })
     .await?;
     Ok(Json(v))
@@ -414,6 +463,100 @@ async fn unit_edit(State(st): S, Path(id): Path<i64>, Json(b): Json<EditBody>) -
     })
     .await?;
     st.runner.notify_changed(mod_id);
+    Ok(Json(v))
+}
+
+/// 把译文改成基线（mod 自带的旧译）。走人工编辑流程，会加锁。
+async fn unit_adopt_baseline(State(st): S, Path(id): Path<i64>) -> R<Value> {
+    let (v, mod_id) = db(&st, move |s, app| {
+        let (mod_id, _, view) = s.unit_view(id)?.ok_or_else(|| not_found("条目"))?;
+        let b = view
+            .baseline
+            .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "这条没有自带译文".into()))?;
+        let out = unilang_ops::edit::set_text(s, &app.reg, id, &b, "ui")?;
+        Ok((
+            json!({ "unit": UnitDto::from(out.unit), "qa": findings_json(&out.findings) }),
+            Some(mod_id),
+        ))
+    })
+    .await?;
+    st.runner.notify_changed(mod_id);
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct SyncBody {
+    text: String,
+    /// 只同步这些条目；不给就同步全部同原文条目。
+    ids: Option<Vec<i64>>,
+}
+
+/// 把同一译文写到原文完全相同的其他条目（只改译文不同的）。
+async fn unit_sync_siblings(
+    State(st): S,
+    Path(id): Path<i64>,
+    Json(b): Json<SyncBody>,
+) -> R<Value> {
+    let n = db(&st, move |s, app| {
+        let mut n = 0;
+        for sib in s.siblings(id, 200)? {
+            if b.ids
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&sib.unit_id))
+                || sib.text.as_deref() == Some(b.text.as_str())
+            {
+                continue;
+            }
+            unilang_ops::edit::set_text(s, &app.reg, sib.unit_id, &b.text, "ui-sync")?;
+            n += 1;
+        }
+        Ok(n)
+    })
+    .await?;
+    st.runner.notify_changed(None);
+    Ok(Json(json!({ "updated": n })))
+}
+
+#[derive(Deserialize)]
+struct StrictQuery {
+    strict: Option<bool>,
+    since_delivery: Option<bool>,
+}
+
+async fn mod_compare(State(st): S, Path(id): Path<i64>, Query(q): Query<StrictQuery>) -> R<Value> {
+    let v = db(&st, move |s, app| {
+        let c = unilang_ops::layers::counts(s, &app.reg, id, !q.strict.unwrap_or(false))?;
+        let working: Vec<Value> = s
+            .resources(id)?
+            .into_iter()
+            .map(|r| json!({ "id": r.id, "source": r.source_path, "target": r.target_path, "working_path": r.working_path }))
+            .collect();
+        let last = s.last_delivery(id)?.map(|d| json!({ "at": d.at, "note": d.note }));
+        Ok(json!({
+            "same": c.same, "modified": c.modified, "no_baseline": c.no_baseline,
+            "baseline_only": c.baseline_only, "lint": c.lint, "with_baseline": c.with_baseline,
+            "resources": working, "last_delivery": last,
+        }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+async fn mod_changelog(
+    State(st): S,
+    Path(id): Path<i64>,
+    Query(q): Query<StrictQuery>,
+) -> R<Value> {
+    let v = db(&st, move |s, _| {
+        let against = if q.since_delivery.unwrap_or(false) {
+            unilang_ops::deliver::Against::LastDelivery
+        } else {
+            unilang_ops::deliver::Against::Baseline
+        };
+        let (md, stt) = unilang_ops::deliver::changelog(s, id, against, !q.strict.unwrap_or(false))?;
+        Ok(json!({ "markdown": md, "added": stt.added, "modified": stt.modified, "removed": stt.removed, "missing": stt.missing, "source_changed": stt.source_changed }))
+    })
+    .await?;
     Ok(Json(v))
 }
 

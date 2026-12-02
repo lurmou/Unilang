@@ -29,6 +29,15 @@ export interface Overview {
 export interface Unit {
   id: number; resource: string; key: string; source: string; text: string | null;
   state: UnitState; locked: boolean; doubt: boolean; origin: string | null; updated_at: number | null;
+  baseline: string | null; diff: Diff | null; lint: number;
+}
+
+export type Diff = 'same' | 'modified' | 'no_baseline' | 'baseline_only';
+
+export interface Compare {
+  same: number; modified: number; no_baseline: number; baseline_only: number; lint: number; with_baseline: number;
+  resources: { id: number; source: string; target: string; working_path: string | null }[];
+  last_delivery: { at: number; note: string | null } | null;
 }
 
 export interface Finding { kind: string; severity: 'error' | 'warning' | 'info'; detail: string }
@@ -39,6 +48,8 @@ export interface UnitDetail {
   tm: { score: number; source: string; target: string; quality: string; game: string; mod: string | null }[];
   history: { at: number; kind: string; actor: string; old: string | null; new: string | null }[];
   qa: Finding[];
+  source_change: { old: string; new: string } | null;
+  siblings: { id: number; mod_id: number; mod: string; key: string; text: string | null; locked: boolean }[];
 }
 
 export interface EngineRow {

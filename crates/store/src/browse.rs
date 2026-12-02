@@ -29,6 +29,8 @@ pub struct UnitView {
     pub status: Status,
     pub origin: Option<String>,
     pub updated_at: Option<i64>,
+    /// 基线（mod 目录里自带的译文）。
+    pub baseline: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +63,7 @@ fn view(r: &rusqlite::Row<'_>) -> rusqlite::Result<(UnitView, String)> {
             text,
             origin: r.get(9)?,
             updated_at: r.get(10)?,
+            baseline: r.get(11)?,
         },
         r.get::<_, String>(6)?,
     ))
@@ -90,7 +93,8 @@ impl Store {
         }
         let from = "FROM unit u
              JOIN resource r ON r.id = u.resource_id
-             LEFT JOIN translation t ON t.unit_id = u.id AND t.lang = r.target_lang";
+             LEFT JOIN translation t ON t.unit_id = u.id AND t.lang = r.target_lang
+             LEFT JOIN baseline_text b ON b.unit_id = u.id";
         let cond = wh.join(" AND ");
         let total: i64 = self.conn.query_row(
             &format!("SELECT COUNT(*) {from} WHERE {cond}"),
@@ -98,10 +102,15 @@ impl Store {
             |r| r.get(0),
         )?;
         let mut page_args = args.clone();
-        page_args.push(Value::Integer(f.limit.clamp(1, 500) as i64));
+        // limit = 0：不分页（调用方要在内存里再筛选时用）。
+        page_args.push(Value::Integer(if f.limit == 0 {
+            -1
+        } else {
+            f.limit.clamp(1, 500) as i64
+        }));
         page_args.push(Value::Integer(f.offset as i64));
         let sql = format!(
-            "SELECT u.id, r.id, r.source_path, u.key, u.source, t.text, {STATE_EXPR}, t.locked, t.doubt, t.origin, t.updated_at
+            "SELECT u.id, r.id, r.source_path, u.key, u.source, t.text, {STATE_EXPR}, t.locked, t.doubt, t.origin, t.updated_at, b.text
              {from} WHERE {cond} ORDER BY r.source_path, u.seq LIMIT ? OFFSET ?"
         );
         let mut st = self.conn.prepare(&sql)?;
@@ -134,10 +143,11 @@ impl Store {
     /// 单条详情；返回 (mod id, 目标语言, 视图)。
     pub fn unit_view(&self, unit_id: i64) -> Result<Option<(i64, String, UnitView)>> {
         let sql = format!(
-            "SELECT u.id, r.id, r.source_path, u.key, u.source, t.text, {STATE_EXPR}, t.locked, t.doubt, t.origin, t.updated_at,
+            "SELECT u.id, r.id, r.source_path, u.key, u.source, t.text, {STATE_EXPR}, t.locked, t.doubt, t.origin, t.updated_at, b.text,
                     r.mod_id, r.target_lang
              FROM unit u JOIN resource r ON r.id = u.resource_id
              LEFT JOIN translation t ON t.unit_id = u.id AND t.lang = r.target_lang
+             LEFT JOIN baseline_text b ON b.unit_id = u.id
              WHERE u.id = ?1"
         );
         let mut st = self.conn.prepare(&sql)?;
@@ -148,7 +158,7 @@ impl Store {
         let (mut v, state) = view(r)?;
         v.status.state = State::parse(&state)
             .ok_or_else(|| StoreError::Corrupt(format!("未知状态 `{state}`")))?;
-        Ok(Some((r.get(11)?, r.get(12)?, v)))
+        Ok(Some((r.get(12)?, r.get(13)?, v)))
     }
 
     /// 一条单元的变更历史（新的在前）。

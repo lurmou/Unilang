@@ -68,6 +68,61 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// 设置工作副本：译文从这里读写，mod 目录里自带的译文只作对照基线。不存在时从自带译文复制一份
+    Working {
+        mod_id: i64,
+        /// 工作副本路径；不给则显示当前设置
+        path: Option<PathBuf>,
+        /// mod 有多个文本文件时指定资源 id
+        #[arg(long)]
+        resource: Option<i64>,
+        /// 取消工作副本
+        #[arg(long, conflicts_with = "path")]
+        clear: bool,
+    },
+    /// 和 mod 自带译文对照：已修订、新增、缺失、告警的数量
+    Compare {
+        mod_id: i64,
+        /// 标点和空白的差异也算修订
+        #[arg(long)]
+        strict: bool,
+    },
+    /// 交给原作者：按英文文件的结构导出译文，并记一次交稿
+    Deliver {
+        mod_id: i64,
+        /// 输出目录（默认：数据目录/exports/<mod 名>）
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// 直接覆盖工作副本（先备份）
+        #[arg(long, conflicts_with = "out")]
+        in_place: bool,
+        /// 保留译文里的真换行（默认写成 \n）
+        #[arg(long)]
+        keep_newlines: bool,
+        /// 只导出，不记交稿
+        #[arg(long)]
+        no_record: bool,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// 生成改动说明（Markdown），默认对照 mod 自带译文
+    Changelog {
+        mod_id: i64,
+        /// 对照上一次交稿
+        #[arg(long)]
+        since_delivery: bool,
+        #[arg(long)]
+        strict: bool,
+        /// 写到文件；不给则打印
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
+    /// 把游戏本体的官方中文收进翻译记忆，名称类收进术语库
+    Vanilla {
+        game: String,
+        #[arg(long)]
+        game_dir: Option<PathBuf>,
+    },
     /// 翻译记忆：收录、查询、TMX 导入导出
     Tm {
         #[command(subcommand)]
@@ -421,6 +476,144 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     parts.join(" · ")
                 );
             }
+        }
+        Cmd::Working {
+            mod_id,
+            path,
+            resource,
+            clear,
+        } => {
+            let mut store = open_store(cli.db)?;
+            if path.is_none() && !clear {
+                for r in store.resources(mod_id)? {
+                    println!(
+                        "资源 #{} {}：工作副本 {}",
+                        r.id,
+                        r.source_path,
+                        r.working_path
+                            .as_deref()
+                            .unwrap_or("（未设置，用 mod 目录里的译文）")
+                    );
+                }
+            } else {
+                let w =
+                    ops::layers::set_working(&mut store, &reg, mod_id, resource, path.as_deref())?;
+                match &w.path {
+                    Some(p) => println!(
+                        "{} 的工作副本：{}{}",
+                        w.resource,
+                        p.display(),
+                        if w.copied_from_baseline {
+                            "（从自带译文复制）"
+                        } else {
+                            ""
+                        }
+                    ),
+                    None => println!("{} 已取消工作副本", w.resource),
+                }
+                println!(
+                    "重新导入：译文 {} 条，基线 {} 条，冲突 {} 条",
+                    w.import.imported,
+                    w.import.baseline,
+                    w.import.conflicts.len()
+                );
+            }
+        }
+        Cmd::Compare { mod_id, strict } => {
+            let store = open_store(cli.db)?;
+            let c = ops::layers::counts(&store, &reg, mod_id, !strict)?;
+            if c.with_baseline == 0 {
+                println!("这个 mod 没有自带译文，没有可对照的基线。");
+            }
+            println!(
+                "一致 {}，已修订 {}，新增（自带没有）{}，缺失（自带有、我没有）{}，有告警 {}",
+                c.same, c.modified, c.no_baseline, c.baseline_only, c.lint
+            );
+        }
+        Cmd::Deliver {
+            mod_id,
+            out,
+            in_place,
+            keep_newlines,
+            no_record,
+            note,
+        } => {
+            let store = open_store(cli.db)?;
+            let m = store
+                .get_mod(mod_id)?
+                .with_context(|| format!("没有 id 为 {mod_id} 的 mod"))?;
+            ops::deliver::ensure_has_text(&store, mod_id)?;
+            let dest = if in_place {
+                ops::deliver::MirrorOut::InPlace {
+                    backup_dir: backup_dir()?.join("working"),
+                }
+            } else {
+                let safe: String = m
+                    .name
+                    .chars()
+                    .map(|c| {
+                        if c.is_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                ops::deliver::MirrorOut::Dir(
+                    out.unwrap_or(ops::env::data_dir()?.join("exports").join(safe)),
+                )
+            };
+            let opts = ops::deliver::MirrorOptions {
+                out: dest,
+                escape_newlines: !keep_newlines,
+                deliver: !no_record,
+                note,
+            };
+            for f in ops::deliver::export_mirror(&store, reg.get(&m.game_id)?, mod_id, &opts)? {
+                println!("已写入 {}（译文 {} 条）", f.path.display(), f.updated);
+            }
+            if !no_record {
+                println!(
+                    "已记一次交稿；以后可以用 `unilang changelog {mod_id} --since-delivery` 对照这一次。"
+                );
+            }
+        }
+        Cmd::Changelog {
+            mod_id,
+            since_delivery,
+            strict,
+            out,
+        } => {
+            let store = open_store(cli.db)?;
+            let against = if since_delivery {
+                ops::deliver::Against::LastDelivery
+            } else {
+                ops::deliver::Against::Baseline
+            };
+            let (md, st) = ops::deliver::changelog(&store, mod_id, against, !strict)?;
+            match out {
+                Some(p) => {
+                    std::fs::write(&p, &md).with_context(|| format!("写入 {}", p.display()))?;
+                    println!(
+                        "新增 {}，修订 {}，移除 {}，仍缺 {}；已写入 {}",
+                        st.added,
+                        st.modified,
+                        st.removed,
+                        st.missing,
+                        p.display()
+                    );
+                }
+                None => print!("{md}"),
+            }
+        }
+        Cmd::Vanilla { game, game_dir } => {
+            let mut store = open_store(cli.db)?;
+            let g = open_game(&game, game_dir)?;
+            let r = ops::reference::import_vanilla(&mut store, g.as_ref(), "en", "zh-Hans")?;
+            println!(
+                "本体中英对照 {} 条；翻译记忆新增 {}；术语新增 {}",
+                r.pairs, r.tm_added, r.terms_added
+            );
         }
         Cmd::Export { mod_id, out } => {
             let store = open_store(cli.db)?;

@@ -2,7 +2,8 @@
   import { api } from '../lib/api';
   import { app, go, submit, toast } from '../lib/app.svelte';
   import StatusPill from '../lib/StatusPill.svelte';
-  import { ORIGIN, UNIT_STATE, when, type Finding, type Unit, type UnitDetail, type UnitState } from '../lib/types';
+  import WordDiff from '../lib/WordDiff.svelte';
+  import { ORIGIN, UNIT_STATE, when, type Compare, type Diff, type Finding, type Unit, type UnitDetail, type UnitState } from '../lib/types';
 
   let { modId }: { modId?: number } = $props();
 
@@ -19,6 +20,20 @@
   let filter = $state<FilterKey>('all');
   let query = $state('');
   let debounced = $state('');
+  // 三路对照：和 mod 自带译文（基线）比。
+  let diffFilter = $state<Diff | null>(null);
+  let lintOnly = $state(false);
+  let strict = $state(false);
+  let compare = $state<Compare | null>(null);
+  let panel = $state<null | 'working' | 'deliver' | 'changelog'>(null);
+  $effect(() => {
+    const id = modId;
+    void app.version;
+    const s = strict;
+    compare = null;
+    if (!id) return;
+    api.get<Compare>(`/api/mods/${id}/compare?strict=${s}`).then((c) => { if (modId === id) compare = c; }).catch(() => {});
+  });
   let qTimer: ReturnType<typeof setTimeout> | undefined;
   $effect(() => {
     const q = query;
@@ -63,6 +78,9 @@
       p.set('state', ACTIVE.join(','));
     } else p.set('state', filter === 'all' ? ACTIVE.join(',') : filter);
     if (debounced.trim()) p.set('q', debounced.trim());
+    if (diffFilter) p.set('diff', diffFilter);
+    if (lintOnly) p.set('lint', 'true');
+    if (strict) p.set('strict', 'true');
     return p;
   }
 
@@ -88,6 +106,9 @@
     void modId;
     void filter;
     void debounced;
+    void diffFilter;
+    void lintOnly;
+    void strict;
     selected = 0;
     if (listEl) listEl.scrollTop = 0;
     load(true);
@@ -241,6 +262,68 @@
     }
   }
 
+  async function adoptBaseline() {
+    if (!unit?.baseline) return;
+    try {
+      const r = await api.post<{ unit: Unit; qa: Finding[] }>(`/api/units/${unit.id}/adopt-baseline`);
+      replace(r.unit);
+      draft = r.unit.text ?? '';
+      qa = r.qa;
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  }
+
+  async function syncSiblings() {
+    if (!unit || !detail || !draft.trim()) return;
+    const n = detail.siblings.filter((s) => s.text !== draft).length;
+    if (!n || !confirm(`把这条译文同步到另外 ${n} 条英文相同的条目？`)) return;
+    if (dirty && !(await save(false))) return;
+    try {
+      const r = await api.post<{ updated: number }>(`/api/units/${unit.id}/sync-siblings`, { text: draft });
+      toast(`已同步 ${r.updated} 条`);
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  }
+
+  // ── 工作副本、交稿、改动说明 ──
+  let workPath = $state<Record<number, string>>({});
+  function setWorking(resource: number, path: string | null) {
+    submit({ kind: 'set_working', mod_id: modId, resource_id: resource, path });
+    panel = null;
+  }
+  let dInPlace = $state(false);
+  let dKeepNl = $state(false);
+  let dRecord = $state(true);
+  let dNote = $state('');
+  function deliver() {
+    if (dInPlace && !confirm('直接覆盖工作副本？原文件会先备份。')) return;
+    submit({ kind: 'deliver', mod_id: modId, in_place: dInPlace, keep_newlines: dKeepNl, record: dRecord, note: dNote || null });
+    panel = null;
+  }
+  let clSince = $state(false);
+  let clText = $state('');
+  let clErr = $state('');
+  async function loadChangelog() {
+    clErr = '';
+    clText = '';
+    try {
+      clText = (await api.get<{ markdown: string }>(`/api/mods/${modId}/changelog?since_delivery=${clSince}&strict=${strict}`)).markdown;
+    } catch (e) {
+      clErr = (e as Error).message;
+    }
+  }
+  $effect(() => {
+    if (panel === 'changelog') {
+      void clSince;
+      loadChangelog();
+    }
+  });
+  async function copyChangelog() {
+    await navigator.clipboard.writeText(clText).then(() => toast('已复制'), () => toast('复制失败，请手动选中复制'));
+  }
+
   function useTm(t: string) {
     draft = t;
     textEl?.focus();
@@ -308,7 +391,58 @@
         {#if mod.counts.untranslated + mod.counts.needs_review > 0}
           <button class="btn sm" onclick={() => submit({ kind: 'translate', mod_id: mod.id })}>机翻剩余</button>
         {/if}
+        <button class="btn sm" aria-pressed={panel === 'working'} onclick={() => (panel = panel === 'working' ? null : 'working')} title="译文从哪个文件读写">工作副本</button>
+        <button class="btn sm" aria-pressed={panel === 'deliver'} onclick={() => (panel = panel === 'deliver' ? null : 'deliver')} title="按英文文件的结构导出，交给原作者">导出给作者</button>
+        <button class="btn sm" aria-pressed={panel === 'changelog'} onclick={() => (panel = panel === 'changelog' ? null : 'changelog')}>改动说明</button>
       </div>
+      {#if compare && (compare.with_baseline > 0 || compare.lint > 0)}
+        <div class="filters cmp">
+          <span class="muted small">对照自带译文：</span>
+          {#each [{ k: 'modified', l: '已修订', n: compare.modified }, { k: 'no_baseline', l: '新增', n: compare.no_baseline }, { k: 'baseline_only', l: '我这边缺', n: compare.baseline_only }] as d}
+            {#if d.n > 0}
+              <button class="chip" aria-pressed={diffFilter === d.k} onclick={() => (diffFilter = diffFilter === d.k ? null : (d.k as Diff))}>{d.l} {d.n}</button>
+            {/if}
+          {/each}
+          <span class="muted small">一致 {compare.same}</span>
+          {#if compare.lint > 0}<button class="chip warn" aria-pressed={lintOnly} onclick={() => (lintOnly = !lintOnly)}>有告警 {compare.lint}</button>{/if}
+          <label class="row small"><input type="checkbox" checked={!strict} onchange={(e) => (strict = !(e.currentTarget as HTMLInputElement).checked)} /> 忽略标点和空白差异</label>
+          {#if compare.last_delivery}<span class="muted small grow right">上次交稿 {when(compare.last_delivery.at)}</span>{/if}
+        </div>
+      {/if}
+      {#if panel === 'working' && compare}
+        <div class="panel">
+          <p class="muted small">设置后，译文从工作副本读写；mod 目录里自带的译文只作对照。文件不存在时会从自带译文复制一份。</p>
+          {#each compare.resources as r}
+            <div class="row wrap">
+              <span class="mono grow">{r.source}</span>
+              <span class="muted small">{r.working_path ?? '未设置（用 ' + r.target + '）'}</span>
+            </div>
+            <div class="row">
+              <input class="input grow" placeholder="工作副本完整路径，例如 D:\汉化\Baroverhaul\SimplifiedChinese.xml" bind:value={workPath[r.id]} aria-label="工作副本路径" />
+              <button class="btn sm pri" disabled={!workPath[r.id]?.trim()} onclick={() => setWorking(r.id, workPath[r.id].trim())}>设置</button>
+              {#if r.working_path}<button class="btn sm" onclick={() => setWorking(r.id, null)}>取消</button>{/if}
+            </div>
+          {/each}
+        </div>
+      {:else if panel === 'deliver'}
+        <div class="panel">
+          <p class="muted small">以 mod 的英文文件为底稿逐条换成译文：注释、&lt;Override&gt;、顺序都和英文一致；英文里删掉的条目不会出现；没译的保留英文。</p>
+          <label class="row small"><input type="checkbox" bind:checked={dInPlace} /> 直接覆盖工作副本（先备份）；不勾则写到数据目录的 exports 文件夹</label>
+          <label class="row small"><input type="checkbox" checked={!dKeepNl} onchange={(e) => (dKeepNl = !(e.currentTarget as HTMLInputElement).checked)} /> 真换行写成 \n</label>
+          <label class="row small"><input type="checkbox" bind:checked={dRecord} /> 记一次交稿（以后可以对照这一次生成改动说明）</label>
+          <div class="row"><input class="input grow" bind:value={dNote} placeholder="备注（可选），例如 v1.4.27 校对" aria-label="交稿备注" /><button class="btn sm pri" onclick={deliver}>导出</button></div>
+        </div>
+      {:else if panel === 'changelog'}
+        <div class="panel">
+          <div class="row">
+            <label class="row small"><input type="radio" name="cl" checked={!clSince} onchange={() => (clSince = false)} /> 对照自带译文</label>
+            <label class="row small"><input type="radio" name="cl" checked={clSince} onchange={() => (clSince = true)} /> 对照上次交稿</label>
+            <span class="grow"></span>
+            <button class="btn sm pri" disabled={!clText} onclick={copyChangelog}>复制 Markdown</button>
+          </div>
+          {#if clErr}<div class="error small">{clErr}</div>{:else}<textarea class="input cl" readonly value={clText || '生成中…'}></textarea>{/if}
+        </div>
+      {/if}
       <div class="head row muted small"><span class="k">key</span><span class="grow">原文</span><span class="grow">译文</span><span>{total} 条</span></div>
       <div class="rows" bind:this={listEl} bind:clientHeight={viewH} onscroll={onScroll} role="listbox" aria-label="条目" tabindex="-1">
         <div style="height:{items.length * ROW}px; position:relative">
@@ -328,6 +462,8 @@
               <span class="k mono">{u.key}</span>
               <span class="grow cell">{u.source}</span>
               <span class="grow cell" class:none={!u.text}>{u.text ?? '（未翻译）'}</span>
+              {#if u.diff === 'modified'}<span class="flag mod" title="和自带译文不同">改</span>{:else if u.diff === 'no_baseline'}<span class="flag new" title="自带译文里没有">新</span>{:else if u.diff === 'baseline_only'}<span class="flag" title="自带译文有，我这边没有">缺</span>{/if}
+              {#if u.lint}<span class="flag" title="有告警">!</span>{/if}
               {#if u.doubt}<span class="flag" title="有疑问">?</span>{/if}
               {#if u.locked}<span class="flag lock" title="人工改过，机器不会覆盖">人</span>{/if}
             </div>
@@ -342,8 +478,21 @@
         <div class="box">
           <h4>原文 <span class="mono">{unit.key}</span></h4>
           <div class="src">{unit.source}</div>
+          {#if detail?.source_change}
+            <div class="chg small"><span class="warn">英文改过：</span><WordDiff old={detail.source_change.old} now={detail.source_change.new} /></div>
+          {/if}
           <div class="muted small">{unit.resource}</div>
         </div>
+        {#if unit.baseline !== null}
+          <div class="box">
+            <h4>自带译文（只读）{#if unit.diff === 'same'}<span class="muted">· 和我的一致</span>{/if}</h4>
+            <div class="src">{unit.baseline}</div>
+            {#if unit.text !== unit.baseline}
+              {#if unit.text}<div class="chg small muted">我的改动：<WordDiff old={unit.baseline} now={draft} /></div>{/if}
+              <div class="row acts"><button class="btn sm" onclick={adoptBaseline}>采用自带版</button></div>
+            {/if}
+          </div>
+        {/if}
         <div class="box">
           <h4>
             译文
@@ -377,6 +526,14 @@
               </button>
             {:else}<div class="muted small">没有相近的已有译文</div>{/each}
           </div>
+          {#if detail.siblings.length}
+            <div class="box">
+              <h4>英文相同的其他条目 <span class="grow"></span><button class="btn sm" onclick={syncSiblings} disabled={!draft.trim()}>同步到全部</button></h4>
+              {#each detail.siblings as s}
+                <div class="small"><span class="mono muted">{s.key}</span>{#if s.mod_id !== detail.mod_id}<span class="muted"> · {s.mod}</span>{/if}<br /><span class:none={!s.text} class:diffx={s.text !== draft}>{s.text ?? '（未翻译）'}</span></div>
+              {/each}
+            </div>
+          {/if}
           <div class="box">
             <h4>术语</h4>
             {#each detail.terms as t}
@@ -421,6 +578,19 @@
   .none { color: var(--muted); font-style: italic; }
   .flag { flex: none; font-size: 11px; padding: 0 5px; border-radius: 4px; background: var(--danger-bg); color: var(--danger); }
   .flag.lock { background: var(--panel2); color: var(--muted); }
+  .flag.mod { background: var(--info-bg); color: var(--info); }
+  .flag.new { background: var(--ok-bg); color: var(--ok); }
+  .cmp { padding-top: 4px; }
+  .chip.warn[aria-pressed='true'] { border-color: var(--warn); color: var(--warn); background: var(--warn-bg); }
+  .right { text-align: right; }
+  .wrap { flex-wrap: wrap; }
+  .panel { padding: 10px; border-bottom: 1px solid var(--border); background: var(--panel2); display: flex; flex-direction: column; gap: 6px; }
+  .panel p { margin: 0; }
+  .cl { min-height: 220px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .chg { margin-top: 6px; }
+  .warn { color: var(--warn); }
+  .diffx { color: var(--warn); }
+  .btn[aria-pressed='true'] { border-color: var(--accent); color: var(--accent); }
   .detail { overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; background: var(--bg); }
   .src { white-space: pre-wrap; word-break: break-word; font-size: 14px; }
   .acts { flex-wrap: wrap; margin: 8px 0 4px; }

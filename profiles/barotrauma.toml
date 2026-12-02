@@ -17,6 +17,10 @@ target_template = '''
 </infotexts>
 '''
 on_create_note = "新建了中文文本文件：请在 filelist.xml 中加入对应的 <Text file=\"%ModDir%/...\"/>"
+# 文件名推不出中文文件时（如 Baroverhaul 的 SimplifiedChinese.xml），按根元素的 language 属性找。
+target_lang_attr = "Simplified Chinese"
+# 「按英文结构导出」时根元素要改成的属性。
+mirror_root_attrs = { language = "Simplified Chinese", translatedname = "中文(简体)", nowhitespace = "true" }
 
 [placeholders]
 # [name] 形式的变量（小写；全大写如 [ASM] 视为普通文本）、‖color:..‖ 颜色标签、字面 \n
