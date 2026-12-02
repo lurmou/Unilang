@@ -39,6 +39,9 @@ pub enum JobKind {
         no_llm: bool,
         #[serde(default)]
         no_mt: bool,
+        /// 只翻这些条目（界面里勾选的）。
+        #[serde(default)]
+        only: Option<Vec<i64>>,
     },
     Export {
         mod_id: i64,
@@ -389,6 +392,7 @@ fn run(
             llm,
             no_llm,
             no_mt,
+            only,
         } => {
             let m = store
                 .get_mod(*mod_id)?
@@ -402,6 +406,7 @@ fn run(
             let (mt, llm, mut notes) = engines_for(paths, &pick, true)?;
             let opts = ops::translate::Options {
                 limit: *limit,
+                only: only.as_ref().map(|v| v.iter().copied().collect()),
                 ..Default::default()
             };
             let r = ops::translate::translate(

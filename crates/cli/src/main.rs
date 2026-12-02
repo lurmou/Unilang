@@ -659,6 +659,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 batch,
                 limit,
                 dry_run,
+                only: None,
             };
             return run_translate(
                 &mut store,

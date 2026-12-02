@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>第 2 期：检查与批量 · 草图</title>
+<style>
+  :root { --bg:#15171b; --panel:#1d2026; --panel2:#23272e; --text:#e6e8eb; --muted:#9aa1ab; --border:#2e333b;
+    --accent:#6f95ff; --accent-bg:#23304f; --ok:#4cc283; --ok-bg:#1d3328; --warn:#e2a640; --warn-bg:#3a2f1b; --danger:#f07171; --danger-bg:#3d2222; --info:#a497f0; --info-bg:#2c2845; }
+  @media (prefers-color-scheme: light) { :root { --bg:#f6f7f9; --panel:#fff; --panel2:#f0f2f5; --text:#1d2129; --muted:#6b7280; --border:#e3e6ea;
+    --accent:#3b6ef5; --accent-bg:#e8efff; --ok:#1f9d55; --ok-bg:#e3f6ea; --warn:#b8740c; --warn-bg:#fdf1dc; --danger:#d14343; --danger-bg:#fde8e8; --info:#6d5bd0; --info-bg:#eeeafd; } }
+  * { box-sizing:border-box } body { margin:0; font:13px/1.55 system-ui,"Microsoft YaHei UI",sans-serif; background:var(--bg); color:var(--text) }
+  header { display:flex; gap:8px; align-items:center; padding:10px 18px; background:var(--panel); border-bottom:1px solid var(--border) } header h1 { font-size:15px; margin:0 14px 0 0 }
+  .tab { border:1px solid var(--border); background:var(--panel2); color:var(--text); padding:5px 12px; border-radius:6px; cursor:pointer; font:inherit } .tab[aria-selected=true] { background:var(--accent); color:#fff; border-color:var(--accent) }
+  section { display:none; padding:14px 18px } section.on { display:block } .desc { color:var(--muted); max-width:1100px; margin:0 0 10px } .desc b { color:var(--text) }
+  .frame { position:relative; border:1px solid var(--border); border-radius:10px; overflow:hidden; background:var(--panel); height:560px; display:flex; flex-direction:column }
+  .bar { display:flex; gap:6px; padding:8px 10px; border-bottom:1px solid var(--border); align-items:center; flex-wrap:wrap }
+  .chip { padding:2px 9px; border:1px solid var(--border); border-radius:99px; font-size:12px; color:var(--muted) } .chip.on { border-color:var(--accent); color:var(--accent); background:var(--accent-bg) }
+  .chip.view { border-style:dashed }
+  .row { display:flex; gap:10px; align-items:center; height:36px; padding-right:10px; border-bottom:1px solid var(--border) } .row.sel { background:var(--accent-bg) }
+  .cb { width:28px; display:grid; place-items:center } .k { width:24%; color:var(--muted); font:12px ui-monospace,Consolas,monospace; white-space:nowrap; overflow:hidden; text-overflow:ellipsis } .c { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+  .btn { border:1px solid var(--border); background:var(--panel); color:var(--text); padding:3px 9px; border-radius:6px; font:inherit; font-size:12px } .btn.pri { background:var(--accent); border-color:var(--accent); color:#fff }
+  .float { position:absolute; left:50%; bottom:14px; transform:translateX(-50%); display:flex; gap:6px; align-items:center; padding:6px 10px; border:1px solid var(--border); border-radius:10px; background:var(--panel2); box-shadow:0 6px 24px rgba(0,0,0,.35); font-size:12px }
+  .muted { color:var(--muted) } .small { font-size:12px }
+  .fr { display:flex; gap:6px; padding:8px 10px; border-bottom:1px solid var(--border); background:var(--panel2); align-items:center; flex-wrap:wrap }
+  .input { border:1px solid var(--border); background:var(--panel); color:var(--text); border-radius:6px; padding:3px 8px; font:inherit; font-size:12px }
+  .del { background:var(--danger-bg); color:var(--danger); text-decoration:line-through } .ins { background:var(--ok-bg); color:var(--ok) }
+  .hist { position:absolute; right:12px; top:52px; width:330px; border:1px solid var(--border); border-radius:8px; background:var(--panel); padding:8px 10px; box-shadow:0 6px 24px rgba(0,0,0,.35) }
+  .hist div { padding:4px 0; border-top:1px dashed var(--border) } .hist div:first-of-type { border-top:0 }
+</style>
+</head>
+<body>
+<header>
+  <h1>第 2 期 · 检查与批量</h1>
+  <button class="tab" aria-selected="true" data-t="a">批量操作</button>
+  <button class="tab" aria-selected="false" data-t="b">查找替换</button>
+  <button class="tab" aria-selected="false" data-t="c">保存的筛选 + 撤销</button>
+</header>
+
+<section class="on" id="a">
+  <p class="desc"><b>勾选后底部浮出一条细操作栏，不勾不显示。</b>Shift+点击连选，Ctrl+A 选中当前筛选的全部（不只是屏幕上的）。操作前显示条数，可撤销。</p>
+  <div class="frame">
+    <div class="bar"><span class="chip on">已修订 1368</span><span class="chip">有告警 125</span></div>
+    <div class="row sel"><span class="cb">☑</span><span class="k">entityname.acidtank</span><span class="c">Sulphuric Acid Tank</span><span class="c">硫酸罐</span></div>
+    <div class="row sel"><span class="cb">☑</span><span class="k">entityname.acidstinger</span><span class="c">Acid Stinger</span><span class="c">酸液喷射器</span></div>
+    <div class="row"><span class="cb">☐</span><span class="k">entityname.vitamins</span><span class="c">Vitamins</span><span class="c">维生素</span></div>
+    <div class="row sel"><span class="cb">☑</span><span class="k">entitydescription.vitamins</span><span class="c">A fistful of assorted vitamins…</span><span class="c">一把各式各样的维生素…</span></div>
+    <div class="float"><b>已选 3 条</b><span class="muted">（全选当前筛选 1368）</span><button class="btn">校对通过</button><button class="btn">采用自带版</button><button class="btn">机翻</button><button class="btn">标疑问</button><button class="btn">取消选择</button></div>
+  </div>
+</section>
+
+<section id="b">
+  <p class="desc"><b>Ctrl+H 在列表上方展开一行，不弹窗。</b>可以限定在当前筛选内、只改译文、支持正则。先预览每条的前后对比，勾掉不想改的，再执行；执行后能一键撤销整批。</p>
+  <div class="frame">
+    <div class="fr"><input class="input" value="潜水服" style="width:160px"><span class="muted">→</span><input class="input" value="潜水衣" style="width:160px"><label class="small"><input type="checkbox"> 正则</label><label class="small"><input type="checkbox" checked> 只在当前筛选里</label><span class="muted small">命中 23 条</span><span style="flex:1"></span><button class="btn">预览</button><button class="btn pri">替换 21 条</button></div>
+    <div class="row"><span class="cb">☑</span><span class="k">entityname.divingsuit</span><span class="c"><span class="del">潜水服</span><span class="ins">潜水衣</span></span></div>
+    <div class="row"><span class="cb">☑</span><span class="k">entitydescription.divingsuit</span><span class="c">一件能在深海中保护你的<span class="del">潜水服</span><span class="ins">潜水衣</span>。</span></div>
+    <div class="row"><span class="cb">☐</span><span class="k">talentdescription.suitup</span><span class="c">穿上<span class="del">潜水服</span><span class="ins">潜水衣</span>时……<span class="muted small">（已锁定·人工）</span></span></div>
+  </div>
+</section>
+
+<section id="c">
+  <p class="desc"><b>筛选组合可以存成「视图」，虚线小标签放在筛选栏末尾。</b>例如「已修订 + 有告警」「草稿 + 机翻」。每条译文的「历史」里可以回到任意一个旧版本，点一下就恢复（会作为一次新的修改记录）。</p>
+  <div class="frame">
+    <div class="bar"><span class="chip">全部</span><span class="chip">草稿 40</span><span class="chip on">已修订</span><span class="chip on">有告警</span><span class="chip view">★ 修订待查</span><span class="chip view">★ 机翻草稿</span><span class="chip view">＋ 存为视图</span></div>
+    <div class="row"><span class="cb"></span><span class="k">entitydescription.divingsuit</span><span class="c">Pressure rating [value] m.</span><span class="c">耐压 [value] 米。</span></div>
+    <div class="hist"><b class="small">历史</b>
+      <div class="small"><span class="muted">12-02 15:40 人工修改</span><br>耐压 [value] 米。 <span class="muted">（当前）</span></div>
+      <div class="small"><span class="muted">12-02 07:13 采用其他包的译文</span><br>额定耐压 [value] 米。 <button class="btn">恢复</button></div>
+      <div class="small"><span class="muted">12-01 11:20 导入</span><br>耐压等级 6200 米。 <button class="btn">恢复</button></div>
+    </div>
+  </div>
+</section>
+<script>
+for (const b of document.querySelectorAll('.tab')) b.onclick = () => {
+  for (const x of document.querySelectorAll('.tab')) x.setAttribute('aria-selected', x === b);
+  for (const s of document.querySelectorAll('section')) s.classList.toggle('on', s.id === b.dataset.t);
+};
+</script>
+</body>
+</html>

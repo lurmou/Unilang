@@ -163,6 +163,11 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/units/{id}/ignore", post(unit_ignore))
         .route("/api/units/{id}/sync-siblings", post(unit_sync_siblings))
         .route("/api/mods/{id}/compare", get(mod_compare))
+        .route("/api/mods/{id}/unit-ids", get(units_ids))
+        .route("/api/mods/{id}/bulk", post(mod_bulk))
+        .route("/api/mods/{id}/replace/preview", post(mod_replace_preview))
+        .route("/api/mods/{id}/replace/apply", post(mod_replace_apply))
+        .route("/api/undo/{id}", post(undo_batch))
         .route("/api/mods/{id}/changelog", get(mod_changelog))
         .route("/api/terms", get(terms_list).post(terms_put))
         .route("/api/terms/{id}", axum::routing::delete(terms_delete))
@@ -325,7 +330,7 @@ impl From<UnitView> for UnitDto {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, Default)]
 struct UnitsQuery {
     /// 逗号分隔的状态。
     state: Option<String>,
@@ -342,58 +347,226 @@ struct UnitsQuery {
     strict: Option<bool>,
 }
 
+/// 列表查询参数 → 筛选条件（列表、批量操作、查找替换共用同一套筛选语义）。
+fn review_filter(q: &UnitsQuery) -> Result<unilang_ops::layers::ReviewFilter, ApiError> {
+    let mut states = Vec::new();
+    for part in q
+        .state
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        states.push(
+            UState::parse(part)
+                .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, format!("未知状态 `{part}`")))?,
+        );
+    }
+    let diff = match q.diff.as_deref().filter(|d| !d.is_empty()) {
+        Some(d) => Some(
+            unilang_ops::layers::Diff::parse(d)
+                .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, format!("未知差异类型 `{d}`")))?,
+        ),
+        None => None,
+    };
+    Ok(unilang_ops::layers::ReviewFilter {
+        base: UnitFilter {
+            states,
+            doubt_only: q.doubt.unwrap_or(false),
+            query: q.q.clone(),
+            resource_id: q.resource,
+            offset: q.offset.unwrap_or(0),
+            limit: q.limit.unwrap_or(100),
+        },
+        diff,
+        lint: q.lint.unwrap_or(false),
+        loose: !q.strict.unwrap_or(false),
+    })
+}
+
+/// 筛选条件命中的全部条目 id（不分页）。
+fn filter_ids(
+    s: &Store,
+    app: &AppState,
+    mod_id: i64,
+    q: &UnitsQuery,
+) -> Result<Vec<i64>, ApiError> {
+    let mut rf = review_filter(q)?;
+    rf.base.offset = 0;
+    rf.base.limit = 0;
+    Ok(unilang_ops::layers::browse(s, &app.reg, mod_id, &rf)?
+        .items
+        .into_iter()
+        .map(|i| i.unit.unit_id)
+        .collect())
+}
+
+/// 批量操作的目标：显式勾选的 id，或「当前筛选的全部」。
+#[derive(Deserialize)]
+struct Target {
+    ids: Option<Vec<i64>>,
+    query: Option<UnitsQuery>,
+}
+
+fn target_ids(s: &Store, app: &AppState, mod_id: i64, t: &Target) -> Result<Vec<i64>, ApiError> {
+    match (&t.ids, &t.query) {
+        (Some(ids), _) => Ok(ids.clone()),
+        (None, Some(q)) => filter_ids(s, app, mod_id, q),
+        (None, None) => Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "要给出 ids 或 query".into(),
+        )),
+    }
+}
+
+fn bulk_json(r: &unilang_ops::bulk::BulkReport) -> Value {
+    let skipped: Vec<Value> = r
+        .skipped
+        .iter()
+        .take(50)
+        .map(|(id, why)| json!({ "id": id, "reason": why }))
+        .collect();
+    json!({ "done": r.done, "skipped": r.skipped.len(), "skipped_items": skipped, "batch": r.batch })
+}
+
+#[derive(Deserialize)]
+struct BulkBody {
+    /// review / finalize / doubt / undoubt / adopt_baseline
+    action: String,
+    #[serde(flatten)]
+    target: Target,
+}
+
+async fn mod_bulk(State(st): S, Path(id): Path<i64>, Json(b): Json<BulkBody>) -> R<Value> {
+    use unilang_ops::bulk::Action;
+    let action = match b.action.as_str() {
+        "review" => Action::Review,
+        "finalize" => Action::Finalize,
+        "doubt" => Action::Doubt(true),
+        "undoubt" => Action::Doubt(false),
+        "adopt_baseline" => Action::AdoptBaseline,
+        other => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("未知操作 `{other}`"),
+            ));
+        }
+    };
+    let v = db(&st, move |s, app| {
+        let ids = target_ids(s, app, id, &b.target)?;
+        let r = unilang_ops::bulk::apply(s, &app.reg, id, &ids, action)?;
+        Ok(bulk_json(&r))
+    })
+    .await?;
+    st.runner.notify_changed(Some(id));
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct ReplaceBody {
+    find: String,
+    #[serde(default)]
+    replace: String,
+    #[serde(default)]
+    regex: bool,
+    #[serde(default)]
+    ignore_case: bool,
+    #[serde(flatten)]
+    target: Target,
+}
+
+impl ReplaceBody {
+    fn spec(&self) -> unilang_ops::bulk::ReplaceSpec {
+        unilang_ops::bulk::ReplaceSpec {
+            find: self.find.clone(),
+            replace: self.replace.clone(),
+            regex: self.regex,
+            ignore_case: self.ignore_case,
+        }
+    }
+}
+
+async fn mod_replace_preview(
+    State(st): S,
+    Path(id): Path<i64>,
+    Json(b): Json<ReplaceBody>,
+) -> R<Value> {
+    let v = db(&st, move |s, app| {
+        let ids = target_ids(s, app, id, &b.target)?;
+        let (total, hits) = unilang_ops::bulk::replace_preview(s, &ids, &b.spec(), 500)?;
+        let items: Vec<Value> = hits
+            .into_iter()
+            .map(|h| json!({ "id": h.unit_id, "key": h.key, "old": h.old, "new": h.new, "locked": h.locked }))
+            .collect();
+        Ok(json!({ "total": total, "items": items }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+async fn mod_replace_apply(
+    State(st): S,
+    Path(id): Path<i64>,
+    Json(b): Json<ReplaceBody>,
+) -> R<Value> {
+    let v = db(&st, move |s, app| {
+        let ids = b
+            .target
+            .ids
+            .clone()
+            .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "替换要给出勾选的 ids".into()))?;
+        let r = unilang_ops::bulk::replace_apply(s, &app.reg, id, &ids, &b.spec())?;
+        Ok(bulk_json(&r))
+    })
+    .await?;
+    st.runner.notify_changed(Some(id));
+    Ok(Json(v))
+}
+
+async fn undo_batch(State(st): S, Path(batch): Path<i64>) -> R<Value> {
+    let (n, mod_id) = db(&st, move |s, _| {
+        let b = s.undo_batch(batch)?.ok_or_else(|| not_found("撤销记录"))?;
+        if b.undone {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "这一批已经撤销过了".into(),
+            ));
+        }
+        Ok((s.undo_apply(batch, "ui-undo")?, b.mod_id))
+    })
+    .await?;
+    st.runner.notify_changed(Some(mod_id));
+    Ok(Json(json!({ "restored": n })))
+}
+
+/// 选中条目的 id：「全选当前筛选」时界面要先知道有哪些。
+async fn units_ids(State(st): S, Path(id): Path<i64>, Query(q): Query<UnitsQuery>) -> R<Value> {
+    let v = db(&st, move |s, app| {
+        Ok(json!({ "ids": filter_ids(s, app, id, &q)? }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
 async fn units(State(st): S, Path(id): Path<i64>, Query(q): Query<UnitsQuery>) -> R<Value> {
-    let v =
-        db(&st, move |s, app| {
-            let mut states = Vec::new();
-            for part in q
-                .state
-                .as_deref()
-                .unwrap_or("")
-                .split(',')
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-            {
-                states.push(UState::parse(part).ok_or_else(|| {
-                    ApiError(StatusCode::BAD_REQUEST, format!("未知状态 `{part}`"))
-                })?);
-            }
-            let f = UnitFilter {
-                states,
-                doubt_only: q.doubt.unwrap_or(false),
-                query: q.q,
-                resource_id: q.resource,
-                offset: q.offset.unwrap_or(0),
-                limit: q.limit.unwrap_or(100),
-            };
-            let diff = match q.diff.as_deref().filter(|d| !d.is_empty()) {
-                Some(d) => Some(unilang_ops::layers::Diff::parse(d).ok_or_else(|| {
-                    ApiError(StatusCode::BAD_REQUEST, format!("未知差异类型 `{d}`"))
-                })?),
-                None => None,
-            };
-            let loose = !q.strict.unwrap_or(false);
-            let offset = f.offset;
-            let rf = unilang_ops::layers::ReviewFilter {
-                base: f,
-                diff,
-                lint: q.lint.unwrap_or(false),
-                loose,
-            };
-            let page = unilang_ops::layers::browse(s, &app.reg, id, &rf)?;
-            let items: Vec<UnitDto> = page
-                .items
-                .into_iter()
-                .map(|i| {
-                    let mut d = UnitDto::from(i.unit);
-                    d.diff = i.diff.map(|x| x.as_str());
-                    d.lint = i.lint.len();
-                    d
-                })
-                .collect();
-            Ok(json!({ "total": page.total, "offset": offset, "items": items }))
-        })
-        .await?;
+    let v = db(&st, move |s, app| {
+        let rf = review_filter(&q)?;
+        let offset = rf.base.offset;
+        let page = unilang_ops::layers::browse(s, &app.reg, id, &rf)?;
+        let items: Vec<UnitDto> = page
+            .items
+            .into_iter()
+            .map(|i| {
+                let mut d = UnitDto::from(i.unit);
+                d.diff = i.diff.map(|x| x.as_str());
+                d.lint = i.lint.len();
+                d
+            })
+            .collect();
+        Ok(json!({ "total": page.total, "offset": offset, "items": items }))
+    })
+    .await?;
     Ok(Json(v))
 }
 

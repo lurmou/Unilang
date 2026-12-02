@@ -47,6 +47,8 @@ pub struct Options {
     pub limit: Option<usize>,
     /// 只统计，不调用引擎、不写库。
     pub dry_run: bool,
+    /// 只翻译这些条目（界面里勾选的）；为空表示不限。
+    pub only: Option<std::collections::HashSet<i64>>,
 }
 
 impl Default for Options {
@@ -55,6 +57,7 @@ impl Default for Options {
             batch: 20,
             limit: None,
             dry_run: false,
+            only: None,
         }
     }
 }
@@ -505,7 +508,8 @@ pub fn translate(
                 };
                 let open = matches!(status.state, State::Untranslated | State::NeedsReview)
                     && !status.locked;
-                (open && !u.source.trim().is_empty()).then_some(Pending {
+                let picked = opts.only.as_ref().is_none_or(|o| o.contains(&u.unit_id));
+                (open && picked && !u.source.trim().is_empty()).then_some(Pending {
                     unit_id: u.unit_id,
                     key: u.key,
                     source: u.source,
