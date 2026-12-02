@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use unilang_profiles::{Discovered, Registry};
+use unilang_profiles::Registry;
 use unilang_store::{ModSource, Store};
 use unilang_sync::{fingerprint, steam, webapi};
 
@@ -193,21 +193,7 @@ pub fn check(
             changes.push(Change::LocalMissing);
         } else {
             // 只看库里登记过的原文文件，加上配置新发现的文件。
-            let mut found: Vec<Discovered> = store
-                .resources(m.id)?
-                .into_iter()
-                .filter(|r| crate::rel_path(&root, &r.source_path).exists())
-                .map(|r| Discovered {
-                    rule: r.rule,
-                    source_rel: r.source_path,
-                    target_rel: r.target_path,
-                })
-                .collect();
-            for d in profile.discover(&root)? {
-                if !found.iter().any(|f| f.source_rel == d.source_rel) {
-                    found.push(d);
-                }
-            }
+            let found = crate::layers::merged_resources(store, profile, m.id, &root)?;
             let rels: Vec<String> = found.iter().map(|d| d.source_rel.clone()).collect();
             let fp =
                 fingerprint(&root, &rels).with_context(|| format!("读取 {}", root.display()))?;
