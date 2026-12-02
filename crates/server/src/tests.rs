@@ -407,3 +407,46 @@ async fn engines_crud_from_ui() {
     let (code, _) = t.send(reqwest::Method::DELETE, "/api/engines/local", json!({})).await;
     assert_eq!(code, 404);
 }
+
+/// 多版本：导入别人的译文、作为列和对照对象、设为当前再撤销。
+#[tokio::test(flavor = "multi_thread")]
+async fn versions_flow() {
+    let t = start().await;
+    let (_, job) = t
+        .send(reqwest::Method::POST, "/api/jobs", json!({ "kind": "import", "game": "barotrauma", "root": t.mod_root.display().to_string() }))
+        .await;
+    t.wait_job(job["id"].as_u64().unwrap()).await;
+    let (_, ov) = t.get("/api/overview").await;
+    let m = ov["mods"][0]["id"].as_i64().unwrap();
+
+    let other = t.mod_root.parent().unwrap().join("Other/zh.xml");
+    write(&other, "<infotexts language=\"Simplified Chinese\"><a.one>能源核心</a.one></infotexts>");
+    let path = other.parent().unwrap().display().to_string();
+    let (code, p) = t.send(reqwest::Method::POST, &format!("/api/mods/{m}/versions/preview"), json!({ "path": path })).await;
+    assert_eq!((code, p["matched"].as_u64(), p["name"].as_str()), (200, Some(1), Some("Other")), "{p}");
+    let (code, r) = t.send(reqwest::Method::POST, &format!("/api/mods/{m}/versions"), json!({ "path": path, "name": "小王版" })).await;
+    assert_eq!(code, 200, "{r}");
+    let vref = r["ref"].as_str().unwrap().to_owned();
+
+    let (_, l) = t.get(&format!("/api/mods/{m}/versions")).await;
+    assert_eq!(l["items"][0]["name"], "小王版");
+    let (_, page) = t.get(&format!("/api/mods/{m}/units?limit=10&cols={vref}&cmp={vref}")).await;
+    let one = page["items"].as_array().unwrap().iter().find(|u| u["key"] == "a.one").unwrap();
+    assert_eq!(one["extra"][&vref], "能源核心");
+    assert_eq!(one["baseline"], "能源核心", "对照对象换成了小王版");
+    let (_, c) = t.get(&format!("/api/mods/{m}/compare?cmp={vref}")).await;
+    assert_eq!(c["baseline_only"], 1);
+    let (code, _) = t.get(&format!("/api/mods/{m}/units?cmp=v:999")).await;
+    assert_eq!(code, 400);
+
+    let (code, a) = t.send(reqwest::Method::POST, &format!("/api/mods/{m}/versions/activate"), json!({ "ref": vref })).await;
+    assert_eq!((code, a["changed"].as_u64()), (200, Some(1)), "{a}");
+    let (code, u) = t.send(reqwest::Method::POST, &format!("/api/undo/{}", a["batch"]), json!({})).await;
+    assert_eq!((code, u["restored"].as_u64()), (200, Some(1)), "{u}");
+
+    let vid = vref.trim_start_matches("v:");
+    let (code, _) = t.send(reqwest::Method::PUT, &format!("/api/mods/{m}/versions/{vid}"), json!({ "name": "" })).await;
+    assert_eq!(code, 400);
+    let (code, _) = t.send(reqwest::Method::DELETE, &format!("/api/mods/{m}/versions/{vid}"), json!({})).await;
+    assert_eq!(code, 200);
+}

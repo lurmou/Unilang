@@ -6,7 +6,8 @@
   import WordDiff from '../lib/WordDiff.svelte';
   import SourceText from '../lib/SourceText.svelte';
   import TranslateButton from '../lib/TranslateButton.svelte';
-  import { ORIGIN, UNIT_STATE, when, type Compare, type Diff, type Finding, type Unit, type UnitDetail, type UnitState } from '../lib/types';
+  import VersionsPanel from '../lib/VersionsPanel.svelte';
+  import { ORIGIN, UNIT_STATE, when, type Compare, type Diff, type Finding, type Unit, type UnitDetail, type UnitState, type Versions } from '../lib/types';
 
   let { modId }: { modId?: number } = $props();
 
@@ -34,16 +35,55 @@
     const f = app.route.filter;
     if (f && (f === 'doubt' || f === 'all' || f in UNIT_STATE)) filter = f as FilterKey;
   });
+  // ── 多版本：对照哪个版本、列表多显示哪些版本（按 mod 记在浏览器里）──
+  let versions = $state<Versions | null>(null);
+  let versionsMod: number | undefined;
+  let cmpPick = $state<Record<number, string>>(JSON.parse(localStorage.getItem('unilang.cmp') || '{}'));
+  let verColsBy = $state<Record<number, string[]>>(JSON.parse(localStorage.getItem('unilang.vcols') || '{}'));
+  $effect(() => localStorage.setItem('unilang.cmp', JSON.stringify(cmpPick)));
+  $effect(() => localStorage.setItem('unilang.vcols', JSON.stringify(verColsBy)));
+  $effect(() => {
+    const id = modId;
+    void app.version;
+    if (versionsMod !== id) versions = null;
+    versionsMod = id;
+    if (!id) return;
+    api.get<Versions>(`/api/mods/${id}/versions?strict=${untrack(() => strict)}`).then((v) => { if (modId === id) versions = v; }).catch(() => {});
+  });
+  const verList = $derived(versions?.items ?? []);
+  /** 当前对照的版本：记住的那个还在就用它，否则 mod 自带，再否则第一个。 */
+  const cmpRef = $derived.by(() => {
+    const want = modId ? cmpPick[modId] : undefined;
+    if (want && (!versions || verList.some((v) => v.ref === want))) return want;
+    return verList.find((v) => v.ref === 'base')?.ref ?? verList[0]?.ref ?? 'base';
+  });
+  const cmpVer = $derived(verList.find((v) => v.ref === cmpRef));
+  const cmpName = $derived(cmpVer?.name ?? 'mod 自带');
+  const verCols = $derived(((modId && verColsBy[modId]) || []).filter((r) => r !== cmpRef && verList.some((v) => v.ref === r)));
+  function setCmp(r: string) {
+    if (modId) cmpPick = { ...cmpPick, [modId]: r };
+    diffFilter = null;
+  }
+  function toggleVerCol(r: string) {
+    if (!modId) return;
+    const cur = verColsBy[modId] ?? [];
+    verColsBy = { ...verColsBy, [modId]: cur.includes(r) ? cur.filter((x) => x !== r) : [...cur, r] };
+  }
+  // 字符串比较相等时不触发依赖它的重新加载（数组每次都是新的）。
+  const verColsKey = $derived(verCols.join(','));
+  const verName = (r: string) => verList.find((v) => v.ref === r)?.name ?? r;
+
   // 换 mod 时才清空；数据刷新时保留旧值直到新值回来，否则对照栏和「自带译文」列会消失再出现，整页闪一下。
   let compareMod: number | undefined;
   $effect(() => {
     const id = modId;
     void app.version;
     const s = strict;
+    const c = cmpRef;
     if (compareMod !== id) compare = null;
     compareMod = id;
     if (!id) return;
-    api.get<Compare>(`/api/mods/${id}/compare?strict=${s}`).then((c) => { if (modId === id) compare = c; }).catch(() => {});
+    api.get<Compare>(`/api/mods/${id}/compare?strict=${s}&cmp=${encodeURIComponent(c)}`).then((r) => { if (modId === id) compare = r; }).catch(() => {});
   });
   let qTimer: ReturnType<typeof setTimeout> | undefined;
   $effect(() => {
@@ -92,6 +132,8 @@
     if (diffFilter) p.set('diff', diffFilter);
     if (lintOnly) p.set('lint', 'true');
     if (strict) p.set('strict', 'true');
+    if (cmpRef !== 'base') p.set('cmp', cmpRef);
+    if (verColsKey) p.set('cols', verColsKey);
     return p;
   }
 
@@ -120,6 +162,8 @@
     void diffFilter;
     void lintOnly;
     void strict;
+    void cmpRef;
+    void verColsKey;
     selected = 0;
     if (listEl) listEl.scrollTop = 0;
     load(true);
@@ -335,10 +379,8 @@
   }
 
   // ── 工作副本、交稿、改动说明 ──
-  let workPath = $state<Record<number, string>>({});
   function setWorking(resource: number, path: string | null) {
     submit({ kind: 'set_working', mod_id: modId, resource_id: resource, path });
-    panel = null;
   }
   let dInPlace = $state(false);
   let dKeepNl = $state(false);
@@ -349,9 +391,12 @@
   let listInnerW = $state(0);
   let listOuterW = $state(0);
   // 列表显示哪些列（记在浏览器里）。紧凑模式下原文总是显示、自带译文不显示。
-  type ColKey = 'key' | 'src' | 'base' | 'tgt';
-  const COL_LABEL: Record<ColKey, string> = { key: 'key', src: '原文', base: 'mod 自带译文', tgt: '我的译文' };
-  let cols = $state<Record<ColKey, boolean>>({ key: true, src: true, base: true, tgt: true, ...JSON.parse(localStorage.getItem('unilang.cols') || '{}') });
+  // 固定列 key/src/base/tgt；版本列用版本的 ref（如 v:3）当列名。base 列显示「当前对照的版本」。
+  type FixedCol = 'key' | 'src' | 'base' | 'tgt';
+  type ColKey = string;
+  const COL_LABEL: Record<FixedCol, string> = { key: 'key', src: '原文', base: '对照', tgt: '我的译文' };
+  const colLabel = (k: ColKey) => (k === 'base' ? cmpName : k === 'tgt' ? (baseCol ? '我的 · 当前' : '译文') : k in COL_LABEL ? COL_LABEL[k as FixedCol] : verName(k));
+  let cols = $state<Record<FixedCol, boolean>>({ key: true, src: true, base: true, tgt: true, ...JSON.parse(localStorage.getItem('unilang.cols') || '{}') });
   $effect(() => localStorage.setItem('unilang.cols', JSON.stringify(cols)));
   let colMenu = $state<{ x: number; y: number } | null>(null);
   function openColMenu(x: number, y: number) {
@@ -363,7 +408,7 @@
   const DEFAULT_W: Record<ColKey, number> = { key: 0.8, src: 1, base: 1, tgt: 1 };
   let widths = $state<Record<ColKey, number>>({ ...DEFAULT_W, ...JSON.parse(localStorage.getItem('unilang.colw') || '{}') });
   $effect(() => localStorage.setItem('unilang.colw', JSON.stringify(widths)));
-  const fx = (k: ColKey) => `flex:${widths[k]} 1 0;width:auto;min-width:0`;
+  const fx = (k: ColKey) => `flex:${widths[k] ?? 1} 1 0;width:auto;min-width:0`;
   let headLine = $state<HTMLDivElement | null>(null);
   function startResize(e: PointerEvent, n: number) {
     e.preventDefault();
@@ -372,7 +417,7 @@
     const el = (k: ColKey) => headLine?.querySelector<HTMLElement>(`[data-col="${k}"]`);
     const pa = el(a)?.offsetWidth ?? 0, pb = el(b)?.offsetWidth ?? 0;
     if (!pa || !pb) return;
-    const sum = widths[a] + widths[b], x0 = e.clientX, MIN = 48;
+    const sum = (widths[a] ?? 1) + (widths[b] ?? 1), x0 = e.clientX, MIN = 48;
     const move = (ev: PointerEvent) => {
       const na = Math.min(Math.max(pa + ev.clientX - x0, MIN), pa + pb - MIN);
       widths = { ...widths, [a]: (sum * na) / (pa + pb), [b]: (sum * (pa + pb - na)) / (pa + pb) };
@@ -389,13 +434,13 @@
   function resetWidths() {
     widths = { ...DEFAULT_W };
   }
-  function toggleCol(k: ColKey) {
+  function toggleCol(k: FixedCol) {
     const next = { ...cols, [k]: !cols[k] };
     // 至少留一列文字。
     if (!next.src && !next.tgt && !(next.base && hasBase)) return;
     cols = next;
   }
-  const hasBase = $derived(!!compare && compare.with_baseline > 0);
+  const hasBase = $derived(verList.length > 0 || (!!compare && compare.with_baseline > 0));
   async function ptImport() {
     busy = true;
     try {
@@ -447,7 +492,12 @@
   type Cand = { label: string; cls: string; text: string; note?: string };
   const candidates = $derived.by(() => {
     const out: Cand[] = [];
-    if (unit?.baseline && unit.baseline !== draft) out.push({ label: '自带译文', cls: 'c-base', text: unit.baseline });
+    if (unit?.baseline && unit.baseline !== draft) out.push({ label: cmpName, cls: 'c-base', text: unit.baseline });
+    // 其他版本（导入的、快照、上次交稿）。和我的一样、或和已列出的一样的不列。
+    for (const v of detail?.versions ?? []) {
+      if (v.ref === cmpRef || v.text === draft || out.some((c) => c.text === v.text)) continue;
+      out.push({ label: v.name, cls: 'c-ver', text: v.text });
+    }
     for (const t of detail?.tm ?? []) {
       if (t.target === draft || out.some((c) => c.text === t.target)) continue;
       const vanilla = t.mod === 'Vanilla';
@@ -529,6 +579,7 @@
       diff: diffFilter,
       lint: lintOnly,
       strict,
+      cmp: cmpRef === 'base' ? null : cmpRef,
     };
   }
   async function selectAll() {
@@ -625,9 +676,14 @@
   const srcCol = $derived(cols.src || compact);
   const tgtCol = $derived(cols.tgt || compact || (!srcCol && !baseCol));
   /** 当前显示的列，从左到右。 */
-  const shown = $derived(
-    ([['key', cols.key], ['src', srcCol], ['base', baseCol], ['tgt', tgtCol]] as [ColKey, boolean][]).filter(([, on]) => on).map(([k]) => k),
-  );
+  const shown = $derived([
+    ...([['key', cols.key], ['src', srcCol], ['base', baseCol]] as [ColKey, boolean][]).filter(([, on]) => on).map(([k]) => k),
+    ...verCols,
+    ...(tgtCol ? ['tgt'] : []),
+  ]);
+  // 版本列的颜色，和版本面板一致。
+  const VER_COLORS = ['var(--info)', 'var(--warn)', 'var(--ok)', 'var(--danger)', 'var(--accent)'];
+  const verColor = (r: string) => (r === 'base' ? 'var(--teal, #4fc1c9)' : VER_COLORS[Math.max(0, verList.findIndex((v) => v.ref === r)) % VER_COLORS.length]);
 
   $effect(() => localStorage.setItem('unilang.compact', compact ? '1' : '0'));
   let showHelp = $state(false);
@@ -758,17 +814,22 @@
         {#if mod.counts.untranslated + mod.counts.needs_review > 0}
           <TranslateButton modId={mod.id} label="机翻剩余" />
         {/if}
-        <button class="btn sm" aria-pressed={panel === 'working'} onclick={() => (panel = panel === 'working' ? null : 'working')} title="译文从哪个文件读写">工作副本</button>
+        <button class="btn sm" aria-pressed={panel === 'working'} onclick={() => (panel = panel === 'working' ? null : 'working')} title="我的译文从哪个文件读写；导入别的版本来对照">版本{verList.length ? ' ' + (verList.length + 1) : ''}</button>
         <button class="btn sm" aria-pressed={panel === 'deliver'} onclick={() => (panel = panel === 'deliver' ? null : 'deliver')} title="按英文文件的结构导出，交给原作者">导出给作者</button>
         <button class="btn sm" aria-pressed={panel === 'changelog'} onclick={() => (panel = panel === 'changelog' ? null : 'changelog')}>改动说明</button>
         <button class="btn sm" aria-pressed={panel === 'replace'} onclick={() => (panel = panel === 'replace' ? null : 'replace')} title="查找替换（Ctrl+H）">替换</button>
         <button class="btn sm" aria-pressed={compact} onclick={() => (compact = !compact)} title="一行一条、就地编辑（Ctrl+K）">紧凑</button>
         <button class="btn sm" onclick={() => (showHelp = true)} title="快捷键（?）" aria-label="快捷键">?</button>
       </div>
-      {#if compare && (compare.with_baseline > 0 || compare.lint > 0)}
+      {#if compare && (verList.length > 0 || compare.with_baseline > 0 || compare.lint > 0)}
         <div class="filters cmp">
-          <span class="muted small">对照自带译文：</span>
-          {#each [{ k: 'modified', l: '已修订', n: compare.modified }, { k: 'no_baseline', l: '新增', n: compare.no_baseline }, { k: 'baseline_only', l: '我这边缺', n: compare.baseline_only }] as d}
+          <span class="muted small">对照</span>
+          {#if verList.length > 1}
+            <select class="cmpsel" value={cmpRef} onchange={(e) => setCmp((e.currentTarget as HTMLSelectElement).value)} aria-label="和哪个版本对照" title="「不同」「我新增」「我缺」都是相对这个版本">
+              {#each verList as v}<option value={v.ref}>{v.name}（{v.count}）</option>{/each}
+            </select>
+          {:else}<span class="small"><i class="vdot" style="background:{verColor(cmpRef)}"></i>{cmpName}</span>{/if}
+          {#each [{ k: 'modified', l: '不同', n: compare.modified }, { k: 'no_baseline', l: '我新增', n: compare.no_baseline }, { k: 'baseline_only', l: '我缺', n: compare.baseline_only }] as d}
             {#if d.n > 0}
               <button class="chip" aria-pressed={diffFilter === d.k} onclick={() => (diffFilter = diffFilter === d.k ? null : (d.k as Diff))}>{d.l} {d.n}</button>
             {/if}
@@ -779,21 +840,14 @@
           {#if compare.last_delivery}<span class="muted small grow right">上次交稿 {when(compare.last_delivery.at)}</span>{/if}
         </div>
       {/if}
-      {#if panel === 'working' && compare}
-        <div class="panel">
-          <p class="muted small">设置后，译文从工作副本读写；mod 目录里自带的译文只作对照。文件不存在时会从自带译文复制一份。</p>
-          {#each compare.resources as r}
-            <div class="wp">
-              <span class="mono">{r.source}</span>
-              <span class="muted small path" title={r.working_path ?? r.target}>{r.working_path ? '工作副本：' + r.working_path : '未设置（用 ' + r.target + '）'}</span>
-            </div>
-            <div class="row">
-              <input class="input grow" placeholder="工作副本完整路径，例如 D:\汉化\Baroverhaul\SimplifiedChinese.xml" bind:value={workPath[r.id]} aria-label="工作副本路径" />
-              <button class="btn sm pri" disabled={!workPath[r.id]?.trim()} onclick={() => setWorking(r.id, workPath[r.id].trim().replace(/^"+|"+$/g, ''))}>设置</button>
-              {#if r.working_path}<button class="btn sm" onclick={() => setWorking(r.id, null)}>取消</button>{/if}
-            </div>
-          {/each}
-        </div>
+      {#if panel === 'working' && modId}
+        <VersionsPanel
+          {modId} {versions} {cmpRef} cols={verCols} colorOf={verColor}
+          onCompare={setCmp} onToggleCol={toggleVerCol}
+          onWorking={setWorking}
+          onUndo={(batch, label) => (lastUndo = { batch, label })}
+          onClose={() => (panel = null)}
+        />
       {:else if panel === 'deliver'}
         <div class="panel">
           <p class="muted small">以 mod 的英文文件为底稿逐条换成译文：注释、&lt;Override&gt;、顺序都和英文一致；英文里删掉的条目不会出现；没译的保留英文。</p>
@@ -850,7 +904,7 @@
           <i class="st"></i>
           {#each shown as k, n (k)}
             <span class={k === 'key' ? 'k hc' : 'cell hc'} style={fx(k)} data-col={k} title="右键选择显示哪些列">
-              {k === 'tgt' ? (baseCol ? '我的译文（修订版）' : '译文') : COL_LABEL[k]}
+              {#if k === 'base' || k.includes(':')}<i class="vdot" style="background:{verColor(k === 'base' ? cmpRef : k)}"></i>{/if}{colLabel(k)}
               {#if n < shown.length - 1}
                 <span class="rz" role="separator" aria-orientation="vertical" aria-label="拖动调整列宽" title="拖动调整列宽，双击恢复等宽" onpointerdown={(e) => startResize(e, n)} ondblclick={resetWidths}></span>
               {/if}
@@ -862,14 +916,20 @@
       {#if colMenu}
         <button class="scrim" aria-label="关闭" onclick={() => (colMenu = null)}></button>
         <div class="colmenu" role="menu" style="left:{colMenu.x}px;top:{colMenu.y}px">
-          {#each (['key', 'src', 'base', 'tgt'] as ColKey[]) as k}
+          {#each (['key', 'src', 'base', 'tgt'] as FixedCol[]) as k}
             {#if k !== 'base' || hasBase}
               {@const fixed = compact && (k === 'src' || k === 'tgt')}
-              <label class="row small" title={fixed ? '紧凑模式下这一列固定' : undefined}>
-                <input type="checkbox" checked={fixed || cols[k]} disabled={fixed} onchange={() => toggleCol(k)} />{COL_LABEL[k]}
+              <label class="row small" title={fixed ? '紧凑模式下这一列固定' : k === 'base' ? '当前对照的版本' : undefined}>
+                <input type="checkbox" checked={fixed || cols[k]} disabled={fixed} onchange={() => toggleCol(k)} />{k === 'base' ? cmpName + '（对照）' : k === 'tgt' ? '我的译文' : COL_LABEL[k]}
               </label>
             {/if}
           {/each}
+          {#if verList.length > 1}
+            <hr />
+            {#each verList.filter((v) => v.ref !== cmpRef) as v (v.ref)}
+              <label class="row small"><input type="checkbox" checked={verCols.includes(v.ref)} onchange={() => toggleVerCol(v.ref)} /><i class="vdot" style="background:{verColor(v.ref)}"></i>{v.name}</label>
+            {/each}
+          {/if}
           <button class="link small" onclick={() => { resetWidths(); colMenu = null; }}>列宽恢复等宽</button>
         </div>
       {/if}
@@ -895,8 +955,12 @@
                 {#if cols.key}<span class="k mono" style={fx('key')} title={u.key}>{u.key}</span>{/if}
                 {#if srcCol}<span class="cell" style={fx('src')}>{#if open}<SourceText text={u.source} placeholders={detail?.placeholders ?? []} terms={detail?.terms ?? []} onInsert={insert} />{:else}{u.source}{/if}</span>{/if}
                 {#if baseCol}
-                  <span class="cell base" style={fx('base')} class:none={!u.baseline} title={open ? undefined : (u.baseline ?? undefined)}>{#if open && u.baseline}{u.baseline}{#if u.baseline !== draft}<button class="link tiny adopt" title="Ctrl+1" onclick={(e) => { e.stopPropagation(); useTm(u.baseline ?? ''); }}>采用</button>{/if}{:else}{u.diff === 'same' ? '＝ 和我的一致' : (u.baseline ?? '（自带里没有）')}{/if}</span>
+                  <span class="cell base" style={fx('base')} class:none={!u.baseline} title={open ? undefined : (u.baseline ?? undefined)}>{#if open && u.baseline}{u.baseline}{#if u.baseline !== draft}<button class="link tiny adopt" title="Ctrl+1" onclick={(e) => { e.stopPropagation(); useTm(u.baseline ?? ''); }}>采用</button>{/if}{:else}{u.diff === 'same' ? '＝ 和我的一致' : (u.baseline ?? '（没有）')}{/if}</span>
                 {/if}
+                {#each verCols as vc (vc)}
+                  {@const vt = u.extra?.[vc] ?? null}
+                  <span class="cell base" style={fx(vc)} class:none={!vt} title={vt ?? undefined}>{#if !vt}（没有）{:else if vt === u.text && !open}＝{:else}{vt}{#if open && vt !== draft}<button class="link tiny adopt" onclick={(e) => { e.stopPropagation(); useTm(vt); }}>采用</button>{/if}{/if}</span>
+                {/each}
                 {#if tgtCol}
                   {#if open}
                     <!-- 紧凑模式：编辑框就在「我的译文」这一列里，和原文左右对照。 -->
@@ -1104,8 +1168,6 @@
   .pick { margin: 0 0 0 6px; flex: none; opacity: 0.35; }
   .r:hover .pick, .pick:checked { opacity: 1; }
   .pt { margin-top: 6px; }
-  .wp { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-  .wp .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cell.base { color: var(--muted); }
   .pt summary { cursor: pointer; margin-bottom: 6px; }
   .float { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); display: flex; gap: 6px; align-items: center; padding: 5px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel2); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3); font-size: 12px; z-index: 5; white-space: nowrap; }
@@ -1140,6 +1202,10 @@
   .c-base { background: var(--info-bg); color: var(--info); }
   .c-tm { background: var(--ok-bg); color: var(--ok); }
   .c-van { background: var(--warn-bg); color: var(--warn); }
+  .c-ver { background: var(--ok-bg); color: var(--ok); }
+  .vdot { display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-right: 5px; vertical-align: 1px; }
+  .cmpsel { font-size: 12px; padding: 1px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); max-width: 200px; }
+  .colmenu hr { border: 0; border-top: 1px solid var(--border); margin: 4px 0; width: 100%; }
   .qa { margin-top: 4px; font-size: 12px; }
   .qa-line { display: flex; gap: 8px; align-items: center; }
   .qa-line.error, .qa-one.error { color: var(--danger); }

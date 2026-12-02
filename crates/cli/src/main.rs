@@ -521,7 +521,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Compare { mod_id, strict } => {
             let store = open_store(cli.db)?;
-            let c = ops::layers::counts(&store, &reg, mod_id, !strict)?;
+            let c = ops::layers::counts(&store, &reg, mod_id, !strict, None)?;
             if c.with_baseline == 0 {
                 println!("这个 mod 没有自带译文，没有可对照的基线。");
             }

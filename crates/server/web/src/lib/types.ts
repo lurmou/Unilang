@@ -31,6 +31,18 @@ export interface Unit {
   id: number; resource: string; key: string; source: string; text: string | null;
   state: UnitState; locked: boolean; doubt: boolean; origin: string | null; updated_at: number | null;
   baseline: string | null; diff: Diff | null; lint: number;
+  /** 额外版本列：版本 → 译文。 */
+  extra?: Record<string, string | null>;
+}
+
+/** 参考版本。ref：base（mod 自带）/ d:last（上次交稿）/ v:<id>（导入或快照）。 */
+export interface Version {
+  ref: string; name: string; kind: 'upstream' | 'delivery' | 'import' | 'snapshot';
+  count: number; differs: number; source_path: string | null; at: number | null; stale: boolean;
+}
+export interface Versions {
+  items: Version[];
+  mine: { count: number; reviewed: number; resources: { id: number; source: string; target: string; working_path: string | null }[] };
 }
 
 export type Diff = 'same' | 'modified' | 'no_baseline' | 'baseline_only';
@@ -51,6 +63,7 @@ export interface UnitDetail {
   qa: Finding[];
   source_change: { old: string; new: string } | null;
   siblings: { id: number; mod_id: number; mod: string; key: string; text: string | null; locked: boolean }[];
+  versions: { ref: string; name: string; text: string }[];
   placeholders: string[];
 }
 
