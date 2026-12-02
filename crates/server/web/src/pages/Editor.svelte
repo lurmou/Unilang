@@ -315,8 +315,18 @@
   // 第三列：mod 自带译文。有自带译文的 mod 默认显示；紧凑模式里不显示（编辑框占地方）。
   let listInnerW = $state(0);
   let listOuterW = $state(0);
-  let showBase = $state(localStorage.getItem('unilang.basecol') !== '0');
-  $effect(() => localStorage.setItem('unilang.basecol', showBase ? '1' : '0'));
+  // 列表显示哪些列（记在浏览器里）。紧凑模式下原文总是显示、自带译文不显示。
+  type ColKey = 'key' | 'src' | 'base' | 'tgt';
+  const COL_LABEL: Record<ColKey, string> = { key: 'key', src: '原文', base: 'mod 自带译文', tgt: '我的译文' };
+  let cols = $state<Record<ColKey, boolean>>({ key: true, src: true, base: true, tgt: true, ...JSON.parse(localStorage.getItem('unilang.cols') || '{}') });
+  $effect(() => localStorage.setItem('unilang.cols', JSON.stringify(cols)));
+  let colMenu = $state(false);
+  function toggleCol(k: ColKey) {
+    const next = { ...cols, [k]: !cols[k] };
+    // 至少留一列文字。
+    if (!next.src && !next.tgt && !(next.base && hasBase)) return;
+    cols = next;
+  }
   const hasBase = $derived(!!compare && compare.with_baseline > 0);
   async function ptImport() {
     busy = true;
@@ -543,7 +553,9 @@
 
   // ── 紧凑模式、快捷键面板 ──
   let compact = $state(localStorage.getItem('unilang.compact') === '1');
-  const baseCol = $derived(hasBase && showBase && !compact);
+  const baseCol = $derived(hasBase && cols.base && !compact);
+  const srcCol = $derived(cols.src || compact);
+  const tgtCol = $derived(cols.tgt || (!srcCol && !baseCol));
   $effect(() => localStorage.setItem('unilang.compact', compact ? '1' : '0'));
   let showHelp = $state(false);
   let searchEl = $state<HTMLInputElement | null>(null);
@@ -656,7 +668,7 @@
   {#if !modId || !mod}
     <div class="empty grow">{app.overview ? '在左边选一个 mod 开始审校。' : '加载中…'}</div>
   {:else}
-    <section class="list">
+    <section class="list" class:nokey={!cols.key}>
       <div class="filters">
         {#each filters as f}
           {#if f.key === 'all' || f.count > 0}
@@ -677,6 +689,22 @@
         <button class="btn sm" aria-pressed={panel === 'deliver'} onclick={() => (panel = panel === 'deliver' ? null : 'deliver')} title="按英文文件的结构导出，交给原作者">导出给作者</button>
         <button class="btn sm" aria-pressed={panel === 'changelog'} onclick={() => (panel = panel === 'changelog' ? null : 'changelog')}>改动说明</button>
         <button class="btn sm" aria-pressed={panel === 'replace'} onclick={() => (panel = panel === 'replace' ? null : 'replace')} title="查找替换（Ctrl+H）">替换</button>
+        <span class="colwrap">
+          <button class="btn sm" aria-expanded={colMenu} onclick={() => (colMenu = !colMenu)} title="选择列表显示哪些列">列 ▾</button>
+          {#if colMenu}
+            <button class="scrim" aria-label="关闭" onclick={() => (colMenu = false)}></button>
+            <div class="colmenu" role="menu">
+              {#each (['key', 'src', 'base', 'tgt'] as ColKey[]) as k}
+                {#if k !== 'base' || hasBase}
+                  <label class="row small" title={compact && (k === 'src' || k === 'base') ? '紧凑模式下这一列固定' : undefined}>
+                    <input type="checkbox" checked={cols[k]} disabled={compact && (k === 'src' || k === 'base')} onchange={() => toggleCol(k)} />{COL_LABEL[k]}
+                  </label>
+                {/if}
+              {/each}
+              <span class="muted small">悬停单元格看全文</span>
+            </div>
+          {/if}
+        </span>
         <button class="btn sm" aria-pressed={compact} onclick={() => (compact = !compact)} title="一行一条、就地编辑（Ctrl+K）">紧凑</button>
         <button class="btn sm" onclick={() => (showHelp = true)} title="快捷键（?）" aria-label="快捷键">?</button>
       </div>
@@ -691,7 +719,6 @@
           <span class="muted small">一致 {compare.same}</span>
           {#if compare.lint > 0}<button class="chip warn" aria-pressed={lintOnly} onclick={() => (lintOnly = !lintOnly)}>有告警 {compare.lint}</button>{/if}
           <label class="row small"><input type="checkbox" checked={!strict} onchange={(e) => (strict = !(e.currentTarget as HTMLInputElement).checked)} /> 忽略标点和空白差异</label>
-          {#if hasBase}<button class="chip" aria-pressed={showBase} onclick={() => (showBase = !showBase)} title="列表里多一列显示 mod 自带译文（紧凑模式下不显示）">自带译文列</button>{/if}
           {#if compare.last_delivery}<span class="muted small grow right">上次交稿 {when(compare.last_delivery.at)}</span>{/if}
         </div>
       {/if}
@@ -763,9 +790,10 @@
         <div class="line">
           <input class="pick" type="checkbox" tabindex="-1" aria-hidden="true" style="visibility:hidden" />
           <i class="st"></i>
-          <span class="k">key</span><span class="grow cell">原文</span>
+          {#if cols.key}<span class="k">key</span>{/if}
+          {#if srcCol}<span class="grow cell">原文</span>{/if}
           {#if baseCol}<span class="grow cell">mod 自带译文</span>{/if}
-          <span class="grow cell">{baseCol ? '我的译文（修订版）' : '译文'}</span>
+          {#if tgtCol}<span class="grow cell">{baseCol ? '我的译文（修订版）' : '译文'}</span>{/if}
           <span class="flags">{total} 条</span>
         </div>
       </div>
@@ -788,12 +816,12 @@
               <div class="line">
                 <input class="pick" type="checkbox" checked={sel.has(u.id)} aria-label="选中" onclick={(e) => { e.stopPropagation(); toggleSel(i, e.shiftKey); }} />
                 <i class="st" style="background:{COLOR[u.state]}" title={UNIT_STATE[u.state]}></i>
-                <span class="k mono">{u.key}</span>
-                <span class="grow cell">{#if open}<SourceText text={u.source} placeholders={detail?.placeholders ?? []} terms={detail?.terms ?? []} onInsert={insert} />{:else}{u.source}{/if}</span>
+                {#if cols.key}<span class="k mono" title={u.key}>{u.key}</span>{/if}
+                {#if srcCol}<span class="grow cell">{#if open}<SourceText text={u.source} placeholders={detail?.placeholders ?? []} terms={detail?.terms ?? []} onInsert={insert} />{:else}{u.source}{/if}</span>{/if}
                 {#if baseCol}
-                  <span class="grow cell base" class:none={!u.baseline}>{open ? '' : u.diff === 'same' ? '＝ 和我的一致' : (u.baseline ?? '（自带里没有）')}</span>
+                  <span class="grow cell base" class:none={!u.baseline} title={u.baseline ?? undefined}>{open ? '' : u.diff === 'same' ? '＝ 和我的一致' : (u.baseline ?? '（自带里没有）')}</span>
                 {/if}
-                <span class="grow cell" class:none={!u.text}>{open ? '' : (u.text ?? '（未翻译）')}</span>
+                {#if tgtCol}<span class="grow cell" class:none={!u.text} title={open ? undefined : (u.text ?? undefined)}>{open ? '' : (u.text ?? '（未翻译）')}</span>{/if}
                 <span class="flags">
                   {#if u.diff === 'modified'}<span class="flag mod" title="和自带译文不同">改</span>{:else if u.diff === 'no_baseline'}<span class="flag new" title="自带译文里没有">新</span>{:else if u.diff === 'baseline_only'}<span class="flag" title="自带译文有，我这边没有">缺</span>{/if}
                   {#if u.lint}<span class="flag" title="有告警">!</span>{/if}
@@ -1008,6 +1036,11 @@
   .line { height: var(--row-h); display: flex; gap: 10px; align-items: center; padding-right: 10px; flex: none; }
   .r.open { height: calc(var(--row-h) + 128px); cursor: default; background: var(--accent-bg); }
   .r.open .line .cell:first-of-type { white-space: normal; }
+  .colwrap { position: relative; }
+  .colmenu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 20; display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; min-width: 150px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--text); box-shadow: 0 8px 24px rgba(0, 0, 0, .25); }
+  .colmenu label { cursor: pointer; white-space: nowrap; }
+  .scrim { position: fixed; inset: 0; background: transparent; border: 0; z-index: 19; cursor: default; }
+  .list.nokey .inline { padding-left: 14px; }
   .inline { padding: 0 10px 8px calc(24% + 14px); display: flex; flex-direction: column; gap: 4px; }
   .inline textarea { min-height: 64px; height: 64px; resize: none; }
   .strip { display: flex; gap: 6px; align-items: center; overflow: hidden; white-space: nowrap; }
