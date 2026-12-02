@@ -236,7 +236,31 @@ CREATE TABLE qa_ignore (
     PRIMARY KEY (unit_id, kind)
 ) STRICT;
 "#,
+    r#"
+-- 批量操作与查找替换的撤销记录：改之前的译文与状态。
+CREATE TABLE undo_batch (
+    id     INTEGER PRIMARY KEY,
+    mod_id INTEGER NOT NULL REFERENCES mod(id) ON DELETE CASCADE,
+    at     INTEGER NOT NULL,
+    label  TEXT NOT NULL,
+    undone INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE TABLE undo_unit (
+    batch_id INTEGER NOT NULL REFERENCES undo_batch(id) ON DELETE CASCADE,
+    unit_id  INTEGER NOT NULL,
+    lang     TEXT NOT NULL,
+    text     TEXT,
+    state    TEXT NOT NULL,
+    origin   TEXT,
+    locked   INTEGER NOT NULL,
+    doubt    INTEGER NOT NULL,
+    PRIMARY KEY (batch_id, unit_id)
+) STRICT;
+"#,
 ];
+
+mod undo;
+pub use undo::UndoBatch;
 
 mod layers;
 pub use layers::{Delivery, DeliveryUnit, Sibling};

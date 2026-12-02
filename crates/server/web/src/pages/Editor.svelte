@@ -26,7 +26,7 @@
   let lintOnly = $state(false);
   let strict = $state(false);
   let compare = $state<Compare | null>(null);
-  let panel = $state<null | 'working' | 'deliver' | 'changelog'>(null);
+  let panel = $state<null | 'working' | 'deliver' | 'changelog' | 'replace'>(null);
   $effect(() => {
     const id = modId;
     void app.version;
@@ -388,6 +388,134 @@
     toast(dir > 0 ? '后面已加载的条目里没有问题条目了' : '前面没有问题条目了');
   }
 
+  // ── 多选与批量操作 ──
+  let sel = $state(new Set<number>());
+  let anchor = -1;
+  $effect(() => {
+    void modId;
+    void filter;
+    void debounced;
+    void diffFilter;
+    void lintOnly;
+    sel = new Set();
+  });
+  function toggleSel(i: number, shift: boolean) {
+    const next = new Set(sel);
+    if (shift && anchor >= 0) {
+      const [a, b] = anchor < i ? [anchor, i] : [i, anchor];
+      for (let k = a; k <= b; k++) if (items[k]) next.add(items[k].id);
+    } else {
+      const id = items[i].id;
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      anchor = i;
+    }
+    sel = next;
+  }
+  /** 当前筛选条件（批量操作和替换用，和列表同一套语义）。 */
+  function queryObj() {
+    return {
+      state: filter === 'all' || filter === 'doubt' ? ACTIVE.join(',') : filter,
+      doubt: filter === 'doubt',
+      q: debounced.trim() || null,
+      diff: diffFilter,
+      lint: lintOnly,
+      strict,
+    };
+  }
+  async function selectAll() {
+    try {
+      const r = await api.get<{ ids: number[] }>(`/api/mods/${modId}/unit-ids?${params(0)}`);
+      sel = new Set(r.ids);
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  }
+  let lastUndo = $state<{ batch: number; label: string } | null>(null);
+  let busy = $state(false);
+  async function bulk(action: string, label: string) {
+    if (!sel.size || busy) return;
+    busy = true;
+    try {
+      const r = await api.post<{ done: number; skipped: number; batch: number | null }>(`/api/mods/${modId}/bulk`, { action, ids: [...sel] });
+      toast(`${label}：${r.done} 条${r.skipped ? `，跳过 ${r.skipped} 条` : ''}`);
+      if (r.batch) lastUndo = { batch: r.batch, label: `${label} ${r.done} 条` };
+      sel = new Set();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      busy = false;
+    }
+  }
+  function bulkTranslate() {
+    if (!sel.size) return;
+    submit({ kind: 'translate', mod_id: modId, only: [...sel] });
+    sel = new Set();
+  }
+  async function undoLast() {
+    if (!lastUndo) return;
+    try {
+      const r = await api.post<{ restored: number }>(`/api/undo/${lastUndo.batch}`);
+      toast(`已撤销 ${r.restored} 条`);
+      lastUndo = null;
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  }
+
+  // ── 查找替换 ──
+  let rFind = $state('');
+  let rWith = $state('');
+  let rRegex = $state(false);
+  let rCase = $state(false);
+  let rScope = $state(true);
+  type Hit = { id: number; key: string; old: string; new: string; locked: boolean };
+  let rHits = $state<Hit[]>([]);
+  let rTotal = $state(0);
+  let rPick = $state(new Set<number>());
+  let rErr = $state('');
+  async function replacePreview() {
+    rErr = '';
+    try {
+      const body = { find: rFind, replace: rWith, regex: rRegex, ignore_case: rCase, query: rScope ? queryObj() : { state: ACTIVE.join(',') } };
+      const r = await api.post<{ total: number; items: Hit[] }>(`/api/mods/${modId}/replace/preview`, body);
+      rHits = r.items;
+      rTotal = r.total;
+      rPick = new Set(r.items.filter((h) => !h.locked).map((h) => h.id));
+    } catch (e) {
+      rErr = (e as Error).message;
+      rHits = [];
+    }
+  }
+  async function replaceApply() {
+    if (!rPick.size) return;
+    try {
+      const r = await api.post<{ done: number; batch: number | null }>(`/api/mods/${modId}/replace/apply`, { find: rFind, replace: rWith, regex: rRegex, ignore_case: rCase, ids: [...rPick] });
+      toast(`已替换 ${r.done} 条`);
+      if (r.batch) lastUndo = { batch: r.batch, label: `替换 ${r.done} 条` };
+      rHits = [];
+      panel = null;
+    } catch (e) {
+      rErr = (e as Error).message;
+    }
+  }
+
+  // ── 保存的筛选（视图），存在本机 ──
+  type View = { name: string; filter: FilterKey; diff: Diff | null; lint: boolean; q: string };
+  let views = $state<View[]>(JSON.parse(localStorage.getItem('unilang.views') || '[]'));
+  $effect(() => localStorage.setItem('unilang.views', JSON.stringify(views)));
+  function saveView() {
+    const name = prompt('给这个筛选起个名字', '');
+    if (!name?.trim()) return;
+    views = [...views.filter((v) => v.name !== name.trim()), { name: name.trim(), filter, diff: diffFilter, lint: lintOnly, q: query }];
+  }
+  function useView(v: View) {
+    filter = v.filter;
+    diffFilter = v.diff;
+    lintOnly = v.lint;
+    query = v.q;
+  }
+
   // ── 紧凑模式、快捷键面板 ──
   let compact = $state(localStorage.getItem('unilang.compact') === '1');
   $effect(() => localStorage.setItem('unilang.compact', compact ? '1' : '0'));
@@ -417,6 +545,20 @@
     if (ctrl && e.key.toLowerCase() === 'f') {
       e.preventDefault();
       searchEl?.focus();
+      return;
+    }
+    if (ctrl && e.key.toLowerCase() === 'h') {
+      e.preventDefault();
+      panel = panel === 'replace' ? null : 'replace';
+      return;
+    }
+    if (ctrl && e.key.toLowerCase() === 'a' && !inText) {
+      e.preventDefault();
+      selectAll();
+      return;
+    }
+    if (e.key === 'Escape' && !inText && sel.size) {
+      sel = new Set();
       return;
     }
     if (!unit) return;
@@ -496,6 +638,11 @@
           {/if}
         {/each}
         <input class="input search" bind:this={searchEl} bind:value={query} placeholder="搜原文 / 译文 / key" aria-label="搜索条目" />
+        {#each views as v}
+          <span class="chip view"><button class="link plain" onclick={() => useView(v)} title="套用这个筛选">★ {v.name}</button><button class="link plain x" onclick={() => (views = views.filter((x) => x !== v))} title="删除" aria-label="删除视图">×</button></span>
+        {/each}
+        <button class="link small" onclick={saveView} title="把当前筛选存成视图">＋视图</button>
+        {#if lastUndo}<button class="link small" onclick={undoLast} title="撤销上一次批量修改">撤销：{lastUndo.label}</button>{/if}
         <span class="grow"></span>
         {#if mod.counts.untranslated + mod.counts.needs_review > 0}
           <button class="btn sm" onclick={() => submit({ kind: 'translate', mod_id: mod.id })}>机翻剩余</button>
@@ -503,6 +650,7 @@
         <button class="btn sm" aria-pressed={panel === 'working'} onclick={() => (panel = panel === 'working' ? null : 'working')} title="译文从哪个文件读写">工作副本</button>
         <button class="btn sm" aria-pressed={panel === 'deliver'} onclick={() => (panel = panel === 'deliver' ? null : 'deliver')} title="按英文文件的结构导出，交给原作者">导出给作者</button>
         <button class="btn sm" aria-pressed={panel === 'changelog'} onclick={() => (panel = panel === 'changelog' ? null : 'changelog')}>改动说明</button>
+        <button class="btn sm" aria-pressed={panel === 'replace'} onclick={() => (panel = panel === 'replace' ? null : 'replace')} title="查找替换（Ctrl+H）">替换</button>
         <button class="btn sm" aria-pressed={compact} onclick={() => (compact = !compact)} title="一行一条、就地编辑（Ctrl+K）">紧凑</button>
         <button class="btn sm" onclick={() => (showHelp = true)} title="快捷键（?）" aria-label="快捷键">?</button>
       </div>
@@ -553,6 +701,27 @@
           </div>
           {#if clErr}<div class="error small">{clErr}</div>{:else}<textarea class="input cl" readonly value={clText || '生成中…'}></textarea>{/if}
         </div>
+      {:else if panel === 'replace'}
+        <div class="panel">
+          <form class="row wrap" onsubmit={(e) => { e.preventDefault(); replacePreview(); }}>
+            <input class="input" style="width:180px" bind:value={rFind} placeholder="查找（只找译文）" aria-label="查找" />
+            <span class="muted">→</span>
+            <input class="input" style="width:180px" bind:value={rWith} placeholder="替换为" aria-label="替换为" />
+            <label class="row small"><input type="checkbox" bind:checked={rRegex} /> 正则</label>
+            <label class="row small"><input type="checkbox" bind:checked={rCase} /> 不分大小写</label>
+            <label class="row small"><input type="checkbox" bind:checked={rScope} /> 只在当前筛选里</label>
+            <button class="btn sm" type="submit" disabled={!rFind}>预览</button>
+            {#if rHits.length}<span class="muted small">命中 {rTotal} 条{rTotal > rHits.length ? `（显示前 ${rHits.length}）` : ''}</span><button class="btn sm pri" type="button" disabled={!rPick.size} onclick={replaceApply}>替换 {rPick.size} 条</button>{/if}
+          </form>
+          {#if rErr}<div class="error small">{rErr}</div>{/if}
+          {#if rHits.length}
+            <div class="hits">
+              {#each rHits as h (h.id)}
+                <label class="hit small"><input type="checkbox" checked={rPick.has(h.id)} onchange={(e) => { const s = new Set(rPick); if ((e.currentTarget as HTMLInputElement).checked) s.add(h.id); else s.delete(h.id); rPick = s; }} /><span class="mono muted k">{h.key}</span><span class="grow"><WordDiff old={h.old} now={h.new} /></span>{#if h.locked}<span class="muted" title="人工改过，默认不勾">已锁定</span>{/if}</label>
+              {/each}
+            </div>
+          {/if}
+        </div>
       {/if}
       <div class="head row muted small"><span class="k">key</span><span class="grow">原文</span><span class="grow">译文</span><span>{total} 条</span></div>
       <div class="rows" bind:this={listEl} bind:clientHeight={viewH} onscroll={onScroll} role="listbox" aria-label="条目" tabindex="-1">
@@ -572,6 +741,7 @@
               title={open ? undefined : u.source}
             >
               <div class="line">
+                <input class="pick" type="checkbox" checked={sel.has(u.id)} aria-label="选中" onclick={(e) => { e.stopPropagation(); toggleSel(i, e.shiftKey); }} />
                 <i class="st" style="background:{COLOR[u.state]}" title={UNIT_STATE[u.state]}></i>
                 <span class="k mono">{u.key}</span>
                 <span class="grow cell">{#if open}<SourceText text={u.source} placeholders={detail?.placeholders ?? []} terms={detail?.terms ?? []} onInsert={insert} />{:else}{u.source}{/if}</span>
@@ -597,6 +767,18 @@
         </div>
         {#if !loading && items.length === 0}<div class="empty">没有符合条件的条目。</div>{/if}
       </div>
+      {#if sel.size}
+        <div class="float" role="toolbar" aria-label="批量操作">
+          <b>已选 {sel.size} 条</b>
+          {#if sel.size < total}<button class="link small" onclick={selectAll} title="Ctrl+A">全选当前筛选 {total}</button>{/if}
+          <button class="btn sm" disabled={busy} onclick={() => bulk('review', '校对通过')}>校对通过</button>
+          {#if compare && compare.with_baseline > 0}<button class="btn sm" disabled={busy} onclick={() => bulk('adopt_baseline', '采用自带版')}>采用自带版</button>{/if}
+          <button class="btn sm" onclick={bulkTranslate} title="只翻其中未翻译、需复核的">机翻</button>
+          <button class="btn sm" disabled={busy} onclick={() => bulk('doubt', '标疑问')}>标疑问</button>
+          <button class="btn sm" disabled={busy} onclick={() => bulk('undoubt', '取消疑问')}>取消疑问</button>
+          <button class="link small" onclick={() => (sel = new Set())} title="Esc">取消选择</button>
+        </div>
+      {/if}
     </section>
 
     {#if !compact}
@@ -666,7 +848,7 @@
           <div class="box">
             <h4>历史</h4>
             {#each detail.history as h}
-              <div class="small"><span class="muted">{when(h.at)}</span> {HIST[h.kind] ?? h.kind} <span class="muted">· {h.actor}</span>{#if h.new && h.kind !== 'unit_added'}<div class="muted hist">{h.new}</div>{/if}</div>
+              <div class="small"><span class="muted">{when(h.at)}</span> {HIST[h.kind] ?? h.kind} <span class="muted">· {h.actor}</span>{#if h.new && !['unit_added', 'source_changed', 'source_removed', 'source_restored'].includes(h.kind)}<div class="muted hist">{h.new}{#if h.new !== draft} <button class="link" onclick={() => { draft = h.new ?? ''; textEl?.focus(); }} title="把这一版放进输入框，确认后再保存">用这版</button>{/if}</div>{/if}</div>
             {/each}
           </div>
         {/if}
@@ -754,6 +936,16 @@
   .st-obsolete { background: var(--panel2); color: var(--muted); }
   a { color: var(--accent); }
   .ed.compact { grid-template-columns: 240px minmax(0, 1fr); }
+  .list { position: relative; }
+  .pick { margin: 0 0 0 6px; flex: none; opacity: 0.35; }
+  .r:hover .pick, .pick:checked { opacity: 1; }
+  .float { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); display: flex; gap: 6px; align-items: center; padding: 5px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel2); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3); font-size: 12px; z-index: 5; white-space: nowrap; }
+  .chip.view { border-style: dashed; display: inline-flex; gap: 4px; align-items: center; }
+  .link.plain { text-decoration: none; color: inherit; }
+  .link.x { opacity: 0.5; }
+  .hits { max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); }
+  .hit { display: flex; gap: 8px; align-items: center; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+  .hit .k { width: 30%; }
   .r { flex-direction: column; align-items: stretch; padding: 0; }
   .line { height: var(--row-h); display: flex; gap: 10px; align-items: center; padding-right: 10px; flex: none; }
   .r.open { height: calc(var(--row-h) + 128px); cursor: default; background: var(--accent-bg); }

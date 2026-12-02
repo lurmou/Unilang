@@ -14,6 +14,7 @@ use unilang_profiles::{Discovered, Profile, Rule};
 use unilang_qa::{Finding, Options as QaOptions};
 use unilang_store::{EventRec, Store, StoreError};
 
+pub mod bulk;
 pub mod deliver;
 pub mod edit;
 pub mod env;
