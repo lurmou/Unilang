@@ -660,6 +660,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 limit,
                 dry_run,
                 only: None,
+                context: Default::default(),
             };
             return run_translate(
                 &mut store,

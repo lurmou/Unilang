@@ -180,6 +180,7 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/games/{id}/mods", get(game_mods))
         .route("/api/engines", get(engines))
         .route("/api/advice", get(advice))
+        .route("/api/mods/{id}/translate/estimate", post(translate_estimate))
         .route("/api/settings", get(settings_get).put(settings_put))
         .route_layer(middleware::from_fn_with_state(st, guard))
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "没有这个接口".into()) })
@@ -1023,6 +1024,63 @@ async fn engines(State(st): S) -> R<Value> {
             }));
         }
         Ok(json!({ "configured": true, "path": path.display().to_string(), "month": month, "items": items }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct EstimateBody {
+    #[serde(default)]
+    only: Option<Vec<i64>>,
+    #[serde(default)]
+    mt: Option<Vec<String>>,
+    #[serde(default)]
+    llm: Option<String>,
+    #[serde(default)]
+    no_llm: bool,
+    #[serde(default)]
+    no_mt: bool,
+}
+
+/// 机翻前的预估：多少条、多少字符、会用哪些引擎、各自本月还剩多少。不调用引擎。
+async fn translate_estimate(
+    State(st): S,
+    Path(id): Path<i64>,
+    Json(b): Json<EstimateBody>,
+) -> R<Value> {
+    let path = st.engines_path.clone();
+    let v = db(&st, move |s, app| {
+        let m = s.get_mod(id)?.ok_or_else(|| not_found("mod"))?;
+        let opts = unilang_ops::translate::Options {
+            dry_run: true,
+            only: b.only.map(|v| v.into_iter().collect()),
+            ..Default::default()
+        };
+        let profile = app.reg.get(&m.game_id).map_err(anyhow::Error::from)?;
+        let r = unilang_ops::translate::translate(s, profile, id, &[], None, &opts)?;
+        let month = unilang_mt::engines::utc_month_now();
+        let mut engines = Vec::new();
+        let mut notes = Vec::new();
+        if path.exists() {
+            let cfg = unilang_ops::env::load_engines(&path)?;
+            let pick = unilang_ops::env::Pick { mt: b.mt, llm: b.llm, no_llm: b.no_llm, no_mt: b.no_mt };
+            match unilang_ops::env::select_engines(&cfg, &pick) {
+                Ok((mt, llm, n)) => {
+                    notes = n;
+                    let ids = mt.iter().map(|e| (e.config.id.clone(), e.config.monthly_chars, false))
+                        .chain(llm.iter().map(|e| (e.config.id.clone(), e.config.monthly_chars, true)));
+                    for (eid, limit, is_llm) in ids {
+                        let u = s.usage(&eid, &month)?;
+                        engines.push(json!({ "id": eid, "llm": is_llm, "used": u.chars, "limit": limit, "exhausted": u.exhausted }));
+                    }
+                }
+                Err(e) => notes.push(format!("{e:#}")),
+            }
+        } else {
+            notes.push("还没有引擎配置".into());
+        }
+        Ok(json!({ "units": r.considered, "chars": r.chars, "engines": engines, "notes": notes }))
     })
     .await?;
     Ok(Json(v))

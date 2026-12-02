@@ -13,7 +13,7 @@ use crate::engine::{Batch, Engine, EngineError, EngineKind, classify};
 use crate::mask::MaskStyle;
 
 /// 提示词版本：改提示词时加一，让旧缓存失效。
-pub const PROMPT_VERSION: u32 = 1;
+pub const PROMPT_VERSION: u32 = 2;
 
 /// 一条精修 / 翻译任务。文本里的占位符已遮罩成 `⟦n⟧`。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -29,6 +29,9 @@ pub struct Item {
     /// 这条文本的 key，常能提示用途（如 `entityname.*` 是物品名）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// 同一文件里前后相邻的条目（只作参考，不翻译）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub nearby: Vec<String>,
 }
 
 /// 整批共享的上下文。
@@ -118,7 +121,8 @@ impl OpenAiCompat {
              3. 有 candidates 时它们是机器译文，请修正错误、统一术语、让表达自然；没有时直接翻译。\n\
              4. 有 problem 时说明上一次的译文没通过检查，必须修正这个问题。\n\
              5. 界面短语简洁；物品名、技能名用名词短语，不加句号；保留原文的换行与首尾空格。\n\
-             6. 只输出 JSON：{{\"translations\":[{{\"id\":\"...\",\"text\":\"...\"}}]}}，每个输入 id 恰好一条，不要解释。",
+             6. nearby 是同一文件里相邻的条目（可能带已有译文），只用来理解上下文、保持一致，不要翻译它们。\n\
+             7. 只输出 JSON：{{\"translations\":[{{\"id\":\"...\",\"text\":\"...\"}}]}}，每个输入 id 恰好一条，不要解释。",
             lang_name(source_lang),
             lang_name(target_lang)
         );

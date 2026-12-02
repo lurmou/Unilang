@@ -339,6 +339,10 @@ fn llm_refines_with_terms_and_retries_problems() {
             .contains("能源核心"),
         "机翻的术语问题一并告诉模型"
     );
+    // 相邻条目：第一条只有后一条，第二条前后都有。
+    assert_eq!(first["items"][0]["nearby"].as_array().unwrap().len(), 1);
+    assert_eq!(first["items"][0]["nearby"][0], "Hello [name]");
+    assert_eq!(first["items"][1]["nearby"].as_array().unwrap().len(), 2);
     let second: Value =
         serde_json::from_str(reqs[1]["messages"][1]["content"].as_str().unwrap()).unwrap();
     let retried = second["items"].as_array().unwrap();

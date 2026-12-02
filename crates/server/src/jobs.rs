@@ -42,6 +42,13 @@ pub enum JobKind {
         /// 只翻这些条目（界面里勾选的）。
         #[serde(default)]
         only: Option<Vec<i64>>,
+        /// 大模型上下文开关（默认全开）。
+        #[serde(default)]
+        no_terms: bool,
+        #[serde(default)]
+        no_examples: bool,
+        #[serde(default)]
+        no_neighbors: bool,
     },
     Export {
         mod_id: i64,
@@ -393,6 +400,9 @@ fn run(
             no_llm,
             no_mt,
             only,
+            no_terms,
+            no_examples,
+            no_neighbors,
         } => {
             let m = store
                 .get_mod(*mod_id)?
@@ -407,6 +417,11 @@ fn run(
             let opts = ops::translate::Options {
                 limit: *limit,
                 only: only.as_ref().map(|v| v.iter().copied().collect()),
+                context: ops::translate::ContextOpts {
+                    terms: !*no_terms,
+                    examples: !*no_examples,
+                    neighbors: !*no_neighbors,
+                },
                 ..Default::default()
             };
             let r = ops::translate::translate(
