@@ -119,6 +119,18 @@ impl Store {
         })
     }
 
+    /// 一个 mod 里标了「有疑问」的有效条目数。
+    pub fn doubt_count(&self, mod_id: i64) -> Result<u64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM unit u JOIN resource r ON r.id = u.resource_id
+             JOIN translation t ON t.unit_id = u.id AND t.lang = r.target_lang
+             WHERE r.mod_id = ?1 AND u.obsolete = 0 AND t.doubt = 1",
+            [mod_id],
+            |r| r.get(0),
+        )?;
+        Ok(n as u64)
+    }
+
     /// 单条详情；返回 (mod id, 目标语言, 视图)。
     pub fn unit_view(&self, unit_id: i64) -> Result<Option<(i64, String, UnitView)>> {
         let sql = format!(

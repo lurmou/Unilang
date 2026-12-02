@@ -158,6 +158,7 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/units/{id}/review", post(unit_review))
         .route("/api/units/{id}/finalize", post(unit_finalize))
         .route("/api/units/{id}/doubt", post(unit_doubt))
+        .route("/api/units/{id}/check", post(unit_check))
         .route("/api/terms", get(terms_list).post(terms_put))
         .route("/api/terms/{id}", axum::routing::delete(terms_delete))
         .route("/api/terms/{id}/approve", post(terms_approve))
@@ -192,6 +193,7 @@ struct ModRowDto {
     counts: StateCounts,
     status: ModStatus,
     percent: f64,
+    doubt: u64,
     workshop_id: Option<u64>,
     title: Option<String>,
     remote_time_updated: Option<i64>,
@@ -213,6 +215,7 @@ fn mod_rows(store: &Store) -> Result<Vec<ModRowDto>, ApiError> {
             percent: (with_text * 1000.0 / active).round() / 10.0,
             counts: m.counts,
             status: m.status,
+            doubt: store.doubt_count(m.id)?,
             workshop_id: src.as_ref().and_then(|s| s.workshop_id),
             title: src.as_ref().and_then(|s| s.title.clone()),
             remote_time_updated: src.as_ref().and_then(|s| s.remote_time_updated),
@@ -411,6 +414,16 @@ async fn unit_edit(State(st): S, Path(id): Path<i64>, Json(b): Json<EditBody>) -
     })
     .await?;
     st.runner.notify_changed(mod_id);
+    Ok(Json(v))
+}
+
+/// 只检查不保存（编辑框里边打字边提示）。
+async fn unit_check(State(st): S, Path(id): Path<i64>, Json(b): Json<EditBody>) -> R<Value> {
+    let v = db(&st, move |s, app| {
+        let f = unilang_ops::edit::preview(s, &app.reg, id, &b.text)?;
+        Ok(json!({ "qa": findings_json(&f) }))
+    })
+    .await?;
     Ok(Json(v))
 }
 

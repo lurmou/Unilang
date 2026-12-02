@@ -295,3 +295,50 @@ async fn failed_job_reports_error_and_events_stream() {
         .await;
     assert_eq!(code, 400);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serves_embedded_ui_with_security_headers() {
+    let t = start().await;
+    let page = t.http.get(format!("{}/", t.base)).send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    assert_eq!(page.headers()["cache-control"], "no-store");
+    assert!(
+        page.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'")
+    );
+    let html = page.text().await.unwrap();
+    let js = html
+        .split("src=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(js.starts_with("/assets/") && js.ends_with(".js"), "{js}");
+    let r = t.http.get(format!("{}{js}", t.base)).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(
+        r.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("javascript")
+    );
+    assert!(
+        r.headers()["cache-control"]
+            .to_str()
+            .unwrap()
+            .contains("immutable")
+    );
+    assert_eq!(
+        t.http
+            .get(format!("{}/assets/nope.js", t.base))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+}
