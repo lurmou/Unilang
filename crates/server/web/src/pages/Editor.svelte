@@ -312,6 +312,12 @@
   let dRecord = $state(true);
   let dNote = $state('');
   let ptPath = $state('');
+  // 第三列：mod 自带译文。有自带译文的 mod 默认显示；紧凑模式里不显示（编辑框占地方）。
+  let listInnerW = $state(0);
+  let listOuterW = $state(0);
+  let showBase = $state(localStorage.getItem('unilang.basecol') !== '0');
+  $effect(() => localStorage.setItem('unilang.basecol', showBase ? '1' : '0'));
+  const hasBase = $derived(!!compare && compare.with_baseline > 0);
   async function ptImport() {
     busy = true;
     try {
@@ -537,6 +543,7 @@
 
   // ── 紧凑模式、快捷键面板 ──
   let compact = $state(localStorage.getItem('unilang.compact') === '1');
+  const baseCol = $derived(hasBase && showBase && !compact);
   $effect(() => localStorage.setItem('unilang.compact', compact ? '1' : '0'));
   let showHelp = $state(false);
   let searchEl = $state<HTMLInputElement | null>(null);
@@ -684,6 +691,7 @@
           <span class="muted small">一致 {compare.same}</span>
           {#if compare.lint > 0}<button class="chip warn" aria-pressed={lintOnly} onclick={() => (lintOnly = !lintOnly)}>有告警 {compare.lint}</button>{/if}
           <label class="row small"><input type="checkbox" checked={!strict} onchange={(e) => (strict = !(e.currentTarget as HTMLInputElement).checked)} /> 忽略标点和空白差异</label>
+          {#if hasBase}<button class="chip" aria-pressed={showBase} onclick={() => (showBase = !showBase)} title="列表里多一列显示 mod 自带译文（紧凑模式下不显示）">自带译文列</button>{/if}
           {#if compare.last_delivery}<span class="muted small grow right">上次交稿 {when(compare.last_delivery.at)}</span>{/if}
         </div>
       {/if}
@@ -691,9 +699,9 @@
         <div class="panel">
           <p class="muted small">设置后，译文从工作副本读写；mod 目录里自带的译文只作对照。文件不存在时会从自带译文复制一份。</p>
           {#each compare.resources as r}
-            <div class="row wrap">
-              <span class="mono grow">{r.source}</span>
-              <span class="muted small">{r.working_path ?? '未设置（用 ' + r.target + '）'}</span>
+            <div class="wp">
+              <span class="mono">{r.source}</span>
+              <span class="muted small path" title={r.working_path ?? r.target}>{r.working_path ? '工作副本：' + r.working_path : '未设置（用 ' + r.target + '）'}</span>
             </div>
             <div class="row">
               <input class="input grow" placeholder="工作副本完整路径，例如 D:\汉化\Baroverhaul\SimplifiedChinese.xml" bind:value={workPath[r.id]} aria-label="工作副本路径" />
@@ -750,8 +758,18 @@
           {/if}
         </div>
       {/if}
-      <div class="head row muted small"><span class="k">key</span><span class="grow">原文</span><span class="grow">译文</span><span>{total} 条</span></div>
-      <div class="rows" bind:this={listEl} bind:clientHeight={viewH} onscroll={onScroll} role="listbox" aria-label="条目" tabindex="-1">
+      <!-- 表头和行用同一套 .line 结构，列才能对齐；右边留出滚动条的宽度。 -->
+      <div class="head muted small" style="padding-right:{listOuterW - listInnerW}px">
+        <div class="line">
+          <input class="pick" type="checkbox" tabindex="-1" aria-hidden="true" style="visibility:hidden" />
+          <i class="st"></i>
+          <span class="k">key</span><span class="grow cell">原文</span>
+          {#if baseCol}<span class="grow cell">mod 自带译文</span>{/if}
+          <span class="grow cell">{baseCol ? '我的译文（修订版）' : '译文'}</span>
+          <span class="flags">{total} 条</span>
+        </div>
+      </div>
+      <div class="rows" bind:this={listEl} bind:clientHeight={viewH} bind:clientWidth={listInnerW} bind:offsetWidth={listOuterW} onscroll={onScroll} role="listbox" aria-label="条目" tabindex="-1">
         <div style="height:{items.length * ROW + extra()}px; position:relative">
           {#each visible as u, j (u.id)}
             {@const i = first + j}
@@ -772,11 +790,16 @@
                 <i class="st" style="background:{COLOR[u.state]}" title={UNIT_STATE[u.state]}></i>
                 <span class="k mono">{u.key}</span>
                 <span class="grow cell">{#if open}<SourceText text={u.source} placeholders={detail?.placeholders ?? []} terms={detail?.terms ?? []} onInsert={insert} />{:else}{u.source}{/if}</span>
+                {#if baseCol}
+                  <span class="grow cell base" class:none={!u.baseline}>{open ? '' : u.diff === 'same' ? '＝ 和我的一致' : (u.baseline ?? '（自带里没有）')}</span>
+                {/if}
                 <span class="grow cell" class:none={!u.text}>{open ? '' : (u.text ?? '（未翻译）')}</span>
-                {#if u.diff === 'modified'}<span class="flag mod" title="和自带译文不同">改</span>{:else if u.diff === 'no_baseline'}<span class="flag new" title="自带译文里没有">新</span>{:else if u.diff === 'baseline_only'}<span class="flag" title="自带译文有，我这边没有">缺</span>{/if}
-                {#if u.lint}<span class="flag" title="有告警">!</span>{/if}
-                {#if u.doubt}<span class="flag" title="有疑问">?</span>{/if}
-                {#if u.locked}<span class="flag lock" title="人工改过，机器不会覆盖">人</span>{/if}
+                <span class="flags">
+                  {#if u.diff === 'modified'}<span class="flag mod" title="和自带译文不同">改</span>{:else if u.diff === 'no_baseline'}<span class="flag new" title="自带译文里没有">新</span>{:else if u.diff === 'baseline_only'}<span class="flag" title="自带译文有，我这边没有">缺</span>{/if}
+                  {#if u.lint}<span class="flag" title="有告警">!</span>{/if}
+                  {#if u.doubt}<span class="flag" title="有疑问">?</span>{/if}
+                  {#if u.locked}<span class="flag lock" title="人工改过，机器不会覆盖">人</span>{/if}
+                </span>
               </div>
               {#if open}
                 <div class="inline">
@@ -918,7 +941,9 @@
   .list { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--border); background: var(--panel); }
   .filters { padding: 8px 10px; border-bottom: 1px solid var(--border); display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
   .search { width: 200px; }
-  .head { padding: 4px 10px 4px 18px; border-bottom: 1px solid var(--border); gap: 10px; }
+  .head { border-bottom: 1px solid var(--border); flex: none; }
+  .head .line { height: 26px; }
+  .flags { flex: none; width: 76px; display: flex; gap: 3px; justify-content: flex-end; }
   .k { width: 24%; flex: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
   .rows { flex: 1; overflow: auto; position: relative; outline: none; }
   .r { position: absolute; left: 0; right: 0; height: var(--row-h); display: flex; gap: 10px; align-items: center; padding: 0 10px 0 0; border-bottom: 1px solid var(--border); cursor: pointer; }
@@ -968,6 +993,9 @@
   .pick { margin: 0 0 0 6px; flex: none; opacity: 0.35; }
   .r:hover .pick, .pick:checked { opacity: 1; }
   .pt { margin-top: 6px; }
+  .wp { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .wp .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cell.base { color: var(--muted); }
   .pt summary { cursor: pointer; margin-bottom: 6px; }
   .float { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); display: flex; gap: 6px; align-items: center; padding: 5px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel2); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3); font-size: 12px; z-index: 5; white-space: nowrap; }
   .chip.view { border-style: dashed; display: inline-flex; gap: 4px; align-items: center; }
