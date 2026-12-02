@@ -45,6 +45,14 @@ $u = ".\target\release\unilang.exe"
 
 密钥不会写进配置文件。某个引擎本月额度用完会自动换下一个。
 
+## 桌面版
+
+```powershell
+cargo run -p unilang-desktop          # 打开窗口；关窗口会缩到托盘，后台维护继续
+```
+
+托盘菜单：打开、开机时启动（后台）、退出。
+
 ## 后台服务
 
 ```powershell

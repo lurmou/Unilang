@@ -1,0 +1,21 @@
+[package]
+name = "unilang-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "unilang-desktop"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync"] }
+unilang-ops = { version = "0.1.0", path = "../ops" }
+unilang-server = { version = "0.1.0", path = "../server" }
+
+[build-dependencies]
+tauri-build = "2"
