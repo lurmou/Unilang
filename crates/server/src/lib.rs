@@ -43,6 +43,9 @@ pub struct Settings {
     /// 每轮维护后自动更新个人汉化包的游戏（例如 `["barotrauma"]`）。游戏运行时会自动跳过。
     #[serde(default)]
     pub auto_play: Vec<String>,
+    /// 个人模式里不汉化的 mod：游戏 id → mod 目录。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub play_exclude: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 fn default_every() -> u64 {
@@ -58,6 +61,7 @@ impl Default for Settings {
             maintain_every_min: default_every(),
             remote: true,
             auto_play: Vec::new(),
+            play_exclude: Default::default(),
         }
     }
 }
@@ -115,6 +119,8 @@ pub(crate) struct AppState {
     pub settings_path: PathBuf,
     pub settings: Mutex<Settings>,
     pub engines_path: PathBuf,
+    /// 慢的只读操作（打包预览要读很多游戏文件）用单独的连接，不占住主连接。
+    pub db_path: PathBuf,
 }
 
 fn random_token() -> Result<String> {
@@ -167,6 +173,7 @@ pub async fn serve(
             db: cfg.db.clone(),
             engines: cfg.engines.clone(),
             backups: cfg.data_dir.join("backups"),
+            settings: settings_path.clone(),
         },
         reg.clone(),
         events,
@@ -180,6 +187,7 @@ pub async fn serve(
         settings_path,
         settings: Mutex::new(settings),
         engines_path: cfg.engines.clone(),
+        db_path: cfg.db.clone(),
     });
 
     let info = ServerInfo {

@@ -68,6 +68,7 @@ fn opts(d: &Path) -> Options {
         dry_run: false,
         backup_dir: d.join("backups"),
         translate: Default::default(),
+        exclude: Vec::new(),
     }
 }
 
@@ -105,6 +106,30 @@ fn dry_run_plans_without_writing() {
     );
     assert!(s.mods().unwrap().is_empty(), "试跑不写库");
     assert!(!g.pack_dir().exists());
+
+    // 排除 Mod A：不进计划，记一条跳过原因。路径比较不分大小写和斜杠方向。
+    let a = g
+        .enabled_mods()
+        .unwrap()
+        .into_iter()
+        .find(|m| m.name == "Mod A")
+        .unwrap();
+    let raw = a.root.to_string_lossy().to_uppercase().replace('\\', "/");
+    let r = sync(
+        &mut s,
+        &p,
+        &g,
+        &[],
+        None,
+        &Options {
+            dry_run: true,
+            exclude: vec![raw],
+            ..opts(d.path())
+        },
+    )
+    .unwrap();
+    assert_eq!(r.mods.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), vec!["Mod B"]);
+    assert!(r.skipped.iter().any(|(n, w)| n == "Mod A" && w == "设为不汉化"));
 }
 
 #[test]

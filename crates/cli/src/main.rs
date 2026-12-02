@@ -1248,6 +1248,7 @@ fn run_play(
                     limit,
                     ..Default::default()
                 },
+                exclude: Vec::new(),
             };
             let r = ops::personal::sync(store, profile, g.as_ref(), &mt, llm.as_ref(), &opts)?;
             print_personal(&r, dry_run);

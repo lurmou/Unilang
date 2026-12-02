@@ -168,6 +168,7 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/mods/{id}/replace/preview", post(mod_replace_preview))
         .route("/api/mods/{id}/replace/apply", post(mod_replace_apply))
         .route("/api/undo/{id}", post(undo_batch))
+        .route("/api/mods/{id}/paratranz/import", post(paratranz_import))
         .route("/api/mods/{id}/changelog", get(mod_changelog))
         .route("/api/terms", get(terms_list).post(terms_put))
         .route("/api/terms/{id}", axum::routing::delete(terms_delete))
@@ -178,6 +179,8 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/events", get(events))
         .route("/api/games", get(games))
         .route("/api/games/{id}/mods", get(game_mods))
+        .route("/api/games/{id}/exclude", axum::routing::put(game_exclude))
+        .route("/api/games/{id}/play/preview", get(play_preview))
         .route("/api/engines", get(engines))
         .route("/api/advice", get(advice))
         .route("/api/mods/{id}/translate/estimate", post(translate_estimate))
@@ -465,6 +468,25 @@ async fn mod_bulk(State(st): S, Path(id): Path<i64>, Json(b): Json<BulkBody>) ->
         let ids = target_ids(s, app, id, &b.target)?;
         let r = unilang_ops::bulk::apply(s, &app.reg, id, &ids, action)?;
         Ok(bulk_json(&r))
+    })
+    .await?;
+    st.runner.notify_changed(Some(id));
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct PathBody {
+    path: String,
+}
+
+/// 从 ParaTranz 下载的 JSON（文件或文件夹）导入译文。整次是一个撤销批次。
+async fn paratranz_import(State(st): S, Path(id): Path<i64>, Json(b): Json<PathBody>) -> R<Value> {
+    let v = db(&st, move |s, app| {
+        s.get_mod(id)?.ok_or_else(|| not_found("mod"))?;
+        let path = b.path.trim().trim_matches('"').to_owned();
+        let r = unilang_ops::paratranz::import(s, &app.reg, id, std::path::Path::new(&path))?;
+        let failed: Vec<Value> = r.failed.iter().take(20).map(|(k, e)| json!({ "key": k, "error": e })).collect();
+        Ok(json!({ "files": r.files, "updated": r.updated, "reviewed": r.reviewed, "unchanged": r.unchanged, "stale": r.stale, "unknown": r.unknown, "failed": failed, "batch": r.batch }))
     })
     .await?;
     st.runner.notify_changed(Some(id));
@@ -977,7 +999,15 @@ async fn games() -> Json<Value> {
     Json(json!({ "items": items }))
 }
 
-async fn game_mods(Path(id): Path<String>) -> R<Value> {
+async fn game_mods(State(st): S, Path(id): Path<String>) -> R<Value> {
+    let exclude: Vec<String> = st
+        .settings
+        .lock()
+        .expect("设置锁")
+        .play_exclude
+        .get(&id)
+        .cloned()
+        .unwrap_or_default();
     let v = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
         let dir = unilang_ops::personal::locate_game(&id, None)?;
         let g = unilang_games::open(&id, dir).map_err(anyhow::Error::from)?;
@@ -989,7 +1019,9 @@ async fn game_mods(Path(id): Path<String>) -> R<Value> {
                 let mut langs: Vec<String> = m.texts.iter().map(|t| t.lang.clone()).collect();
                 langs.sort();
                 langs.dedup();
-                json!({ "order": m.order, "name": m.name, "core": m.core, "workshop_id": m.workshop_id, "root": m.root.display().to_string(), "langs": langs })
+                let root = m.root.display().to_string();
+                let excluded = exclude.iter().any(|e| e.eq_ignore_ascii_case(&root));
+                json!({ "order": m.order, "name": m.name, "core": m.core, "workshop_id": m.workshop_id, "root": root, "langs": langs, "excluded": excluded })
             })
             .collect();
         let running = unilang_games::running(g.process_names());
@@ -1136,7 +1168,77 @@ async fn settings_get(State(st): S) -> Json<Settings> {
     Json(st.settings.lock().expect("设置锁").clone())
 }
 
-async fn settings_put(State(st): S, Json(s): Json<Settings>) -> R<Settings> {
+#[derive(Deserialize)]
+struct ExcludeBody {
+    root: String,
+    exclude: bool,
+}
+
+/// 个人模式里某个 mod 要不要汉化。
+async fn game_exclude(
+    State(st): S,
+    Path(id): Path<String>,
+    Json(b): Json<ExcludeBody>,
+) -> R<Value> {
+    if !unilang_games::SUPPORTED.iter().any(|(g, _)| *g == id) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, format!("个人模式不支持 `{id}`")));
+    }
+    let mut s = st.settings.lock().expect("设置锁").clone();
+    let list = s.play_exclude.entry(id.clone()).or_default();
+    list.retain(|r| !r.eq_ignore_ascii_case(&b.root));
+    if b.exclude {
+        list.push(b.root);
+    }
+    if list.is_empty() {
+        s.play_exclude.remove(&id);
+    }
+    s.save(&st.settings_path)?;
+    let out = s.play_exclude.get(&id).cloned().unwrap_or_default();
+    *st.settings.lock().expect("设置锁") = s;
+    Ok(Json(json!({ "exclude": out })))
+}
+
+/// 打包前预览：每个启用的 mod 有多少条、别的包已有中文多少、库里已译多少、还缺多少。只读。
+async fn play_preview(State(st): S, Path(id): Path<String>) -> R<Value> {
+    let exclude = st
+        .settings
+        .lock()
+        .expect("设置锁")
+        .play_exclude
+        .get(&id)
+        .cloned()
+        .unwrap_or_default();
+    // 预览不写文件；备份目录只是占位。
+    let backups = st.settings_path.with_file_name("backups").join(&id);
+    let app = st.clone();
+    let v = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let s = &mut Store::open(&app.db_path)?;
+        let dir = unilang_ops::personal::locate_game(&id, None)?;
+        let g = unilang_games::open(&id, dir).map_err(anyhow::Error::from)?;
+        let profile = app.reg.get(&id).map_err(anyhow::Error::from)?;
+        let opts = unilang_ops::personal::Options {
+            dry_run: true,
+            backup_dir: backups,
+            translate: Default::default(),
+            exclude,
+        };
+        let r = unilang_ops::personal::sync(s, profile, g.as_ref(), &[], None, &opts)?;
+        let mods: Vec<Value> = r
+            .mods
+            .iter()
+            .map(|m| json!({ "name": m.name, "order": m.order, "mod_id": m.mod_id, "keys": m.source_keys, "covered": m.covered, "packed": m.packed, "missing": m.missing }))
+            .collect();
+        let skipped: Vec<Value> = r.skipped.iter().map(|(n, w)| json!({ "name": n, "why": w })).collect();
+        Ok(json!({ "mods": mods, "skipped": skipped }))
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(v))
+}
+
+async fn settings_put(State(st): S, Json(mut s): Json<Settings>) -> R<Settings> {
+    // 排除列表由 /api/games/{id}/exclude 单独管理，这里保留原值。
+    s.play_exclude = st.settings.lock().expect("设置锁").play_exclude.clone();
     for g in &s.auto_play {
         if !unilang_games::SUPPORTED.iter().any(|(id, _)| id == g) {
             return Err(ApiError(

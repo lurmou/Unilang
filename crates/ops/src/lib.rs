@@ -20,6 +20,7 @@ pub mod edit;
 pub mod env;
 pub mod layers;
 pub mod maintain;
+pub mod paratranz;
 pub mod personal;
 pub mod reference;
 pub mod terms;
