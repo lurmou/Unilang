@@ -11,6 +11,7 @@ mod api;
 mod api_ai;
 mod cloud_sync;
 pub(crate) mod diag;
+pub mod ecosystem;
 pub mod jobs;
 mod ui;
 
@@ -167,6 +168,8 @@ pub(crate) struct AppState {
     pub db_path: PathBuf,
     /// 最近一次「试一句」失败的原因（引擎 id → 错误），列表里显示用；只在内存里。
     pub engine_tests: Mutex<std::collections::HashMap<String, serde_json::Value>>,
+    /// 生态契约（`mod.translate.v1`）异步任务表。
+    pub eco_jobs: ecosystem::EcoJobs,
 }
 
 pub(crate) fn random_token() -> Result<String> {
@@ -376,6 +379,7 @@ pub async fn serve(
         data_dir: cfg.data_dir.clone(),
         db_path: cfg.db.clone(),
         engine_tests: Default::default(),
+        eco_jobs: ecosystem::EcoJobs::new(),
     });
 
     let info = ServerInfo {
@@ -388,6 +392,7 @@ pub async fn serve(
     if cfg.port != 0 {
         std::fs::write(&info_file, serde_json::to_string_pretty(&info)?)
             .with_context(|| format!("写入 {}", info_file.display()))?;
+        ecosystem::register_app_card(&cfg.data_dir);
     }
     if cfg.scheduler {
         tokio::spawn(scheduler(state.clone()));

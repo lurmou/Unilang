@@ -237,9 +237,16 @@ fn token_ok(req: &Request, st: &AppState) -> bool {
     if bearer.is_some_and(|b| constant_eq(b, &st.token)) {
         return true;
     }
+    let x_token = req
+        .headers()
+        .get("x-unilang-token")
+        .and_then(|v| v.to_str().ok());
+    if x_token.is_some_and(|t| constant_eq(t, &st.token)) {
+        return true;
+    }
     // EventSource 与浏览器文件下载不能带自定义请求头：允许用查询参数传令牌。
     let path = req.uri().path();
-    (path == "/api/events" || path.ends_with("/export-zip"))
+    (path == "/api/events" || path.ends_with("/events") || path.ends_with("/export-zip"))
         && req
             .uri()
             .query()
@@ -381,6 +388,23 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/system/diagnostics", get(system_diagnostics))
         .route("/api/system/backup", post(system_backup))
         .route("/api/system/pick-path", post(system_pick_path))
+        .route(
+            "/api/v1/translate/preview",
+            post(crate::ecosystem::v1_translate_preview),
+        )
+        .route(
+            "/api/v1/translate/sync",
+            post(crate::ecosystem::v1_translate_sync),
+        )
+        .route("/api/v1/jobs/{jobId}", get(crate::ecosystem::v1_job_get))
+        .route(
+            "/api/v1/jobs/{jobId}/events",
+            get(crate::ecosystem::v1_job_events),
+        )
+        .route(
+            "/api/v1/jobs/{jobId}/cancel",
+            post(crate::ecosystem::v1_job_cancel),
+        )
         .route_layer(middleware::from_fn_with_state(st, guard))
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "没有这个接口".into()) })
 }

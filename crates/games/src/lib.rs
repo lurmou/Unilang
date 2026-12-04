@@ -7,6 +7,7 @@
 //! 每个游戏实现一次 `Game`。适配器只读写游戏自己的文件，不碰数据库。
 
 pub mod barotrauma;
+pub mod kenshi;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
