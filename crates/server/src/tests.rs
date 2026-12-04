@@ -776,3 +776,124 @@ async fn auth_per_ip_ratelimit_and_per_device_sessions() {
         401
     );
 }
+
+#[tokio::test]
+async fn local_client_bidirectional_cloud_sync() {
+    // 1) 启动远端中转服务端（启用密码）
+    let rdir = tempfile::tempdir().unwrap();
+    let rdata = rdir.path().join("data");
+    std::fs::create_dir_all(&rdata).unwrap();
+    let rcfg = ServeConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        db: rdata.join("remote.db"),
+        engines: rdata.join("engines.toml"),
+        data_dir: rdata,
+        profiles: None,
+        scheduler: false,
+        password: Some("sync-secret".into()),
+    };
+    let (rtx, rrx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move { serve(rcfg, Some(rtx)).await.unwrap() });
+    let (raddr, rtoken) = rrx.await.unwrap();
+    let rbase = format!("http://{raddr}");
+
+    // 2) 启动本地客户端并导入一个 Mod + 修改 1 条译文 + 添加 1 条术语
+    let local = start().await;
+    let (_, job) = local
+        .send(
+            reqwest::Method::POST,
+            "/api/jobs",
+            json!({ "kind": "import", "game": "barotrauma", "root": local.mod_root }),
+        )
+        .await;
+    let jid = job["id"].as_i64().unwrap();
+    for _ in 0..50 {
+        let (_, j) = local.get(&format!("/api/jobs/{jid}")).await;
+        if j["state"] == "done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (_, units) = local.get("/api/mods/1/units?limit=10").await;
+    let uid = units["items"][0]["id"].as_i64().unwrap();
+    let (code, _) = local
+        .send(
+            reqwest::Method::PUT,
+            &format!("/api/units/{uid}"),
+            json!({ "text": "本地译文核心" }),
+        )
+        .await;
+    assert_eq!(code, 200);
+    let (code, _) = local
+        .send(
+            reqwest::Method::POST,
+            "/api/terms",
+            json!({ "scope": "global", "source": "Power Core", "target": "能源核心", "forbidden": [] }),
+        )
+        .await;
+    assert_eq!(code, 200);
+
+    // 3) 本地客户端登录远端并同步
+    let (code, st) = local.get("/api/sync/status").await;
+    assert_eq!(code, 200);
+    assert_eq!(st["logged_in"], false);
+
+    let (code, _) = local
+        .send(
+            reqwest::Method::POST,
+            "/api/sync/login",
+            json!({ "server_url": rbase, "password": "sync-secret" }),
+        )
+        .await;
+    assert_eq!(code, 200);
+
+    let (code, res) = local
+        .send(reqwest::Method::POST, "/api/sync/now", json!({}))
+        .await;
+    assert_eq!(code, 200, "{res}");
+    assert!(res["pushed_units"].as_u64().unwrap() >= 1, "{res}");
+    assert_eq!(res["pushed_terms"].as_u64(), Some(1), "{res}");
+
+    // 4) 模拟手机 PWA 在远端中转服务端修改该条译文
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let r_units: Value = local
+        .http
+        .get(format!("{rbase}/api/mods/1/units?limit=10"))
+        .bearer_auth(&rtoken)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let r_uid = r_units["items"][0]["id"].as_i64().unwrap();
+    assert_eq!(r_units["items"][0]["text"], "本地译文核心");
+    let edit_r = local
+        .http
+        .put(format!("{rbase}/api/units/{r_uid}"))
+        .bearer_auth(&rtoken)
+        .json(&json!({ "text": "手机端修改后的译文" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(edit_r.status().as_u16(), 200);
+
+    // 5) 本地客户端再次点击同步，拉回手机端的修改
+    let (code, res2) = local
+        .send(reqwest::Method::POST, "/api/sync/now", json!({}))
+        .await;
+    assert_eq!(code, 200, "{res2}");
+    assert_eq!(res2["pulled_units"].as_u64(), Some(1), "{res2}");
+
+    let (_, units_after) = local.get("/api/mods/1/units?limit=10").await;
+    assert_eq!(units_after["items"][0]["text"], "手机端修改后的译文");
+
+    // 6) 退出同步后本地数据依然完好
+    let (code, _) = local
+        .send(reqwest::Method::POST, "/api/sync/logout", json!({}))
+        .await;
+    assert_eq!(code, 200);
+    let (_, st2) = local.get("/api/sync/status").await;
+    assert_eq!(st2["logged_in"], false);
+}

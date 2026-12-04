@@ -3,6 +3,7 @@
   import { api } from './lib/api';
   import { activeJobs, app, doLogin, doLogout, go, start, submit, toast } from './lib/app.svelte';
   import Icon, { type IconName } from './lib/Icon.svelte';
+  import { when } from './lib/types';
   import Board from './pages/Board.svelte';
   import Editor from './pages/Editor.svelte';
   import Play from './pages/Play.svelte';
@@ -65,6 +66,77 @@
       loggingIn = false;
     }
   }
+
+  // ── 本地客户端 ↔ 远端中转服务端多端同步（不登录照常离线使用）──
+  type CloudSyncState = { logged_in: boolean; server_url: string; last_sync_at: number | null; last_summary: string };
+  let syncOpen = $state(false);
+  let syncSt = $state<CloudSyncState>({ logged_in: false, server_url: '', last_sync_at: null, last_summary: '' });
+  let syncUrl = $state('');
+  let syncPwd = $state('');
+  let syncBusy = $state(false);
+  let syncErr = $state('');
+
+  async function loadSyncStatus() {
+    if (app.serverMode) return;
+    try {
+      const s = await api.get<CloudSyncState>('/api/sync/status');
+      syncSt = s;
+      if (!syncUrl && s.server_url) syncUrl = s.server_url;
+    } catch {}
+  }
+
+  $effect(() => {
+    if (app.sessionReady && app.authenticated && !app.serverMode) {
+      loadSyncStatus();
+    }
+  });
+
+  async function handleSyncLogin(e: SubmitEvent) {
+    e.preventDefault();
+    if (!syncUrl.trim() || syncBusy) return;
+    syncBusy = true;
+    syncErr = '';
+    try {
+      await api.post('/api/sync/login', { server_url: syncUrl.trim(), password: syncPwd });
+      syncPwd = '';
+      await loadSyncStatus();
+      await handleSyncNow();
+    } catch (err) {
+      syncErr = (err as Error).message;
+    } finally {
+      syncBusy = false;
+    }
+  }
+
+  async function handleSyncNow() {
+    if (syncBusy) return;
+    syncBusy = true;
+    syncErr = '';
+    try {
+      const r = await api.post<{ summary: string }>('/api/sync/now');
+      await loadSyncStatus();
+      toast('同步完成：' + r.summary);
+    } catch (err) {
+      syncErr = (err as Error).message;
+      toast('同步失败：' + syncErr);
+    } finally {
+      syncBusy = false;
+    }
+  }
+
+  async function handleSyncLogout() {
+    syncBusy = true;
+    syncErr = '';
+    try {
+      await api.post('/api/sync/logout');
+      await loadSyncStatus();
+      toast('已退出多端同步（本地数据不受影响）');
+    } catch (err) {
+      syncErr = (err as Error).message;
+    } finally {
+      syncBusy = false;
+    }
+  }
 </script>
 
 {#if app.sessionReady && app.authRequired && !app.authenticated}
@@ -102,6 +174,48 @@
       <button class="pill run" onclick={() => go('#/jobs')}>{running[0].label}{running.length > 1 ? ` +${running.length - 1}` : ''}…</button>
     {/if}
     <button class="ib box" onclick={() => submit({ kind: 'sync' })} title="检查本地原文和创意工坊更新" aria-label="检查更新"><Icon name="refresh" size={14} /></button>
+    {#if !app.serverMode}
+      <span class="sync-wrap">
+        <button
+          class="ib box"
+          class:on={syncSt.logged_in}
+          onclick={() => { syncOpen = !syncOpen; if (syncOpen) loadSyncStatus(); }}
+          title={syncSt.logged_in ? `多端同步已连接（${syncSt.server_url}）` : '多端同步：登录中转服务端（本地使用无需登录）'}
+          aria-label="多端同步"
+          aria-expanded={syncOpen}
+        ><Icon name="cloud" size={15} /></button>
+        {#if syncOpen}
+          <button class="sync-scrim" aria-label="关闭同步面板" onclick={() => (syncOpen = false)}></button>
+          <div class="box sync-pop" role="dialog" aria-label="多端同步">
+            <div class="row" style="margin-bottom:8px">
+              <b class="grow" style="font-size:13px">多端同步<span class="q" title="仅用于多设备增量同步译文与术语；不登录也可完全离线使用本地工具">?</span></b>
+              <button class="ib sm" onclick={() => (syncOpen = false)} title="关闭" aria-label="关闭"><Icon name="x" size={13} /></button>
+            </div>
+            {#if syncSt.logged_in}
+              <div class="muted" style="font-size:12px;word-break:break-all;margin-bottom:6px">{syncSt.server_url}</div>
+              {#if syncSt.last_sync_at}
+                <div class="muted" style="font-size:11px;margin-bottom:4px">上次同步：{when(syncSt.last_sync_at)}</div>
+              {/if}
+              {#if syncSt.last_summary}
+                <div class="muted" style="font-size:11px;margin-bottom:8px">{syncSt.last_summary}</div>
+              {/if}
+              {#if syncErr}<div class="error" style="font-size:12px;margin-bottom:6px">{syncErr}</div>{/if}
+              <div class="row">
+                <button class="btn sm pri grow" disabled={syncBusy} onclick={handleSyncNow}>{syncBusy ? '同步中…' : '立即同步'}</button>
+                <button class="ib sm box danger" disabled={syncBusy} onclick={handleSyncLogout} title="退出同步登录（本地数据不变）" aria-label="退出同步"><Icon name="logout" size={13} /></button>
+              </div>
+            {:else}
+              <form class="sync-form" onsubmit={handleSyncLogin}>
+                <input class="input" bind:value={syncUrl} placeholder="服务端地址，如 https://unilang.example.com" aria-label="服务端地址" />
+                <input class="input" type="password" bind:value={syncPwd} placeholder="访问密码（服务端未设密码可留空）" aria-label="访问密码" />
+                {#if syncErr}<div class="error" style="font-size:12px">{syncErr}</div>{/if}
+                <button class="btn sm pri" type="submit" disabled={syncBusy || !syncUrl.trim()}>{syncBusy ? '连接中…' : '登录并同步'}</button>
+              </form>
+            {/if}
+          </div>
+        {/if}
+      </span>
+    {/if}
     {#if app.authRequired}
       <button class="ib box" onclick={() => doLogout()} title="退出登录" aria-label="退出登录"><Icon name="logout" size={14} /></button>
     {/if}
@@ -156,6 +270,10 @@
   .rail a[aria-current='page'] { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
   .main { flex: 1; min-width: 0; min-height: 0; }
   .toast { position: fixed; right: 16px; bottom: 16px; background: var(--text); color: var(--bg); padding: 8px 14px; border-radius: 8px; max-width: 420px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); z-index: 60; }
+  .sync-wrap { position: relative; display: inline-flex; }
+  .sync-scrim { position: fixed; inset: 0; background: transparent; border: 0; z-index: 39; cursor: default; }
+  .sync-pop { position: absolute; right: 0; top: calc(100% + 6px); width: 290px; z-index: 40; box-shadow: 0 10px 30px rgba(0, 0, 0, .28); }
+  .sync-form { display: flex; flex-direction: column; gap: 8px; }
 
   @media (max-width: 768px) {
     .top { padding: 0 10px; gap: 6px; }

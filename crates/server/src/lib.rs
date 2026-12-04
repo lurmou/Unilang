@@ -9,6 +9,7 @@
 
 mod api;
 mod api_ai;
+mod cloud_sync;
 pub(crate) mod diag;
 pub mod jobs;
 mod ui;

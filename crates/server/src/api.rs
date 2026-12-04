@@ -23,6 +23,9 @@ use crate::api_ai::{
     mod_brief_fetch_steam, mod_brief_get, mod_brief_put, mod_terms_ai_extract, mod_terms_frequent,
     quick_translate, related_for_unit, unit_assist, unit_prompt,
 };
+use crate::cloud_sync::{
+    cloud_pull, cloud_push, sync_login, sync_logout, sync_now, sync_status,
+};
 use crate::jobs::JobKind;
 use crate::{AppState, Settings};
 
@@ -298,6 +301,15 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/auth/logout-all", post(auth_logout_all))
+        .route("/api/cloud/pull", get(cloud_pull))
+        .route(
+            "/api/cloud/push",
+            post(cloud_push).layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
+        )
+        .route("/api/sync/status", get(sync_status))
+        .route("/api/sync/login", post(sync_login))
+        .route("/api/sync/logout", post(sync_logout))
+        .route("/api/sync/now", post(sync_now))
         .route("/api/overview", get(overview))
         .route("/api/mods/detect-folder", post(detect_mod_folder))
         .route(

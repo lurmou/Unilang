@@ -8,7 +8,7 @@
     | 'swap' | 'cols' | 'rows' | 'layout-bottom' | 'layout-right' | 'layout-compact'
     | 'panel-left' | 'panel-close' | 'translate' | 'wand' | 'eye' | 'eye-off'
     | 'compare' | 'database' | 'bug' | 'star' | 'stop' | 'chevron-down' | 'chevron-up' | 'lock'
-    | 'logout' | 'arrow-left' | 'chevron-left' | 'chevron-right' | 'archive';
+    | 'logout' | 'arrow-left' | 'chevron-left' | 'chevron-right' | 'archive' | 'cloud';
 
   let { name, size = 14 }: { name: IconName; size?: number } = $props();
 </script>
@@ -154,6 +154,8 @@
     <polyline points="9 18 15 12 9 6" />
   {:else if name === 'archive'}
     <rect x="2" y="3" width="20" height="5" rx="1" /><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" /><path d="M10 12h4" />
+  {:else if name === 'cloud'}
+    <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
   {/if}
 </svg>
 

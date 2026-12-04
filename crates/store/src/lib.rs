@@ -381,6 +381,12 @@ pub use usage::Usage;
 mod tmterm;
 pub use tmterm::{HarvestRow, TermRow, TmHit, TmNew, UnitWithTranslation};
 
+mod sync_bundle;
+pub use sync_bundle::{
+    SyncApplyStats, SyncBundle, SyncMod, SyncNote, SyncResource, SyncTerm, SyncTranslation,
+    SyncUnit,
+};
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
