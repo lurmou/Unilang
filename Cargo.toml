@@ -20,3 +20,9 @@ opt-level = 2
 
 [profile.dev.package.unilang-formats]
 opt-level = 2
+
+# 发布构建：Thin LTO + 单代码生成单元 + 剥离符号表，显著缩小体积并提升运行性能。
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

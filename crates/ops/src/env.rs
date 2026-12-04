@@ -130,8 +130,15 @@ pub struct EngineInput {
     pub model: Option<String>,
     pub base_url: Option<String>,
     pub json_mode: Option<bool>,
+    pub auth_header: Option<String>,
+    pub thinking: Option<String>,
+    pub system_prompt: Option<String>,
+    pub min_interval_ms: Option<u64>,
+    pub max_batch: Option<usize>,
     pub key: Option<String>,
     pub secret: Option<String>,
+    /// 新建 OpenAI 兼容引擎时，复用已有引擎的密钥槽（同 URL + Key 快速添加第二个模型）。
+    pub reuse_key_from: Option<String>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -190,6 +197,11 @@ pub fn merge_engine(existing: Option<&EngineConfig>, inp: &EngineInput) -> Resul
             model: None,
             temperature: None,
             json_mode: None,
+            auth_header: None,
+            thinking: None,
+            system_prompt: None,
+            min_interval_ms: None,
+            max_batch: None,
         },
     };
     if let Some(k) = inp.kind
@@ -210,10 +222,31 @@ pub fn merge_engine(existing: Option<&EngineConfig>, inp: &EngineInput) -> Resul
         c.model = none_if_empty(&inp.model);
     }
     if inp.base_url.is_some() {
-        c.base_url = none_if_empty(&inp.base_url);
+        c.base_url = none_if_empty(&inp.base_url).map(|u| {
+            if c.kind == Kind::Openai {
+                unilang_mt::llm::normalize_base_url(&u)
+            } else {
+                u
+            }
+        });
     }
     if inp.json_mode.is_some() {
         c.json_mode = inp.json_mode;
+    }
+    if inp.auth_header.is_some() {
+        c.auth_header = none_if_empty(&inp.auth_header);
+    }
+    if inp.thinking.is_some() {
+        c.thinking = none_if_empty(&inp.thinking).filter(|t| t != "auto");
+    }
+    if inp.system_prompt.is_some() {
+        c.system_prompt = none_if_empty(&inp.system_prompt);
+    }
+    if let Some(ms) = inp.min_interval_ms {
+        c.min_interval_ms = (ms > 0).then_some(ms);
+    }
+    if let Some(mb) = inp.max_batch {
+        c.max_batch = (mb > 0).then_some(mb.clamp(1, 50));
     }
     let slot = |cur: &Option<unilang_mt::config::Secret>, new: &Option<String>, name: String| {
         let mut s = cur.clone().unwrap_or_default();
@@ -240,6 +273,13 @@ pub fn upsert_engine(path: &std::path::Path, inp: &EngineInput) -> Result<Engine
     let mut cfg = load_engines_or_empty(path)?;
     let pos = cfg.engines.iter().position(|e| e.id == inp.id);
     let mut c = merge_engine(pos.map(|i| &cfg.engines[i]), inp)?;
+    if c.kind == Kind::Openai
+        && c.key.is_none()
+        && let Some(src_id) = none_if_empty(&inp.reuse_key_from)
+        && let Some(src) = cfg.get(&src_id)
+    {
+        c.key = src.key.clone();
+    }
     for s in [c.key.as_mut(), c.secret.as_mut()].into_iter().flatten() {
         if let (Some(v), Some(name)) = (s.value.take(), s.keyring.as_ref()) {
             unilang_mt::config::store_secret(name, &v)?;
@@ -276,30 +316,122 @@ pub fn reorder_engines(path: &std::path::Path, ids: &[String]) -> Result<()> {
     save_engines(path, &cfg)
 }
 
-/// 「试一句」：用给定配置翻译一句，返回（译文，毫秒）。
+/// 「试一句」返回结果：译文、耗时（毫秒）、占位符校验结果与自动归一化后的地址。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestResult {
+    pub text: String,
+    pub ms: u128,
+    pub placeholders_checked: usize,
+    pub placeholders_ok: bool,
+    pub placeholder_warning: Option<String>,
+    pub resolved_base_url: Option<String>,
+}
+
+/// 「试一句」：用给定配置翻译一句（自动遮罩并校验 `{0}` / `<color>` 等 Mod 占位符），返回 [`TestResult`]。
 pub fn test_engine(
     c: &EngineConfig,
     text: &str,
     target_lang: &str,
-) -> std::result::Result<(String, u128), unilang_mt::EngineError> {
-    let built = c.build()?;
+) -> std::result::Result<TestResult, unilang_mt::EngineError> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| unilang_mt::EngineError::Config(e.to_string()))?;
-    let engine = built.engine();
-    let batch = unilang_mt::Batch {
-        texts: vec![text.to_owned()],
-        source_lang: "en".into(),
-        target_lang: unilang_core::lang::canonical(target_lang),
+
+    // OpenAI 兼容引擎在缺失 `/v1` 返回 404 时自动试探 `/v1`
+    let mut cfg = c.clone();
+    let mut resolved_base_url: Option<String> = None;
+    let candidates: Vec<Option<String>> = if cfg.kind == Kind::Openai {
+        let raw = cfg.base_url.as_deref().unwrap_or("");
+        let cands = unilang_mt::llm::base_url_candidates(raw);
+        if cands.is_empty() {
+            vec![cfg.base_url.clone()]
+        } else {
+            cands.into_iter().map(Some).collect()
+        }
+    } else {
+        vec![cfg.base_url.clone()]
     };
-    let t0 = std::time::Instant::now();
-    let out = rt.block_on(unilang_mt::translate_with_retry(engine.as_ref(), &batch, 1))?;
-    let shown = match engine.mask_style() {
-        unilang_mt::MaskStyle::XmlTag => unilang_mt::mask::html_unescape(&out[0]),
-        unilang_mt::MaskStyle::Brackets => out[0].clone(),
-    };
-    Ok((shown, t0.elapsed().as_millis()))
+
+    let masker = unilang_mt::Masker::default_mod_placeholders();
+    let mut last_err: Option<unilang_mt::EngineError> = None;
+
+    for (idx, cand) in candidates.iter().enumerate() {
+        if cfg.kind == Kind::Openai {
+            cfg.base_url = cand.clone();
+        }
+        let built = cfg.build()?;
+        let engine = built.engine();
+        let style = engine.mask_style();
+        let masked = masker.mask(text, style);
+        let batch = unilang_mt::Batch {
+            texts: vec![masked.text.clone()],
+            source_lang: "en".into(),
+            target_lang: unilang_core::lang::canonical(target_lang),
+        };
+        let t0 = std::time::Instant::now();
+        match rt.block_on(unilang_mt::translate_with_retry(engine.as_ref(), &batch, 1)) {
+            Ok(out) => {
+                let ms = t0.elapsed().as_millis();
+                if cfg.kind == Kind::Openai
+                    && let Some(used) = cand
+                    && c.base_url.as_deref().map(str::trim) != Some(used.as_str())
+                {
+                    resolved_base_url = Some(used.clone());
+                }
+                let placeholders_checked = masked.spans.len();
+                if placeholders_checked == 0 {
+                    let shown = match style {
+                        unilang_mt::MaskStyle::XmlTag => unilang_mt::mask::html_unescape(&out[0]),
+                        unilang_mt::MaskStyle::Brackets => out[0].clone(),
+                    };
+                    return Ok(TestResult {
+                        text: shown,
+                        ms,
+                        placeholders_checked: 0,
+                        placeholders_ok: true,
+                        placeholder_warning: None,
+                        resolved_base_url,
+                    });
+                }
+                match unilang_mt::Masker::unmask(&out[0], &masked, style) {
+                    Ok(restored) => {
+                        return Ok(TestResult {
+                            text: restored,
+                            ms,
+                            placeholders_checked,
+                            placeholders_ok: true,
+                            placeholder_warning: None,
+                            resolved_base_url,
+                        });
+                    }
+                    Err(me) => {
+                        let shown = match style {
+                            unilang_mt::MaskStyle::XmlTag => unilang_mt::mask::html_unescape(&out[0]),
+                            unilang_mt::MaskStyle::Brackets => out[0].clone(),
+                        };
+                        return Ok(TestResult {
+                            text: shown,
+                            ms,
+                            placeholders_checked,
+                            placeholders_ok: false,
+                            placeholder_warning: Some(me.to_string()),
+                            resolved_base_url,
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                let is_404 = matches!(e, unilang_mt::EngineError::Client { status: 404, .. });
+                if cfg.kind == Kind::Openai && is_404 && idx + 1 < candidates.len() {
+                    last_err = Some(e);
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| unilang_mt::EngineError::Network("试翻失败".into())))
 }
 
 #[cfg(test)]

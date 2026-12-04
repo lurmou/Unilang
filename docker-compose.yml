@@ -1,0 +1,22 @@
+services:
+  unilang:
+    build: .
+    container_name: unilang
+    restart: unless-stopped
+    ports:
+      - "47821:47821"
+    environment:
+      # 支持明文或 sha256:<64位十六进制哈希>；留空则无密码（仅建议在 Tailscale/WireGuard 内网或前置鉴权反代下留空）
+      UNILANG_PASSWORD: "change-me-strong-password"
+      UNILANG_HOST: "0.0.0.0"
+      UNILANG_PORT: "47821"
+      TZ: "Asia/Shanghai"
+    volumes:
+      # SQLite 数据库、engines.toml、settings.toml、自动备份与上传的 Mod 均持久保存在此目录
+      - ./data:/data
+
+# ── 如需公网 HTTPS + 手机 PWA 安装，可在前面套一层 Caddy 反向代理 ──
+# Caddyfile 示例：
+#   translate.example.com {
+#       reverse_proxy unilang:47821
+#   }

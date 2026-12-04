@@ -20,12 +20,21 @@ use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 const HIDDEN_ARG: &str = "--hidden";
 
 fn log(data_dir: &Path, msg: &str) {
+    let path = data_dir.join("desktop.log");
+    // 超过 2 MB 时自动轮转一次，避免日志长期无限膨胀。
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
+        let _ = std::fs::rename(&path, data_dir.join("desktop.log.1"));
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(data_dir.join("desktop.log"))
+        .open(&path)
     {
-        let _ = writeln!(f, "{msg}");
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{ts}] {msg}");
     }
 }
 
@@ -35,12 +44,14 @@ fn ensure_server(data_dir: &Path) -> anyhow::Result<(String, bool)> {
         return Ok((format!("http://127.0.0.1:{}/", i.port), false));
     }
     let cfg = unilang_server::ServeConfig {
+        host: "127.0.0.1".into(),
         port: unilang_server::DEFAULT_PORT,
         db: unilang_ops::env::default_db()?,
         engines: unilang_ops::env::default_engines()?,
         data_dir: data_dir.to_path_buf(),
         profiles: None,
         scheduler: true,
+        password: None,
     };
     let (tx, rx) = std::sync::mpsc::channel::<anyhow::Result<u16>>();
     let dir = data_dir.to_path_buf();
@@ -123,12 +134,30 @@ fn main() {
         ))
         .setup(move |app| {
             let parsed: tauri::Url = url.parse()?;
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed))
+            let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed))
                 .title("Unilang")
                 .inner_size(1440.0, 900.0)
                 .min_inner_size(960.0, 600.0)
                 .visible(!hidden)
                 .build()?;
+            let drop_win = win.clone();
+            win.on_window_event(move |ev| {
+                if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = ev {
+                    let dirs: Vec<String> = paths
+                        .iter()
+                        .filter(|p| p.is_dir())
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    if !dirs.is_empty()
+                        && let Ok(payload) = serde_json::to_string(&dirs)
+                    {
+                        let js = format!(
+                            "window.dispatchEvent(new CustomEvent('unilang:drop-folders',{{detail:{{paths:{payload}}}}}));"
+                        );
+                        let _ = drop_win.eval(&js);
+                    }
+                }
+            });
 
             let open = MenuItem::with_id(app, "open", "打开 Unilang", true, None::<&str>)?;
             let auto_on = app.autolaunch().is_enabled().unwrap_or(false);

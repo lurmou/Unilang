@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -49,6 +50,12 @@ pub enum JobKind {
         no_examples: bool,
         #[serde(default)]
         no_neighbors: bool,
+        /// 关闭同批重复原文去重合并（默认 false = 开启合并省 Token）。
+        #[serde(default)]
+        no_dedup: bool,
+        /// 显式开启同实体描述/名称上下文（默认 false，仅对适配器声明的游戏生效）。
+        #[serde(default)]
+        with_related: bool,
     },
     Export {
         mod_id: i64,
@@ -98,6 +105,14 @@ pub enum JobKind {
         mod_id: i64,
         out: Option<String>,
     },
+    /// 批量 AI 巡检：结合游戏官方背景、Mod 背景与术语表只标出疑点与建议，不覆盖译文。
+    AiAudit {
+        mod_id: i64,
+        llm: Option<String>,
+        limit: Option<usize>,
+        #[serde(default)]
+        only: Option<Vec<i64>>,
+    },
 }
 
 /// mod 名字里只留字母数字和 `-_`，用作导出目录名。
@@ -145,6 +160,7 @@ impl JobKind {
             JobKind::Vanilla { game, .. } => format!("导入本体官译（{game}）"),
             JobKind::TermExtract { mod_id, .. } => format!("提取候选术语 mod #{mod_id}"),
             JobKind::ParatranzExport { mod_id, .. } => format!("导出到 ParaTranz mod #{mod_id}"),
+            JobKind::AiAudit { mod_id, .. } => format!("AI 批量巡检 mod #{mod_id}"),
         }
     }
 }
@@ -156,6 +172,7 @@ pub enum JobState {
     Running,
     Done,
     Failed,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -205,7 +222,7 @@ impl Jobs {
         if let Some(s) = summary {
             j.summary = s;
         }
-        if matches!(state, JobState::Done | JobState::Failed) {
+        if matches!(state, JobState::Done | JobState::Failed | JobState::Cancelled) {
             j.finished_at = Some(now());
         }
         Some(j.clone())
@@ -241,10 +258,13 @@ pub enum Notice {
     },
 }
 
+type ActiveCancel = Arc<Mutex<Option<(u64, Arc<AtomicBool>)>>>;
+
 pub struct Runner {
     pub jobs: Arc<Mutex<Jobs>>,
     tx: std::sync::mpsc::Sender<u64>,
     pub events: broadcast::Sender<String>,
+    active_cancel: ActiveCancel,
 }
 
 pub struct Paths {
@@ -264,9 +284,11 @@ fn emit(events: &broadcast::Sender<String>, n: &Notice) {
 impl Runner {
     pub fn start(paths: Paths, reg: Arc<Registry>, events: broadcast::Sender<String>) -> Runner {
         let jobs = Arc::new(Mutex::new(Jobs::default()));
+        let active_cancel: ActiveCancel = Arc::new(Mutex::new(None));
         let (tx, rx) = std::sync::mpsc::channel::<u64>();
         let worker_jobs = jobs.clone();
         let worker_events = events.clone();
+        let worker_cancel = active_cancel.clone();
         std::thread::Builder::new()
             .name("unilang-jobs".into())
             .spawn(move || {
@@ -280,19 +302,31 @@ impl Runner {
                 while let Ok(id) = rx.recv() {
                     let kind = {
                         let mut j = worker_jobs.lock().expect("任务表锁");
+                        if j.get(id).is_none_or(|x| x.state == JobState::Cancelled) {
+                            continue;
+                        }
                         let Some(job) = j.set(id, JobState::Running, None) else {
                             continue;
                         };
                         emit(&worker_events, &Notice::Job { job: job.clone() });
                         job.kind
                     };
+                    let cancel_flag = Arc::new(AtomicBool::new(false));
+                    *worker_cancel.lock().expect("取消锁") = Some((id, cancel_flag.clone()));
                     let res = match store.as_mut() {
-                        Some(s) => run(s, &reg, &paths, &kind),
+                        Some(s) => run(s, &reg, &paths, &kind, &cancel_flag),
                         None => Err(anyhow::anyhow!("数据库不可用")),
                     };
+                    *worker_cancel.lock().expect("取消锁") = None;
+                    let was_cancelled = cancel_flag.load(Ordering::Relaxed);
                     let (state, summary, mod_id) = match res {
+                        Ok((s, m)) if was_cancelled => (JobState::Cancelled, s, m),
                         Ok((s, m)) => (JobState::Done, s, m),
-                        Err(e) => (JobState::Failed, format!("{e:#}"), None),
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            crate::diag::log_warn(&format!("后台任务 #{id} 失败：{msg}"));
+                            (JobState::Failed, msg, None)
+                        }
                     };
                     let job = worker_jobs
                         .lock()
@@ -305,7 +339,33 @@ impl Runner {
                 }
             })
             .expect("启动任务线程");
-        Runner { jobs, tx, events }
+        Runner {
+            jobs,
+            tx,
+            events,
+            active_cancel,
+        }
+    }
+
+    /// 取消排队中或正在运行的任务（运行中任务会在当前批次落库后安全停跑）。
+    pub fn cancel(&self, id: u64) -> Option<Job> {
+        if let Some((active_id, flag)) = self.active_cancel.lock().expect("取消锁").as_ref()
+            && *active_id == id
+        {
+            flag.store(true, Ordering::Relaxed);
+            let mut j = self.jobs.lock().expect("任务表锁");
+            let job = j.set(id, JobState::Running, Some("正在安全停止（当前批次完成后退出）…".into()))?;
+            emit(&self.events, &Notice::Job { job: job.clone() });
+            return Some(job);
+        }
+        let mut j = self.jobs.lock().expect("任务表锁");
+        let cur = j.get(id)?;
+        if cur.state == JobState::Queued {
+            let job = j.set(id, JobState::Cancelled, Some("已在排队时取消".into()))?;
+            emit(&self.events, &Notice::Job { job: job.clone() });
+            return Some(job);
+        }
+        None
     }
 
     pub fn submit(&self, kind: JobKind, scheduled: bool) -> Job {
@@ -353,6 +413,20 @@ fn translate_lines(r: &unilang_ops::translate::Report) -> Vec<String> {
         r.considered, r.mt_filled, r.llm_filled, r.doubtful, r.cache_hits
     )];
     out.extend(r.sent.iter().map(|(e, n)| format!("{e} 发送 {n} 字符")));
+    if r.prompt_tokens > 0 || r.completion_tokens > 0 {
+        out.push(format!(
+            "大模型消耗 {} tokens（输入 {} / 输出 {}）",
+            r.prompt_tokens + r.completion_tokens,
+            r.prompt_tokens,
+            r.completion_tokens
+        ));
+    }
+    if r.refused > 0 {
+        out.push(format!("模型安全拒答隔离 {} 条（已记入未完成，其余条目不受影响）", r.refused));
+    }
+    if r.cancelled {
+        out.push("任务已手动取消（已完成批次已保存到数据库，下次可继续断点续翻）".into());
+    }
     out.extend(r.skipped.iter().map(|(e, w)| format!("跳过 {e}：{w}")));
     if !r.failed.is_empty() {
         out.push(format!("未完成 {} 条", r.failed.len()));
@@ -366,6 +440,7 @@ fn run(
     reg: &Registry,
     paths: &Paths,
     kind: &JobKind,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<(String, Option<i64>)> {
     use unilang_ops as ops;
     Ok(match kind {
@@ -432,6 +507,8 @@ fn run(
             no_terms,
             no_examples,
             no_neighbors,
+            no_dedup,
+            with_related,
         } => {
             let m = store
                 .get_mod(*mod_id)?
@@ -443,6 +520,18 @@ fn run(
                 no_mt: *no_mt,
             };
             let (mt, llm, mut notes) = engines_for(paths, &pick, true)?;
+            let settings = crate::Settings::load(&paths.settings).unwrap_or_default();
+            let extra_protect = ops::translate::compile_protect(&settings.protect_patterns)?;
+            let to_rules = |v: &[crate::TextRule]| -> Vec<ops::translate::ReplaceRule> {
+                v.iter()
+                    .filter(|r| r.enabled && !r.pattern.is_empty())
+                    .map(|r| ops::translate::ReplaceRule {
+                        pattern: r.pattern.clone(),
+                        replace: r.replace.clone(),
+                        regex: r.regex,
+                    })
+                    .collect()
+            };
             let opts = ops::translate::Options {
                 limit: *limit,
                 only: only.as_ref().map(|v| v.iter().copied().collect()),
@@ -450,7 +539,13 @@ fn run(
                     terms: !*no_terms,
                     examples: !*no_examples,
                     neighbors: !*no_neighbors,
+                    related: *with_related,
                 },
+                dedup_source: !*no_dedup,
+                cancel: Some(cancel.clone()),
+                extra_protect,
+                pre_replace: to_rules(&settings.pre_replace),
+                post_replace: to_rules(&settings.post_replace),
                 ..Default::default()
             };
             let r = ops::translate::translate(
@@ -695,6 +790,141 @@ fn run(
             let r = ops::terms::extract(store, *mod_id, min.unwrap_or(3))?;
             (
                 format!("候选 {} 个，新增 {}（未确认）", r.candidates, r.inserted),
+                Some(*mod_id),
+            )
+        }
+        JobKind::AiAudit {
+            mod_id,
+            llm,
+            limit,
+            only,
+        } => {
+            let m = store
+                .get_mod(*mod_id)?
+                .with_context(|| format!("没有 mod #{mod_id}"))?;
+            let cfg = ops::env::load_engines_or_empty(&paths.engines)?;
+            let picked = llm
+                .as_deref()
+                .and_then(|eid| cfg.get(eid))
+                .filter(|e| e.kind == unilang_mt::config::Kind::Openai)
+                .or_else(|| {
+                    cfg.engines
+                        .iter()
+                        .find(|e| e.enabled && e.kind == unilang_mt::config::Kind::Openai)
+                })
+                .cloned()
+                .context("没有可用的大模型引擎，请先在「引擎」页配置并启用一个 OpenAI 兼容模型")?;
+            let client = picked.build_llm()?;
+            let res = store.resources(*mod_id)?;
+            let (src_lang, tgt_lang) = res
+                .first()
+                .map(|r| (r.source_lang.clone(), r.target_lang.clone()))
+                .unwrap_or_else(|| ("en".into(), "zh-Hans".into()));
+            let game_brief = store.game_brief(&m.game_id).ok().flatten();
+            let mod_brief = store.mod_brief(*mod_id).ok().flatten();
+            let langs = ops::terms::Langs::new(&src_lang, &tgt_lang);
+            let matcher = ops::terms::matcher(store, &m.game_id, Some(*mod_id), &langs)?;
+            let only_set: Option<std::collections::HashSet<i64>> =
+                only.as_ref().map(|v| v.iter().copied().collect());
+            let page = store.browse_units(
+                *mod_id,
+                &unilang_store::UnitFilter {
+                    states: vec![
+                        unilang_core::State::Draft,
+                        unilang_core::State::Translated,
+                        unilang_core::State::Reviewed,
+                        unilang_core::State::NeedsReview,
+                    ],
+                    limit: 0,
+                    ..Default::default()
+                },
+            )?;
+            let max_units = limit.unwrap_or(200).clamp(1, 2000);
+            let candidates: Vec<unilang_mt::llm::AuditItem> = page
+                .items
+                .into_iter()
+                .filter(|u| only_set.as_ref().is_none_or(|s| s.contains(&u.unit_id)))
+                .filter_map(|u| {
+                    let t = u.text.filter(|s| !s.trim().is_empty())?;
+                    Some(unilang_mt::llm::AuditItem {
+                        id: u.unit_id,
+                        key: u.key,
+                        source: u.source,
+                        text: t,
+                    })
+                })
+                .take(max_units)
+                .collect();
+            if candidates.is_empty() {
+                return Ok(("没有可巡检的已译条目".into(), None));
+            }
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let total = candidates.len();
+            let mut audited = 0usize;
+            let mut flagged = 0usize;
+            let mut total_prompt = 0u64;
+            let mut total_comp = 0u64;
+            let month = unilang_mt::engines::utc_month_now();
+            for chunk in candidates.chunks(20) {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut seen_terms = std::collections::HashSet::new();
+                let mut batch_terms: Vec<(String, String)> = Vec::new();
+                for item in chunk {
+                    for t in matcher.relevant(&item.source) {
+                        if seen_terms.insert(t.source.clone()) {
+                            batch_terms.push((t.source.clone(), t.target.clone()));
+                        }
+                    }
+                }
+                let ctx = unilang_mt::llm::Context {
+                    game: Some(m.game_id.clone()),
+                    game_brief: game_brief.clone(),
+                    mod_name: Some(m.name.clone()),
+                    mod_brief: mod_brief.clone(),
+                    terms: batch_terms,
+                    examples: Vec::new(),
+                };
+                let (flags, usage) =
+                    rt.block_on(client.audit_batch(chunk, &src_lang, &tgt_lang, &ctx))?;
+                total_prompt += usage.prompt;
+                total_comp += usage.completion;
+                for f in flags {
+                    let _ = ops::edit::set_doubt(store, f.id, true, "ai-audit");
+                    let existing = store
+                        .unit_note(f.id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let line = if f.suggestion.trim().is_empty() {
+                        format!("[AI巡检] {}", f.reason.trim())
+                    } else {
+                        format!("[AI巡检] {} → 建议：{}", f.reason.trim(), f.suggestion.trim())
+                    };
+                    let next_note = if existing.trim().is_empty() {
+                        line
+                    } else if existing.contains(&line) {
+                        existing
+                    } else {
+                        format!("{existing}\n{line}")
+                    };
+                    let _ = store.set_unit_note(f.id, &next_note);
+                    flagged += 1;
+                }
+                audited += chunk.len();
+            }
+            if total_prompt > 0 || total_comp > 0 {
+                let _ = store.add_tokens(&picked.id, &month, total_prompt, total_comp);
+            }
+            let cancelled = cancel.load(Ordering::Relaxed);
+            (
+                format!(
+                    "{}巡检 {audited}/{total} 条，标出 {flagged} 条疑点（已标「有疑问」并写入校对备注）",
+                    if cancelled { "已取消：" } else { "" }
+                ),
                 Some(*mod_id),
             )
         }

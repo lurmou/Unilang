@@ -17,6 +17,12 @@ pub enum Action {
     Doubt(bool),
     /// 采用 mod 自带的译文（作为人工修改，会加锁）。
     AdoptBaseline,
+    /// 安全自动修整格式（零宽字符、误加真换行、丢失首尾空格）。
+    Autofix,
+    /// 中英文混排自动排版（盘古之白，跳过占位符与富文本标签）。
+    FormatCjk,
+    /// 一键简繁互转（`traditional = false` 繁→简，`true` 简→繁；自动跳过非中文标签）。
+    ConvertZh { traditional: bool },
 }
 
 impl Action {
@@ -27,6 +33,10 @@ impl Action {
             Action::Doubt(true) => "批量标疑问",
             Action::Doubt(false) => "批量取消疑问",
             Action::AdoptBaseline => "批量采用自带版",
+            Action::Autofix => "自动修整格式",
+            Action::FormatCjk => "中英排版规范",
+            Action::ConvertZh { traditional: false } => "批量繁转简",
+            Action::ConvertZh { traditional: true } => "批量简转繁",
         }
     }
 }
@@ -75,6 +85,44 @@ pub fn apply(
                 Some(b) => edit::set_text(store, reg, id, &b, "bulk").map(|_| ()),
                 None => Err(anyhow::anyhow!("没有自带译文，或已经一致")),
             },
+            Action::Autofix => match store.unit_view(id)?.and_then(|(_, _, v)| {
+                let text = v.text.as_deref()?;
+                unilang_qa::autofix(&v.source, text)
+            }) {
+                Some(fixed) => edit::set_text(store, reg, id, &fixed, "autofix").map(|_| ()),
+                None => Err(anyhow::anyhow!("无需自动修整")),
+            },
+            Action::FormatCjk => {
+                let pats = store
+                    .get_mod(mod_id)?
+                    .and_then(|m| reg.get(&m.game_id).ok())
+                    .map(|p| p.placeholders.clone())
+                    .unwrap_or_default();
+                match store.unit_view(id)?.and_then(|(_, _, v)| {
+                    let text = v.text.as_deref()?;
+                    unilang_qa::format_cjk_spacing(text, &pats)
+                }) {
+                    Some(fixed) => edit::set_text(store, reg, id, &fixed, "format_cjk").map(|_| ()),
+                    None => Err(anyhow::anyhow!("排版已规范")),
+                }
+            }
+            Action::ConvertZh { traditional } => {
+                let variant = if traditional {
+                    zhconv::Variant::ZhTW
+                } else {
+                    zhconv::Variant::ZhCN
+                };
+                match store.unit_view(id)?.and_then(|(_, _, v)| {
+                    let text = v.text.as_deref()?;
+                    let converted = zhconv::zhconv(text, variant);
+                    (converted != text).then_some(converted)
+                }) {
+                    Some(converted) => {
+                        edit::set_text(store, reg, id, &converted, "zhconv").map(|_| ())
+                    }
+                    None => Err(anyhow::anyhow!("无需转换")),
+                }
+            }
         };
         match r {
             Ok(()) => rep.done += 1,
@@ -207,6 +255,79 @@ pub fn replace_apply(
     Ok(rep)
 }
 
+#[derive(Debug, Clone)]
+pub struct GlobalReplaceHit {
+    pub mod_id: i64,
+    pub mod_name: String,
+    pub unit_id: i64,
+    pub key: String,
+    pub old: String,
+    pub new: String,
+    pub locked: bool,
+}
+
+/// 跨全部 Mod 搜索译文并预览替换结果。
+pub fn global_replace_preview(
+    store: &Store,
+    spec: &ReplaceSpec,
+    limit: usize,
+) -> Result<(usize, Vec<GlobalReplaceHit>)> {
+    let re = spec.compile()?;
+    let mut total = 0;
+    let mut out = Vec::new();
+    for m in store.mods()? {
+        let page = store.browse_units(
+            m.id,
+            &unilang_store::UnitFilter {
+                limit: 0,
+                ..Default::default()
+            },
+        )?;
+        for v in page.items {
+            let Some(text) = v.text else { continue };
+            if !re.is_match(&text) {
+                continue;
+            }
+            let new = spec.apply_to(&re, &text);
+            if new == text {
+                continue;
+            }
+            total += 1;
+            if out.len() < limit {
+                out.push(GlobalReplaceHit {
+                    mod_id: m.id,
+                    mod_name: m.name.clone(),
+                    unit_id: v.unit_id,
+                    key: v.key,
+                    old: text,
+                    new,
+                    locked: v.status.locked,
+                });
+            }
+        }
+    }
+    Ok((total, out))
+}
+
+/// 跨 Mod 执行批量替换：按 mod_id 分组调用 `replace_apply`，每个 Mod 各自建独立撤销批次。
+pub fn global_replace_apply(
+    store: &mut Store,
+    reg: &Registry,
+    items: &[(i64, i64)],
+    spec: &ReplaceSpec,
+) -> Result<Vec<(i64, BulkReport)>> {
+    let mut by_mod: std::collections::BTreeMap<i64, Vec<i64>> = std::collections::BTreeMap::new();
+    for &(mid, uid) in items {
+        by_mod.entry(mid).or_default().push(uid);
+    }
+    let mut reports = Vec::new();
+    for (mid, ids) in by_mod {
+        let rep = replace_apply(store, reg, mid, &ids, spec)?;
+        reports.push((mid, rep));
+    }
+    Ok(reports)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,6 +450,21 @@ mod tests {
                 10
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn convert_zh_roundtrip_and_undo() {
+        let (_d, mut s, reg, m, ids) = setup();
+        edit::set_text(&mut s, &reg, ids[0], "潛水服 [color:red]測試[/color]", "t").unwrap();
+        let r = apply(&mut s, &reg, m, &ids, Action::ConvertZh { traditional: false }).unwrap();
+        assert_eq!(r.done, 1);
+        let after = s.unit_view(ids[0]).unwrap().unwrap().2.text.unwrap();
+        assert_eq!(after, "潜水服 [color:red]测试[/color]");
+        s.undo_apply(r.batch.unwrap(), "t").unwrap();
+        assert_eq!(
+            s.unit_view(ids[0]).unwrap().unwrap().2.text.as_deref(),
+            Some("潛水服 [color:red]測試[/color]")
         );
     }
 }

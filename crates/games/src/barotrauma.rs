@@ -13,8 +13,8 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 use crate::{
-    EnabledMod, Game, GameError, InstallReport, PACK_MARKER, PackFile, Result, TextFile, backup,
-    io, write_atomic,
+    EnabledMod, EntityRef, EntityRole, Game, GameError, GameMeta, InstallReport, PACK_MARKER,
+    PackFile, Result, TextFile, backup, io, write_atomic,
 };
 
 pub const PACK_FOLDER: &str = "UnilangAutoCN";
@@ -71,6 +71,229 @@ fn read_text(path: &Path) -> Result<String> {
     let bytes = std::fs::read(path).map_err(io(path))?;
     let s = String::from_utf8_lossy(&bytes).into_owned();
     Ok(s.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(s))
+}
+
+type EntityMember = (&'static str, EntityRole, &'static str);
+type EntityFamily = (&'static str, &'static [EntityMember]);
+
+/// 潜渊症官方 Text XML 标签家族：(类别名, [(前缀, 角色, 中文标签)])。
+/// 严格按游戏规范配对，不做模糊词干猜测。
+const ENTITY_FAMILIES: &[EntityFamily] = &[
+    (
+        "entity",
+        &[
+            ("entityname", EntityRole::Name, "物品名称"),
+            ("entitydescription", EntityRole::Description, "物品描述"),
+        ],
+    ),
+    (
+        "affliction",
+        &[
+            ("afflictionname", EntityRole::Name, "病症名称"),
+            ("afflictiondescription", EntityRole::Description, "病症描述"),
+            ("afflictioncauseofdeath", EntityRole::Detail, "病症死因"),
+            ("afflictioncauseofdeathself", EntityRole::Detail, "自致死因"),
+        ],
+    ),
+    (
+        "talent",
+        &[
+            ("talentname", EntityRole::Name, "天赋名称"),
+            ("talentdescription", EntityRole::Description, "天赋描述"),
+        ],
+    ),
+    (
+        "job",
+        &[
+            ("jobname", EntityRole::Name, "职业名称"),
+            ("jobdescription", EntityRole::Description, "职业描述"),
+        ],
+    ),
+    (
+        "skill",
+        &[
+            ("skillname", EntityRole::Name, "技能名称"),
+            ("skilldescription", EntityRole::Description, "技能描述"),
+        ],
+    ),
+    (
+        "mission",
+        &[
+            ("missionname", EntityRole::Name, "任务名称"),
+            ("missiondescription", EntityRole::Description, "任务描述"),
+            ("missionsuccess", EntityRole::Detail, "任务成功"),
+            ("missionfailure", EntityRole::Detail, "任务失败"),
+        ],
+    ),
+    (
+        "upgrade",
+        &[
+            ("upgradename", EntityRole::Name, "升级名称"),
+            ("upgradedescription", EntityRole::Description, "升级描述"),
+        ],
+    ),
+    (
+        "character",
+        &[
+            ("charactername", EntityRole::Name, "角色名称"),
+            ("character", EntityRole::Name, "角色名称"),
+            ("characterdescription", EntityRole::Description, "角色描述"),
+        ],
+    ),
+];
+
+/// 按潜渊症官方 XML 标签规范解析同实体归属。
+pub fn entity_ref(key: &str) -> Option<EntityRef> {
+    let trimmed = key.trim();
+    let (prefix, rest) = trimmed.split_once('.')?;
+    let id_raw = rest.trim();
+    if id_raw.is_empty() {
+        return None;
+    }
+    let p_low = prefix.to_ascii_lowercase();
+    let id_low = id_raw.to_ascii_lowercase();
+
+    // 派系标签使用 `faction.<id>` / `faction.<id>.shortdescription` / `faction.<id>.description`
+    if p_low == "faction" {
+        if let Some(stem) = id_low.strip_suffix(".shortdescription")
+            && !stem.is_empty()
+        {
+            return Some(EntityRef {
+                entity_id: format!("faction:{stem}"),
+                role: EntityRole::Description,
+                label: "派系简介",
+            });
+        }
+        if let Some(stem) = id_low.strip_suffix(".description")
+            && !stem.is_empty()
+        {
+            return Some(EntityRef {
+                entity_id: format!("faction:{stem}"),
+                role: EntityRole::Description,
+                label: "派系描述",
+            });
+        }
+        if !id_low.contains('.') {
+            return Some(EntityRef {
+                entity_id: format!("faction:{id_low}"),
+                role: EntityRole::Name,
+                label: "派系名称",
+            });
+        }
+        return None;
+    }
+
+    for (cat, members) in ENTITY_FAMILIES {
+        for (mp, role, label) in *members {
+            if p_low == *mp {
+                return Some(EntityRef {
+                    entity_id: format!("{cat}:{id_low}"),
+                    role: *role,
+                    label,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// 返回潜渊症中与 `key` 同实体的其他精确候选 key（全部小写，不含自身）。
+pub fn related_keys(key: &str) -> Vec<String> {
+    let trimmed = key.trim();
+    let Some((prefix, rest)) = trimmed.split_once('.') else {
+        return Vec::new();
+    };
+    let id_low = rest.trim().to_ascii_lowercase();
+    if id_low.is_empty() {
+        return Vec::new();
+    }
+    let p_low = prefix.to_ascii_lowercase();
+    let self_low = format!("{p_low}.{id_low}");
+
+    if p_low == "faction" {
+        let stem = id_low
+            .strip_suffix(".shortdescription")
+            .or_else(|| id_low.strip_suffix(".description"))
+            .unwrap_or(&id_low);
+        if stem.is_empty() || stem.contains('.') {
+            return Vec::new();
+        }
+        return [
+            format!("faction.{stem}"),
+            format!("faction.{stem}.shortdescription"),
+            format!("faction.{stem}.description"),
+        ]
+        .into_iter()
+        .filter(|k| k != &self_low)
+        .collect();
+    }
+
+    for (_cat, members) in ENTITY_FAMILIES {
+        if members.iter().any(|(mp, _, _)| p_low == *mp) {
+            return members
+                .iter()
+                .map(|(mp, _, _)| format!("{mp}.{id_low}"))
+                .filter(|k| k != &self_low)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+/// 潜渊症静态元信息实现（统一收口实体配对、交稿分组名与专有名词前缀）。
+pub struct BarotraumaMeta;
+
+pub static BAROTRAUMA_META: BarotraumaMeta = BarotraumaMeta;
+
+impl GameMeta for BarotraumaMeta {
+    fn id(&self) -> &'static str {
+        "barotrauma"
+    }
+
+    fn entity_ref(&self, key: &str) -> Option<EntityRef> {
+        entity_ref(key)
+    }
+
+    fn related_keys(&self, key: &str) -> Vec<String> {
+        related_keys(key)
+    }
+
+    fn key_group_label(&self, key: &str) -> Option<&'static str> {
+        let prefix = key.split('.').next().unwrap_or(key).to_ascii_lowercase();
+        match prefix.as_str() {
+            "entityname" => Some("物品名称"),
+            "entitydescription" => Some("物品描述"),
+            "talentname" => Some("天赋名称"),
+            "talentdescription" => Some("天赋描述"),
+            "afflictionname" => Some("病症名称"),
+            "afflictiondescription" => Some("病症描述"),
+            "afflictioncauseofdeath" | "afflictioncauseofdeathself" => Some("死因"),
+            "jobname" | "jobdescription" => Some("职业"),
+            "skillname" | "skilldescription" => Some("技能"),
+            "missionname" | "missiondescription" | "missionsuccess" | "missionfailure" => {
+                Some("任务")
+            }
+            "upgradename" | "upgradedescription" => Some("升级"),
+            "eventtext" => Some("事件"),
+            "npcconversation" | "dialog" => Some("对话"),
+            _ => None,
+        }
+    }
+
+    fn is_proper_noun_key(&self, key: &str) -> bool {
+        let low = key.trim().to_ascii_lowercase();
+        matches!(
+            low.split('.').next(),
+            Some(
+                "entityname"
+                    | "talentname"
+                    | "afflictionname"
+                    | "jobname"
+                    | "skillname"
+                    | "charactername"
+            )
+        )
+    }
 }
 
 /// Barotrauma 的语言名 → 规范标签。
@@ -695,5 +918,41 @@ mod tests {
         let b = g.pack_text_path(&mods[2], "Loc/English.xml");
         assert_eq!(a, "Texts/001_Mod_A/Texts_English.xml");
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn entity_ref_and_related_keys_follow_barotrauma_spec() {
+        let name = entity_ref("EntityName.DivingSuit").unwrap();
+        let desc = entity_ref("entitydescription.divingsuit").unwrap();
+        assert_eq!(name.entity_id, "entity:divingsuit");
+        assert_eq!(name.role, EntityRole::Name);
+        assert_eq!(desc.entity_id, name.entity_id);
+        assert_eq!(desc.role, EntityRole::Description);
+        assert_eq!(
+            related_keys("entityname.divingsuit"),
+            vec!["entitydescription.divingsuit"]
+        );
+
+        // 病症家族含死因提示
+        let aff = related_keys("afflictionname.burn");
+        assert_eq!(
+            aff,
+            vec![
+                "afflictiondescription.burn",
+                "afflictioncauseofdeath.burn",
+                "afflictioncauseofdeathself.burn"
+            ]
+        );
+
+        // 派系标签
+        let fac = entity_ref("faction.coalition.shortdescription").unwrap();
+        assert_eq!(fac.entity_id, "faction:coalition");
+        assert_eq!(fac.role, EntityRole::Description);
+        assert!(related_keys("faction.coalition").contains(&"faction.coalition.description".to_owned()));
+
+        // 未声明的普通 UI key 与其他游戏一律返回 None / 空
+        assert!(entity_ref("sp.button.start").is_none());
+        assert!(entity_ref("entityname.").is_none());
+        assert!(crate::entity_ref("rimworld", "entityname.divingsuit").is_none());
     }
 }

@@ -178,6 +178,92 @@ pub fn existing_keys(
     out
 }
 
+/// 词条在所属游戏实体中的角色（由具体游戏适配器显式声明，不做全局模糊猜词干）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EntityRole {
+    /// 实体主名称（如物品名、天赋名、病症名、职业名等）
+    Name,
+    /// 实体说明/描述（如物品描述、天赋描述、病症描述等）
+    Description,
+    /// 同实体其他附属字段（如病症死因、任务成功/失败说明等）
+    Detail,
+}
+
+impl EntityRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Description => "description",
+            Self::Detail => "detail",
+        }
+    }
+}
+
+/// 游戏适配器显式声明的实体归属信息。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EntityRef {
+    /// 含类别命名空间的归一化实体标识（如 `"entity:divingsuit"`），防止跨类别误撞。
+    pub entity_id: String,
+    pub role: EntityRole,
+    /// 面向界面和提示词的中文角色标签（如 `"物品名称"`、`"物品描述"`）。
+    pub label: &'static str,
+}
+
+/// 游戏级静态元信息（不依赖游戏安装目录）：
+/// 统一收口各游戏专有的实体关联、交稿分组名与专有名词识别规则，避免在 ops/server 中散落硬编码。
+pub trait GameMeta: Sync {
+    fn id(&self) -> &'static str;
+    /// 解析 key 的同实体归属（如潜渊症 `entityname.X` ↔ `entitydescription.X`）。
+    fn entity_ref(&self, _key: &str) -> Option<EntityRef> {
+        None
+    }
+    /// 返回与 `key` 同实体的其他精确候选 key（全部小写，不含自身）。
+    fn related_keys(&self, _key: &str) -> Vec<String> {
+        Vec::new()
+    }
+    /// 交稿更新说明里按 key 归类时的可读中文分组名。
+    fn key_group_label(&self, _key: &str) -> Option<&'static str> {
+        None
+    }
+    /// 判断该 key 是否代表游戏专有名词（如物品名/天赋名/病症名），适合从本体官译沉淀为术语。
+    fn is_proper_noun_key(&self, _key: &str) -> bool {
+        false
+    }
+}
+
+/// 已注册的游戏静态元信息表；接入新游戏时只需在此追加一项。
+const META_REGISTRY: &[&dyn GameMeta] = &[&barotrauma::BAROTRAUMA_META];
+
+/// 按 `game_id` 查游戏静态元信息；未注册游戏返回 `None`。
+pub fn meta(game_id: &str) -> Option<&'static dyn GameMeta> {
+    META_REGISTRY
+        .iter()
+        .copied()
+        .find(|m| m.id().eq_ignore_ascii_case(game_id))
+}
+
+/// 按游戏适配器规则解析一条 key 的实体归属；未显式支持的游戏一律返回 `None`。
+pub fn entity_ref(game_id: &str, key: &str) -> Option<EntityRef> {
+    meta(game_id).and_then(|m| m.entity_ref(key))
+}
+
+/// 按游戏适配器规则返回同实体的其他精确候选 key（全部小写，供数据库精确查询）。
+pub fn related_keys(game_id: &str, key: &str) -> Vec<String> {
+    meta(game_id)
+        .map(|m| m.related_keys(key))
+        .unwrap_or_default()
+}
+
+/// 按游戏适配器规则返回 key 的可读分组名（供交稿更新说明归类）。
+pub fn key_group_label(game_id: &str, key: &str) -> Option<&'static str> {
+    meta(game_id).and_then(|m| m.key_group_label(key))
+}
+
+/// 按游戏适配器规则判断 key 是否适合沉淀为专有名词术语。
+pub fn is_proper_noun_key(game_id: &str, key: &str) -> bool {
+    meta(game_id).is_some_and(|m| m.is_proper_noun_key(key))
+}
+
 /// 按名字取适配器。
 pub fn open(id: &str, game_dir: PathBuf) -> Result<Box<dyn Game>> {
     match id {

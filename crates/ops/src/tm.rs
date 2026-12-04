@@ -140,15 +140,21 @@ pub fn pretranslate(store: &mut Store, mod_id: i64) -> Result<PretranslateReport
                     continue;
                 }
                 rep.considered += 1;
-                let Some(best) = s
-                    .tm_exact(&norm_hash(&u.source), &sl, &tl, &m.game_id)?
-                    .into_iter()
-                    .next()
-                else {
+                let hits = s.tm_exact(&norm_hash(&u.source), &sl, &tl, &m.game_id)?;
+                let Some(best) = hits.first() else {
                     continue;
                 };
+                // 短词（≤ 2 词且 ≤ 16 字符）在 TM 里存在多种不同译法时，填充后自动标疑问，防跨语境误覆盖。
+                let short_ambiguous = u.source.split_whitespace().count() <= 2
+                    && u.source.chars().count() <= 16
+                    && hits.iter().any(|h| h.target != best.target);
                 match status.apply(Event::MachineFill) {
-                    Ok(next) => {
+                    Ok(mut next) => {
+                        if short_ambiguous
+                            && let Ok(d) = next.apply(Event::MarkDoubt)
+                        {
+                            next = d;
+                        }
                         s.put_translation(
                             u.unit_id,
                             &r.target_lang,

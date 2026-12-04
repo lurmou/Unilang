@@ -3,8 +3,8 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -18,16 +18,73 @@ use tokio_stream::wrappers::BroadcastStream;
 use unilang_core::{ModStatus, State as UState, StateCounts};
 use unilang_store::{Store, UnitFilter, UnitView};
 
+use crate::api_ai::{
+    concordance_search, detect_mod_folder, game_brief_fetch_steam, game_brief_put,
+    mod_brief_fetch_steam, mod_brief_get, mod_brief_put, mod_terms_ai_extract, mod_terms_frequent,
+    quick_translate, related_for_unit, unit_assist, unit_prompt,
+};
 use crate::jobs::JobKind;
 use crate::{AppState, Settings};
 
-type S = State<Arc<AppState>>;
+pub(crate) type S = State<Arc<AppState>>;
 
-pub(crate) struct ApiError(StatusCode, String);
+pub(crate) struct ApiError(pub(crate) StatusCode, pub(crate) String);
+
+fn classify_error(status: StatusCode, msg: &str) -> (&'static str, bool) {
+    let lower = msg.to_ascii_lowercase();
+    if status == StatusCode::TOO_MANY_REQUESTS
+        || lower.contains("429")
+        || lower.contains("rate limit")
+        || msg.contains("限流")
+        || msg.contains("过于频繁")
+    {
+        return ("RATE_LIMITED", true);
+    }
+    if status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::GATEWAY_TIMEOUT
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || msg.contains("超时")
+    {
+        return ("TIMEOUT", true);
+    }
+    if status == StatusCode::UNAUTHORIZED || lower.contains("401") || msg.contains("令牌") {
+        return ("UNAUTHORIZED", false);
+    }
+    if lower.contains("api key") || lower.contains("invalid_api_key") || msg.contains("密钥") {
+        return ("AUTH_INVALID", false);
+    }
+    if lower.contains("sqlite_busy")
+        || lower.contains("database is locked")
+        || msg.contains("被占用")
+        || msg.contains("正在运行")
+    {
+        return ("FILE_LOCKED", true);
+    }
+    if status == StatusCode::NOT_FOUND {
+        return ("NOT_FOUND", false);
+    }
+    if status.is_server_error() {
+        return ("INTERNAL", true);
+    }
+    ("VALIDATION", false)
+}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({ "error": self.1 }))).into_response()
+        let (code, retryable) = classify_error(self.0, &self.1);
+        if self.0.is_server_error() {
+            crate::diag::log_error(&format!("API {} [{}]: {}", self.0.as_u16(), code, self.1));
+        }
+        (
+            self.0,
+            Json(json!({
+                "error": self.1,
+                "code": code,
+                "retryable": retryable,
+            })),
+        )
+            .into_response()
     }
 }
 
@@ -43,14 +100,14 @@ impl From<unilang_store::StoreError> for ApiError {
     }
 }
 
-fn not_found(what: &str) -> ApiError {
+pub(crate) fn not_found(what: &str) -> ApiError {
     ApiError(StatusCode::NOT_FOUND, format!("没有这个{what}"))
 }
 
-type R<T> = Result<Json<T>, ApiError>;
+pub(crate) type R<T> = Result<Json<T>, ApiError>;
 
-/// 在阻塞线程里用读连接做一件事。
-async fn db<T: Send + 'static>(
+/// 在阻塞线程里用写连接做一件事（修改/事务）。
+pub(crate) async fn db<T: Send + 'static>(
     st: &Arc<AppState>,
     f: impl FnOnce(&mut Store, &AppState) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
@@ -66,40 +123,125 @@ async fn db<T: Send + 'static>(
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }
 
+/// 在阻塞线程里从 WAL 只读连接池取一个连接做只读查询（不与写操作抢锁）。
+pub(crate) async fn db_read<T: Send + 'static>(
+    st: &Arc<AppState>,
+    f: impl FnOnce(&Store, &AppState) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let st = st.clone();
+    tokio::task::spawn_blocking(move || {
+        let idx = st
+            .read_rr
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % st.read_pool.len();
+        let store = st.read_pool[idx]
+            .lock()
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "只读数据库锁损坏".into()))?;
+        f(&store, &st)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
+
 // ───────────────────────────── 安全边界 ─────────────────────────────
 
-fn host_ok(headers: &HeaderMap, port: u16) -> bool {
+fn host_ok(headers: &HeaderMap, port: u16, server_mode: bool) -> bool {
     let Some(h) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return false;
     };
+    if server_mode {
+        return !h.trim().is_empty();
+    }
     h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}")
 }
 
-fn origin_ok(headers: &HeaderMap, port: u16) -> bool {
-    match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        None => true,
-        Some(o) => {
-            o == format!("http://127.0.0.1:{port}") || o == format!("http://localhost:{port}")
+fn origin_ok(headers: &HeaderMap, port: u16, server_mode: bool) -> bool {
+    let Some(o) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    if !server_mode {
+        return o == format!("http://127.0.0.1:{port}") || o == format!("http://localhost:{port}");
+    }
+    let expected_host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or(s).trim());
+    let origin_host = o
+        .strip_prefix("https://")
+        .or_else(|| o.strip_prefix("http://"))
+        .map(|s| s.split('/').next().unwrap_or(s));
+    matches!((expected_host, origin_host), (Some(eh), Some(oh)) if eh.eq_ignore_ascii_case(oh))
+}
+
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == name
+        {
+            return Some(v.trim());
         }
+    }
+    None
+}
+
+fn session_cookie_ok(headers: &HeaderMap, st: &AppState) -> bool {
+    let Some(v) = cookie_value(headers, "unilang_session") else {
+        return false;
+    };
+    st.sessions
+        .lock()
+        .map(|s| s.is_valid(v))
+        .unwrap_or(false)
+}
+
+fn client_ip(headers: &HeaderMap) -> String {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+        && let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty())
+    {
+        return first.to_owned();
+    }
+    if let Some(rip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let t = rip.trim();
+        if !t.is_empty() {
+            return t.to_owned();
+        }
+    }
+    "direct".into()
+}
+
+fn verify_password(input: &str, expected: &str) -> bool {
+    if let Some(hex_hash) = expected.strip_prefix("sha256:") {
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(Sha256::digest(input.as_bytes()));
+        constant_eq(&digest, &hex_hash.trim().to_ascii_lowercase())
+    } else {
+        constant_eq(input, expected)
     }
 }
 
-fn token_ok(req: &Request, token: &str) -> bool {
+fn token_ok(req: &Request, st: &AppState) -> bool {
+    if session_cookie_ok(req.headers(), st) {
+        return true;
+    }
     let bearer = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
-    if bearer.is_some_and(|b| constant_eq(b, token)) {
+    if bearer.is_some_and(|b| constant_eq(b, &st.token)) {
         return true;
     }
-    // EventSource 不能带请求头：只有事件流允许用查询参数传令牌。
-    req.uri().path() == "/api/events"
+    // EventSource 与浏览器文件下载不能带自定义请求头：允许用查询参数传令牌。
+    let path = req.uri().path();
+    (path == "/api/events" || path.ends_with("/export-zip"))
         && req
             .uri()
             .query()
             .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")))
-            .is_some_and(|t| constant_eq(t, token))
+            .is_some_and(|t| constant_eq(t, &st.token))
 }
 
 fn constant_eq(a: &str, b: &str) -> bool {
@@ -111,37 +253,39 @@ fn constant_eq(a: &str, b: &str) -> bool {
 }
 
 async fn guard(State(st): S, req: Request, next: Next) -> Response {
-    if !host_ok(req.headers(), st.port) {
+    if !host_ok(req.headers(), st.port, st.server_mode) {
         return ApiError(
             StatusCode::FORBIDDEN,
             "只接受 127.0.0.1 / localhost 访问".into(),
         )
         .into_response();
     }
-    if !origin_ok(req.headers(), st.port) {
+    if !origin_ok(req.headers(), st.port, st.server_mode) {
         return ApiError(StatusCode::FORBIDDEN, "跨站请求被拒绝".into()).into_response();
     }
     let path = req.uri().path();
-    if path == "/api/health" {
+    if path == "/api/health" || path == "/api/auth/login" || path == "/api/auth/logout" {
         return next.run(req).await;
     }
     if path == "/api/session" {
-        // 只给同源页面：浏览器对同源请求带 `Sec-Fetch-Site: same-origin`。
-        let same = req
-            .headers()
-            .get("sec-fetch-site")
-            .and_then(|v| v.to_str().ok())
-            == Some("same-origin");
-        if !same {
-            return ApiError(
-                StatusCode::FORBIDDEN,
-                "令牌只发给本服务自己的页面；本机工具请读 server.json".into(),
-            )
-            .into_response();
+        // 本机无密码模式只给同源页面发令牌；启用了密码保护时需先通过 /api/auth/login 验证。
+        if st.password.is_none() {
+            let same = req
+                .headers()
+                .get("sec-fetch-site")
+                .and_then(|v| v.to_str().ok())
+                == Some("same-origin");
+            if !same {
+                return ApiError(
+                    StatusCode::FORBIDDEN,
+                    "令牌只发给本服务自己的页面；本机工具请读 server.json".into(),
+                )
+                .into_response();
+            }
         }
         return next.run(req).await;
     }
-    if !token_ok(&req, &st.token) {
+    if !token_ok(&req, &st) {
         return ApiError(StatusCode::UNAUTHORIZED, "缺少或错误的令牌".into()).into_response();
     }
     next.run(req).await
@@ -151,8 +295,21 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/session", get(session))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout))
+        .route("/api/auth/logout-all", post(auth_logout_all))
         .route("/api/overview", get(overview))
+        .route("/api/mods/detect-folder", post(detect_mod_folder))
+        .route(
+            "/api/mods/import-zip",
+            post(import_mod_zip).layer(DefaultBodyLimit::max(100 * 1024 * 1024)),
+        )
+        .route("/api/mods/{id}/export-zip", get(export_mod_zip))
         .route("/api/mods/{id}", get(mod_detail))
+        .route("/api/mods/{id}/brief", get(mod_brief_get).put(mod_brief_put))
+        .route("/api/mods/{id}/brief/fetch-steam", post(mod_brief_fetch_steam))
+        .route("/api/games/{id}/brief", axum::routing::put(game_brief_put))
+        .route("/api/games/{id}/brief/fetch-steam", post(game_brief_fetch_steam))
         .route("/api/mods/{id}/units", get(units))
         .route("/api/units/{id}", get(unit_detail).put(unit_edit))
         .route("/api/units/{id}/review", post(unit_review))
@@ -162,7 +319,15 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/units/{id}/adopt-baseline", post(unit_adopt_baseline))
         .route("/api/units/{id}/ignore", post(unit_ignore))
         .route("/api/units/{id}/sync-siblings", post(unit_sync_siblings))
+        .route("/api/units/{id}/prompt", get(unit_prompt))
+        .route("/api/units/{id}/assist", post(unit_assist))
+        .route("/api/units/{id}/note", axum::routing::put(unit_note_put))
+        .route("/api/concordance", get(concordance_search))
+        .route("/api/quick-translate", post(quick_translate))
+        .route("/api/global/replace/preview", post(global_replace_preview))
+        .route("/api/global/replace/apply", post(global_replace_apply))
         .route("/api/mods/{id}/compare", get(mod_compare))
+        .route("/api/mods/{id}/lint-summary", get(mod_lint_summary))
         .route("/api/mods/{id}/unit-ids", get(units_ids))
         .route("/api/mods/{id}/bulk", post(mod_bulk))
         .route("/api/mods/{id}/replace/preview", post(mod_replace_preview))
@@ -176,23 +341,34 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/mods/{id}/versions/{vid}/reload", post(version_reload))
         .route("/api/mods/{id}/changelog", get(mod_changelog))
         .route("/api/terms", get(terms_list).post(terms_put))
+        .route("/api/terms/import", post(terms_import))
+        .route("/api/terms/export", get(terms_export))
         .route("/api/terms/{id}", axum::routing::delete(terms_delete))
         .route("/api/terms/{id}/approve", post(terms_approve))
+        .route("/api/mods/{id}/terms/ai-extract", post(mod_terms_ai_extract))
+        .route("/api/mods/{id}/terms/frequent", get(mod_terms_frequent))
         .route("/api/tm/search", get(tm_search))
         .route("/api/jobs", get(jobs_list).post(jobs_submit))
         .route("/api/jobs/{id}", get(job_get))
+        .route("/api/jobs/{id}/cancel", post(job_cancel))
         .route("/api/events", get(events))
         .route("/api/games", get(games))
         .route("/api/games/{id}/mods", get(game_mods))
         .route("/api/games/{id}/exclude", axum::routing::put(game_exclude))
         .route("/api/games/{id}/play/preview", get(play_preview))
         .route("/api/engines", get(engines))
+        .route("/api/engines/local-status", get(engines_local))
+        .route("/api/engines/models", post(engines_models))
+        .route("/api/engines/ping", post(engines_ping))
         .route("/api/engines/order", post(engines_order))
         .route("/api/engines/test", post(engine_test))
         .route("/api/engines/{id}", axum::routing::put(engine_put).delete(engine_delete))
         .route("/api/advice", get(advice))
         .route("/api/mods/{id}/translate/estimate", post(translate_estimate))
         .route("/api/settings", get(settings_get).put(settings_put))
+        .route("/api/system/diagnostics", get(system_diagnostics))
+        .route("/api/system/backup", post(system_backup))
+        .route("/api/system/pick-path", post(system_pick_path))
         .route_layer(middleware::from_fn_with_state(st, guard))
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "没有这个接口".into()) })
 }
@@ -203,8 +379,441 @@ async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
 }
 
-async fn session(State(st): S) -> Json<Value> {
-    Json(json!({ "token": st.token }))
+async fn system_diagnostics(State(st): S) -> R<Value> {
+    let v = db_read(&st, move |s, app| {
+        Ok(crate::diag::build_diagnostics(
+            s,
+            &app.db_path,
+            &app.engines_path,
+            &app.data_dir,
+        ))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+async fn system_backup(State(st): S) -> R<Value> {
+    let v = db(&st, move |s, app| {
+        Ok(crate::diag::create_manual_backup(s, &app.data_dir)?)
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(not(feature = "desktop-dialogs"), allow(dead_code))]
+struct PickPathBody {
+    /// `"folder"` 或 `"file"`（默认 `"folder"`）。
+    #[serde(default)]
+    kind: String,
+    title: Option<String>,
+    #[serde(default)]
+    extensions: Vec<String>,
+}
+
+async fn system_pick_path(Json(b): Json<PickPathBody>) -> R<Value> {
+    #[cfg(feature = "desktop-dialogs")]
+    {
+        let path = tokio::task::spawn_blocking(move || {
+            let mut dlg = rfd::FileDialog::new();
+            if let Some(t) = b.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                dlg = dlg.set_title(t);
+            }
+            if b.kind == "file" {
+                if !b.extensions.is_empty() {
+                    let refs: Vec<&str> = b.extensions.iter().map(String::as_str).collect();
+                    dlg = dlg.add_filter("支持的文件", &refs);
+                }
+                dlg.pick_file()
+            } else {
+                dlg.pick_folder()
+            }
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok(Json(json!({
+            "path": path.map(|p| p.to_string_lossy().into_owned())
+        })))
+    }
+    #[cfg(not(feature = "desktop-dialogs"))]
+    {
+        let _ = b;
+        Ok(Json(json!({ "path": Value::Null, "unsupported": true })))
+    }
+}
+
+async fn session(State(st): S, headers: HeaderMap) -> Json<Value> {
+    let auth_required = st.password.is_some();
+    let authenticated = !auth_required || session_cookie_ok(&headers, &st);
+    let can_pick_path = cfg!(feature = "desktop-dialogs") && !st.server_mode;
+    if authenticated {
+        Json(json!({
+            "token": st.token,
+            "auth_required": auth_required,
+            "authenticated": true,
+            "server_mode": st.server_mode,
+            "can_pick_path": can_pick_path,
+        }))
+    } else {
+        Json(json!({
+            "auth_required": true,
+            "authenticated": false,
+            "server_mode": st.server_mode,
+            "can_pick_path": false,
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+struct LoginBody {
+    password: String,
+}
+
+async fn auth_login(
+    State(st): S,
+    headers: HeaderMap,
+    Json(b): Json<LoginBody>,
+) -> Result<Response, ApiError> {
+    let Some(expected) = st.password.as_deref() else {
+        return Ok(Json(json!({ "ok": true, "token": st.token })).into_response());
+    };
+    let ip = client_ip(&headers);
+    let now_ts = crate::now();
+    {
+        let mut map = st
+            .login_fails
+            .lock()
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "锁异常".into()))?;
+        map.retain(|_, v| {
+            v.retain(|&t| now_ts - t < 300);
+            !v.is_empty()
+        });
+        if map.get(&ip).is_some_and(|v| v.len() >= 10) {
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "当前 IP 登录尝试过于频繁，请 5 分钟后再试".into(),
+            ));
+        }
+    }
+    if !verify_password(b.password.trim(), expected) {
+        if let Ok(mut map) = st.login_fails.lock() {
+            map.entry(ip).or_default().push(now_ts);
+        }
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "密码错误".into()));
+    }
+    if let Ok(mut map) = st.login_fails.lock() {
+        map.remove(&ip);
+    }
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let sid = st
+        .sessions
+        .lock()
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "会话锁异常".into()))?
+        .create(ua)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let is_https = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|p| p.eq_ignore_ascii_case("https"));
+    let cookie = format!(
+        "unilang_session={sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000{}",
+        if is_https { "; Secure" } else { "" }
+    );
+    let mut resp = Json(json!({ "ok": true, "token": st.token })).into_response();
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    Ok(resp)
+}
+
+async fn auth_logout(State(st): S, headers: HeaderMap) -> Response {
+    if let Some(sid) = cookie_value(&headers, "unilang_session")
+        && let Ok(mut sessions) = st.sessions.lock()
+    {
+        sessions.revoke(sid);
+    }
+    let mut resp = Json(json!({ "ok": true })).into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static("unilang_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
+    );
+    resp
+}
+
+async fn auth_logout_all(State(st): S) -> R<Value> {
+    let revoked = st
+        .sessions
+        .lock()
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "会话锁异常".into()))?
+        .revoke_all();
+    Ok(Json(json!({ "ok": true, "revoked": revoked })))
+}
+
+fn safe_slug(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    if s.trim_matches('_').is_empty() {
+        "mod".into()
+    } else {
+        s
+    }
+}
+
+/// 浏览器上传 Mod 压缩包（ZIP）：防 Zip Slip / Zip Bomb 解压到 data_dir/uploads 后提交导入任务。
+async fn import_mod_zip(State(st): S, mut mp: Multipart) -> R<Value> {
+    let mut zip_bytes: Option<Vec<u8>> = None;
+    let mut file_name = String::from("mod.zip");
+    let mut game_opt: Option<String> = None;
+    let mut name_opt: Option<String> = None;
+
+    while let Some(field) = mp
+        .next_field()
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("读取上传数据失败：{e}")))?
+    {
+        let fname = field.name().unwrap_or("").to_owned();
+        if fname == "file" {
+            if let Some(n) = field.file_name() {
+                file_name = n.to_owned();
+            }
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("读取压缩包失败：{e}")))?;
+            zip_bytes = Some(bytes.to_vec());
+        } else if fname == "game" {
+            if let Ok(s) = field.text().await {
+                let t = s.trim();
+                if !t.is_empty() {
+                    game_opt = Some(t.to_owned());
+                }
+            }
+        } else if fname == "name" {
+            if let Ok(s) = field.text().await {
+                let t = s.trim();
+                if !t.is_empty() {
+                    name_opt = Some(t.to_owned());
+                }
+            }
+        }
+    }
+
+    let bytes = zip_bytes
+        .filter(|b| !b.is_empty())
+        .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "请先选择要上传的 .zip 压缩包".into()))?;
+    let data_dir = st.data_dir.clone();
+    let reg = st.reg.clone();
+    let stem = std::path::Path::new(&file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mod")
+        .to_owned();
+    let mod_name = name_opt.unwrap_or_else(|| stem.clone());
+
+    let (root, game_id, game_name) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+            .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("无法解析 ZIP 文件：{e}")))?;
+        const MAX_FILES: usize = 2000;
+        const MAX_UNCOMPRESSED: u64 = 200 * 1024 * 1024;
+        if archive.len() > MAX_FILES {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("压缩包内文件过多（上限 {MAX_FILES} 个）"),
+            ));
+        }
+        let dest = data_dir
+            .join("uploads")
+            .join(format!("{}_{}", crate::now(), safe_slug(&stem)));
+        std::fs::create_dir_all(&dest)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("创建上传目录失败：{e}")))?;
+
+        let mut total_written: u64 = 0;
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("读取压缩包条目失败：{e}")))?;
+            let Some(rel) = entry.enclosed_name() else {
+                continue;
+            };
+            let out_path = dest.join(&rel);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&out_path).ok();
+                continue;
+            }
+            if let Some(p) = out_path.parent() {
+                std::fs::create_dir_all(p).ok();
+            }
+            let mut out = std::fs::File::create(&out_path)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("解压写入失败：{e}")))?;
+            let mut limited = std::io::Read::take(&mut entry, MAX_UNCOMPRESSED - total_written + 1);
+            let n = std::io::copy(&mut limited, &mut out)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("解压失败：{e}")))?;
+            total_written += n;
+            if total_written > MAX_UNCOMPRESSED {
+                let _ = std::fs::remove_dir_all(&dest);
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "解压体积超过 200 MB 上限，已中止".into(),
+                ));
+            }
+        }
+
+        // 若压缩包最外层只有单个目录，自动解包一层作为 Mod 根目录。
+        let mut root = dest.clone();
+        if let Ok(rd) = std::fs::read_dir(&dest) {
+            let entries: Vec<_> = rd.filter_map(Result::ok).collect();
+            if entries.len() == 1 && entries[0].path().is_dir() {
+                root = entries[0].path();
+            }
+        }
+
+        let (gid, gname) = if let Some(g) = game_opt {
+            let prof = reg
+                .get(&g)
+                .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+            (prof.id.clone(), prof.name.clone())
+        } else {
+            let mut best: Option<(String, String, usize)> = None;
+            for prof in reg.all() {
+                if let Ok(found) = prof.discover(&root)
+                    && !found.is_empty()
+                {
+                    let n = found.len();
+                    if best.as_ref().is_none_or(|b| n > b.2) {
+                        best = Some((prof.id.clone(), prof.name.clone(), n));
+                    }
+                }
+            }
+            best.map(|(id, name, _)| (id, name)).ok_or_else(|| {
+                let _ = std::fs::remove_dir_all(&dest);
+                ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "未能从压缩包内识别出可翻译的 Mod 文本，请手动选择游戏后重试".into(),
+                )
+            })?
+        };
+        Ok((root, gid, gname))
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+
+    let root_str = root.to_string_lossy().into_owned();
+    let job = st.runner.submit(
+        JobKind::Import {
+            game: game_id.clone(),
+            root: root_str.clone(),
+            name: Some(mod_name),
+        },
+        false,
+    );
+    Ok(Json(json!({
+        "job": job,
+        "game_id": game_id,
+        "game_name": game_name,
+        "root": root_str,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ExportZipQuery {
+    #[serde(default)]
+    keep_newlines: bool,
+}
+
+/// 打包下载某个 Mod 的全部中文译文（ZIP）。
+async fn export_mod_zip(
+    State(st): S,
+    Path(mod_id): Path<i64>,
+    Query(q): Query<ExportZipQuery>,
+) -> Result<Response, ApiError> {
+    let (filename, zip_bytes) = db(&st, move |store, app| {
+        let m = store.get_mod(mod_id)?.ok_or_else(|| not_found("mod"))?;
+        unilang_ops::deliver::ensure_has_text(store, mod_id)?;
+        let tmp = tempfile::tempdir()
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let opts = unilang_ops::deliver::MirrorOptions {
+            out: unilang_ops::deliver::MirrorOut::Dir(tmp.path().to_path_buf()),
+            escape_newlines: !q.keep_newlines,
+            deliver: false,
+            note: None,
+        };
+        let prof = app
+            .reg
+            .get(&m.game_id)
+            .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+        unilang_ops::deliver::export_mirror(store, prof, mod_id, &opts)?;
+
+        let mut buf = std::io::Cursor::new(Vec::<u8>::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            fn walk_zip(
+                base: &std::path::Path,
+                dir: &std::path::Path,
+                zw: &mut zip::ZipWriter<&mut std::io::Cursor<Vec<u8>>>,
+                options: zip::write::SimpleFileOptions,
+            ) -> Result<(), ApiError> {
+                for entry in std::fs::read_dir(dir)
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                {
+                    let entry = entry
+                        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                    let p = entry.path();
+                    if p.is_dir() {
+                        walk_zip(base, &p, zw, options)?;
+                    } else if p.is_file() {
+                        let rel = p
+                            .strip_prefix(base)
+                            .unwrap_or(&p)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        zw.start_file(&rel, options).map_err(|e| {
+                            ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                        })?;
+                        let data = std::fs::read(&p).map_err(|e| {
+                            ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                        })?;
+                        std::io::Write::write_all(zw, &data).map_err(|e| {
+                            ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                        })?;
+                    }
+                }
+                Ok(())
+            }
+            walk_zip(tmp.path(), tmp.path(), &mut zw, options)?;
+            zw.finish()
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
+        let fname = format!("{}_zh.zip", safe_slug(&m.name));
+        Ok((fname, buf.into_inner()))
+    })
+    .await?;
+
+    let mut resp = zip_bytes.into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    Ok(resp)
 }
 
 #[derive(Serialize)]
@@ -255,7 +864,7 @@ fn mod_rows(store: &Store) -> Result<Vec<ModRowDto>, ApiError> {
 }
 
 async fn overview(State(st): S) -> R<Value> {
-    let v = db(&st, |s, app| {
+    let v = db_read(&st, |s, app| {
         let mods = mod_rows(s)?;
         let jobs = app.runner.jobs.lock().expect("任务表锁").all();
         let running = jobs
@@ -287,7 +896,7 @@ async fn overview(State(st): S) -> R<Value> {
 // ───────────────────────────── mod 与条目 ─────────────────────────────
 
 async fn mod_detail(State(st): S, Path(id): Path<i64>) -> R<Value> {
-    let v = db(&st, move |s, _| {
+    let v = db_read(&st, move |s, _| {
         let m = s.get_mod(id)?.ok_or_else(|| not_found("mod"))?;
         let row = mod_rows(s)?.into_iter().find(|r| r.id == id);
         let resources: Vec<Value> = s
@@ -302,7 +911,9 @@ async fn mod_detail(State(st): S, Path(id): Path<i64>) -> R<Value> {
             .take(20)
             .map(|v| json!({ "id": v.id, "detected_at": v.detected_at, "time_updated": v.time_updated, "added": v.added, "changed": v.changed, "removed": v.removed }))
             .collect();
-        Ok(json!({ "mod": { "id": m.id, "game_id": m.game_id, "name": m.name, "root": m.root }, "summary": row, "resources": resources, "versions": versions }))
+        let brief = s.mod_brief(id)?;
+        let workshop_id = s.mod_source(id)?.and_then(|ms| ms.workshop_id);
+        Ok(json!({ "mod": { "id": m.id, "game_id": m.game_id, "name": m.name, "root": m.root, "brief": brief, "workshop_id": workshop_id }, "summary": row, "resources": resources, "versions": versions }))
     })
     .await?;
     Ok(Json(v))
@@ -362,6 +973,8 @@ struct UnitsQuery {
     resource: Option<i64>,
     offset: Option<usize>,
     limit: Option<usize>,
+    /// 游标分页锚点（优先于 offset，大 Mod 深分页恒定 O(log N)）。
+    cursor: Option<String>,
     /// 和基线的差异：modified / no_baseline / baseline_only / same。
     diff: Option<String>,
     /// 只看有告警的。
@@ -372,6 +985,8 @@ struct UnitsQuery {
     cmp: Option<String>,
     /// 额外返回哪些版本的译文（逗号分隔），给列表多出的列用。
     cols: Option<String>,
+    /// 仅看指定告警类型（逗号分隔）。
+    lint_kinds: Option<String>,
 }
 
 fn parse_ref(s: Option<&str>) -> Result<Option<unilang_ops::versions::Ref>, ApiError> {
@@ -414,9 +1029,22 @@ fn review_filter(q: &UnitsQuery) -> Result<unilang_ops::layers::ReviewFilter, Ap
             resource_id: q.resource,
             offset: q.offset.unwrap_or(0),
             limit: q.limit.unwrap_or(100),
+            after: q
+                .cursor
+                .as_deref()
+                .and_then(unilang_store::UnitCursor::decode),
         },
         diff,
         lint: q.lint.unwrap_or(false),
+        lint_kinds: q
+            .lint_kinds
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
         loose: !q.strict.unwrap_or(false),
         against: parse_ref(q.cmp.as_deref())?,
     })
@@ -483,6 +1111,10 @@ async fn mod_bulk(State(st): S, Path(id): Path<i64>, Json(b): Json<BulkBody>) ->
         "doubt" => Action::Doubt(true),
         "undoubt" => Action::Doubt(false),
         "adopt_baseline" => Action::AdoptBaseline,
+        "autofix" => Action::Autofix,
+        "format_cjk" => Action::FormatCjk,
+        "to_hans" => Action::ConvertZh { traditional: false },
+        "to_hant" => Action::ConvertZh { traditional: true },
         other => {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,
@@ -548,7 +1180,7 @@ async fn mod_replace_preview(
     Path(id): Path<i64>,
     Json(b): Json<ReplaceBody>,
 ) -> R<Value> {
-    let v = db(&st, move |s, app| {
+    let v = db_read(&st, move |s, app| {
         let ids = target_ids(s, app, id, &b.target)?;
         let (total, hits) = unilang_ops::bulk::replace_preview(s, &ids, &b.spec(), 500)?;
         let items: Vec<Value> = hits
@@ -559,6 +1191,108 @@ async fn mod_replace_preview(
     })
     .await?;
     Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct GlobalReplacePreviewBody {
+    find: String,
+    #[serde(default)]
+    replace: String,
+    #[serde(default)]
+    regex: bool,
+    #[serde(default)]
+    ignore_case: bool,
+}
+
+#[derive(Deserialize)]
+struct GlobalReplaceItem {
+    mod_id: i64,
+    unit_id: i64,
+}
+
+#[derive(Deserialize)]
+struct GlobalReplaceApplyBody {
+    find: String,
+    #[serde(default)]
+    replace: String,
+    #[serde(default)]
+    regex: bool,
+    #[serde(default)]
+    ignore_case: bool,
+    items: Vec<GlobalReplaceItem>,
+}
+
+async fn global_replace_preview(
+    State(st): S,
+    Json(b): Json<GlobalReplacePreviewBody>,
+) -> R<Value> {
+    let v = db_read(&st, move |s, _| {
+        let spec = unilang_ops::bulk::ReplaceSpec {
+            find: b.find,
+            replace: b.replace,
+            regex: b.regex,
+            ignore_case: b.ignore_case,
+        };
+        let (total, hits) = unilang_ops::bulk::global_replace_preview(s, &spec, 500)?;
+        let items: Vec<Value> = hits
+            .into_iter()
+            .map(|h| {
+                json!({
+                    "mod_id": h.mod_id,
+                    "mod_name": h.mod_name,
+                    "id": h.unit_id,
+                    "key": h.key,
+                    "old": h.old,
+                    "new": h.new,
+                    "locked": h.locked,
+                })
+            })
+            .collect();
+        Ok(json!({ "total": total, "items": items }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+async fn global_replace_apply(
+    State(st): S,
+    Json(b): Json<GlobalReplaceApplyBody>,
+) -> R<Value> {
+    let v = db(&st, move |s, app| {
+        let spec = unilang_ops::bulk::ReplaceSpec {
+            find: b.find,
+            replace: b.replace,
+            regex: b.regex,
+            ignore_case: b.ignore_case,
+        };
+        let pairs: Vec<(i64, i64)> = b.items.into_iter().map(|i| (i.mod_id, i.unit_id)).collect();
+        let reports = unilang_ops::bulk::global_replace_apply(s, &app.reg, &pairs, &spec)?;
+        let done: usize = reports.iter().map(|(_, r)| r.done).sum();
+        let batches: Vec<i64> = reports.iter().filter_map(|(_, r)| r.batch).collect();
+        Ok(json!({ "done": done, "mods": reports.len(), "batches": batches }))
+    })
+    .await?;
+    st.runner.notify_changed(None);
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct NoteBody {
+    note: String,
+}
+
+async fn unit_note_put(
+    State(st): S,
+    Path(id): Path<i64>,
+    Json(b): Json<NoteBody>,
+) -> R<Value> {
+    db(&st, move |s, _| {
+        s.unit_view(id)?.ok_or_else(|| not_found("条目"))?;
+        s.set_unit_note(id, &b.note)?;
+        Ok(())
+    })
+    .await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn mod_replace_apply(
@@ -596,9 +1330,52 @@ async fn undo_batch(State(st): S, Path(batch): Path<i64>) -> R<Value> {
     Ok(Json(json!({ "restored": n })))
 }
 
+fn lint_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "placeholder" => "占位符不匹配",
+        "term-forbidden" => "禁用术语",
+        "term-missing" => "缺少规定术语",
+        "real-newline" => "误用真换行",
+        "newline-count" => "换行数量不一致",
+        "repetition" => "疑似退化复读",
+        "foreign-residual" => "残留未翻外文",
+        "invisible-char" => "零宽/控制字符",
+        "edge-whitespace" => "首尾空格缺失",
+        "empty" => "译文为空",
+        "same-as-source" => "与原文相同",
+        _ => "其他告警",
+    }
+}
+
+async fn mod_lint_summary(State(st): S, Path(id): Path<i64>) -> R<Value> {
+    let v = db_read(&st, move |s, app| {
+        s.get_mod(id)?.ok_or_else(|| not_found("mod"))?;
+        let groups = unilang_ops::layers::lint_summary(s, &app.reg, id)?;
+        let mut all_ids = std::collections::HashSet::new();
+        let kinds: Vec<Value> = groups
+            .into_iter()
+            .map(|(kind, ids)| {
+                for &u in &ids {
+                    all_ids.insert(u);
+                }
+                let count = ids.len();
+                json!({
+                    "kind": kind,
+                    "label": lint_kind_label(&kind),
+                    "count": count,
+                    "ids": ids,
+                })
+            })
+            .collect();
+        Ok(json!({ "total": all_ids.len(), "kinds": kinds }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
 /// 选中条目的 id：「全选当前筛选」时界面要先知道有哪些。
 async fn units_ids(State(st): S, Path(id): Path<i64>, Query(q): Query<UnitsQuery>) -> R<Value> {
-    let v = db(&st, move |s, app| {
+    let v = db_read(&st, move |s, app| {
         Ok(json!({ "ids": filter_ids(s, app, id, &q)? }))
     })
     .await?;
@@ -606,7 +1383,7 @@ async fn units_ids(State(st): S, Path(id): Path<i64>, Query(q): Query<UnitsQuery
 }
 
 async fn units(State(st): S, Path(id): Path<i64>, Query(q): Query<UnitsQuery>) -> R<Value> {
-    let v = db(&st, move |s, app| {
+    let v = db_read(&st, move |s, app| {
         let rf = review_filter(&q)?;
         let offset = rf.base.offset;
         let page = unilang_ops::layers::browse(s, &app.reg, id, &rf)?;
@@ -631,14 +1408,19 @@ async fn units(State(st): S, Path(id): Path<i64>, Query(q): Query<UnitsQuery>) -
                 d
             })
             .collect();
-        Ok(json!({ "total": page.total, "offset": offset, "items": items }))
+        Ok(json!({
+            "total": page.total,
+            "offset": offset,
+            "next_cursor": page.next_cursor,
+            "items": items
+        }))
     })
     .await?;
     Ok(Json(v))
 }
 
 async fn unit_detail(State(st): S, Path(id): Path<i64>) -> R<Value> {
-    let v = db(&st, move |s, app| {
+    let v = db_read(&st, move |s, app| {
         let (mod_id, _lang, view) = s.unit_view(id)?.ok_or_else(|| not_found("条目"))?;
         let m = s.get_mod(mod_id)?.ok_or_else(|| not_found("mod"))?;
         let r = s.resources(mod_id)?.into_iter().find(|r| r.id == view.resource_id).ok_or_else(|| not_found("资源"))?;
@@ -686,7 +1468,35 @@ async fn unit_detail(State(st): S, Path(id): Path<i64>) -> R<Value> {
         {
             versions.insert(0, json!({ "ref": "d:last", "name": "上次交稿", "text": t }));
         }
-        Ok(json!({ "unit": UnitDto::from(view), "mod_id": mod_id, "versions": versions, "terms": terms, "tm": tm, "history": history, "qa": qa, "source_change": source_change, "siblings": siblings, "placeholders": unilang_ops::edit::placeholders(s, &app.reg, id)? }))
+        let related: Vec<Value> = related_for_unit(s, mod_id, &m.game_id, id, &view.key)?
+            .into_iter()
+            .map(|(u, er)| {
+                json!({
+                    "id": u.unit_id,
+                    "key": u.key,
+                    "role": er.role.as_str(),
+                    "label": er.label,
+                    "source": u.source,
+                    "text": u.text,
+                    "resource": u.resource,
+                })
+            })
+            .collect();
+        let neighbors: Vec<Value> = s
+            .unit_neighbors(id, 2)?
+            .into_iter()
+            .map(|n| {
+                json!({
+                    "id": n.unit_id,
+                    "seq": n.seq,
+                    "key": n.key,
+                    "source": n.source,
+                    "text": n.text,
+                    "dir": if n.is_before { "prev" } else { "next" },
+                })
+            })
+            .collect();
+        Ok(json!({ "unit": UnitDto::from(view), "mod_id": mod_id, "versions": versions, "terms": terms, "tm": tm, "history": history, "qa": qa, "source_change": source_change, "siblings": siblings, "related": related, "neighbors": neighbors, "placeholders": unilang_ops::edit::placeholders(s, &app.reg, id)?, "note": s.unit_note(id)? }))
     })
     .await?;
     Ok(Json(v))
@@ -803,7 +1613,7 @@ struct StrictQuery {
 }
 
 async fn mod_compare(State(st): S, Path(id): Path<i64>, Query(q): Query<StrictQuery>) -> R<Value> {
-    let v = db(&st, move |s, app| {
+    let v = db_read(&st, move |s, app| {
         let against = parse_ref(q.cmp.as_deref())?;
         let c = unilang_ops::layers::counts(s, &app.reg, id, !q.strict.unwrap_or(false), against.as_ref())?;
         let working: Vec<Value> = s
@@ -825,7 +1635,7 @@ async fn mod_compare(State(st): S, Path(id): Path<i64>, Query(q): Query<StrictQu
 // ───────────────────────────── 多版本 ─────────────────────────────
 
 async fn versions_list(State(st): S, Path(id): Path<i64>, Query(q): Query<StrictQuery>) -> R<Value> {
-    let v = db(&st, move |s, _| {
+    let v = db_read(&st, move |s, _| {
         s.get_mod(id)?.ok_or_else(|| not_found("mod"))?;
         let items: Vec<Value> = unilang_ops::versions::list(s, id, !q.strict.unwrap_or(false))?
             .into_iter()
@@ -861,7 +1671,7 @@ fn clean_path(p: &Option<String>) -> Result<std::path::PathBuf, ApiError> {
 
 async fn version_preview(State(st): S, Path(id): Path<i64>, Json(b): Json<VersionBody>) -> R<Value> {
     let path = clean_path(&b.path)?;
-    let v = db(&st, move |s, app| {
+    let v = db_read(&st, move |s, app| {
         let p = unilang_ops::versions::preview(s, &app.reg, id, &path)?;
         let files: Vec<String> = p.files.iter().map(|f| f.display().to_string()).collect();
         // 建议的名字：文件夹名或上一级文件夹名。
@@ -938,7 +1748,7 @@ async fn mod_changelog(
     Path(id): Path<i64>,
     Query(q): Query<StrictQuery>,
 ) -> R<Value> {
-    let v = db(&st, move |s, _| {
+    let v = db_read(&st, move |s, _| {
         let against = if q.since_delivery.unwrap_or(false) {
             unilang_ops::deliver::Against::LastDelivery
         } else {
@@ -953,7 +1763,7 @@ async fn mod_changelog(
 
 /// 只检查不保存（编辑框里边打字边提示）。
 async fn unit_check(State(st): S, Path(id): Path<i64>, Json(b): Json<EditBody>) -> R<Value> {
-    let v = db(&st, move |s, app| {
+    let v = db_read(&st, move |s, app| {
         let f = unilang_ops::edit::preview(s, &app.reg, id, &b.text)?;
         Ok(json!({ "qa": findings_json(&f) }))
     })
@@ -1017,7 +1827,7 @@ fn langs(src: &Option<String>, tgt: &Option<String>) -> unilang_ops::terms::Lang
 }
 
 async fn terms_list(State(st): S, Query(q): Query<TermsQuery>) -> R<Value> {
-    let v = db(&st, move |s, _| {
+    let v = db_read(&st, move |s, _| {
         let scope: unilang_ops::terms::Scope = q.scope.parse()?;
         let rows = unilang_ops::terms::list(s, &scope, &langs(&q.src, &q.tgt))?;
         let items: Vec<Value> = rows
@@ -1088,6 +1898,61 @@ async fn terms_approve(State(st): S, Path(id): Path<i64>) -> R<Value> {
 }
 
 #[derive(Deserialize)]
+struct TermImportBody {
+    scope: String,
+    text: String,
+    #[serde(default)]
+    overwrite: bool,
+    src: Option<String>,
+    tgt: Option<String>,
+}
+
+async fn terms_import(State(st): S, Json(b): Json<TermImportBody>) -> R<Value> {
+    let v = db(&st, move |s, _| {
+        let scope: unilang_ops::terms::Scope = b.scope.parse()?;
+        let parsed = unilang_termbase::io::read_flexible(&b.text)
+            .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+        let l = langs(&b.src, &b.tgt);
+        let existing: std::collections::HashSet<String> = unilang_ops::terms::list(s, &scope, &l)?
+            .into_iter()
+            .map(|r| r.term.source.to_lowercase())
+            .collect();
+        let total = parsed.len();
+        let mut imported = 0usize;
+        let mut skipped = 0usize;
+        for t in parsed {
+            if !b.overwrite && existing.contains(&t.source.to_lowercase()) {
+                skipped += 1;
+                continue;
+            }
+            unilang_ops::terms::put(s, &scope, &l, &t)?;
+            imported += 1;
+        }
+        Ok(json!({ "imported": imported, "skipped": skipped, "total": total }))
+    })
+    .await?;
+    st.runner.notify_changed(None);
+    Ok(Json(v))
+}
+
+async fn terms_export(State(st): S, Query(q): Query<TermsQuery>) -> R<Value> {
+    let v = db_read(&st, move |s, _| {
+        let scope: unilang_ops::terms::Scope = if q.scope.trim().is_empty() {
+            unilang_ops::terms::Scope::Global
+        } else {
+            q.scope.parse()?
+        };
+        let rows = unilang_ops::terms::list(s, &scope, &langs(&q.src, &q.tgt))?;
+        let terms: Vec<unilang_termbase::Term> = rows.into_iter().map(|r| r.term).collect();
+        let count = terms.len();
+        let csv = unilang_termbase::io::write_csv(&terms);
+        Ok(json!({ "csv": csv, "count": count }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
 struct TmQuery {
     q: String,
     game: Option<String>,
@@ -1095,7 +1960,7 @@ struct TmQuery {
 }
 
 async fn tm_search(State(st): S, Query(q): Query<TmQuery>) -> R<Value> {
-    let v = db(&st, move |s, _| {
+    let v = db_read(&st, move |s, _| {
         let game = q.game.unwrap_or_default();
         let query = unilang_ops::tm::Query { source: &q.q, source_lang: "en", target_lang: "zh-Hans", game_id: &game, key: None };
         let items: Vec<Value> = unilang_ops::tm::lookup(s, query, q.min.unwrap_or(60), 20)?
@@ -1124,6 +1989,14 @@ async fn job_get(State(st): S, Path(id): Path<u64>) -> R<Value> {
         .get(id)
         .ok_or_else(|| not_found("任务"))?;
     Ok(Json(json!(j)))
+}
+
+async fn job_cancel(State(st): S, Path(id): Path<u64>) -> R<Value> {
+    let job = st
+        .runner
+        .cancel(id)
+        .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "该任务已结束或无法取消".into()))?;
+    Ok(Json(json!(job)))
 }
 
 async fn jobs_submit(State(st): S, Json(kind): Json<JobKind>) -> R<Value> {
@@ -1211,42 +2084,110 @@ fn kind_name(k: unilang_mt::config::Kind) -> &'static str {
     }
 }
 
-/// 引擎出错的说明：给界面一个短标签和下一步怎么做。
-fn error_json(e: &unilang_mt::EngineError) -> Value {
+/// 引擎出错的人话说明：把 401/402/404/429/超时 等翻译为短标签 + 下一步排查建议。
+pub(crate) fn error_json_for(e: &unilang_mt::EngineError, is_local: bool) -> Value {
     use unilang_mt::EngineError::*;
-    let (code, label) = match e {
-        Quota(_) => ("quota", "额度用完"),
-        RateLimited { .. } => ("rate", "被限流"),
-        Auth(_) => ("auth", "密钥无效"),
-        Config(m) if m.contains("找不到密钥") || m.contains("缺少") => ("nokey", "未填密钥"),
-        Config(_) => ("config", "配置有误"),
-        Network(_) => ("network", "连不上"),
-        Server { .. } => ("server", "服务出错"),
-        Client { .. } => ("client", "请求被拒"),
-        BadResponse(_) => ("bad", "返回异常"),
+    let (code, label, advice) = match e {
+        Quota(_) => (
+            "quota",
+            "余额不足 (402)",
+            "账户余额不足或免费额度已用完（402），请充值或换用其他引擎。",
+        ),
+        RateLimited { .. } => (
+            "rate",
+            "请求限流 (429)",
+            "请求过于频繁触发限流，或中转站/免费配额已达上限（429），请稍后再试或切换模型。",
+        ),
+        Auth(_) => (
+            "auth",
+            "鉴权失败 (401)",
+            "API Key 无效、已过期，或当前令牌没有该模型的调用权限（401/403）。请核对密钥及中转站分组权限。",
+        ),
+        Config(m) if m.contains("找不到密钥") || m.contains("缺少") => (
+            "nokey",
+            "未填密钥",
+            "请先填写 API Key（本机 Ollama / LM Studio 可留空）。",
+        ),
+        Config(_) => ("config", "配置有误", "请检查接口地址、模型名或地域配置是否正确。"),
+        Network(m)
+            if m.contains("超时")
+                || m.to_ascii_lowercase().contains("timed out")
+                || m.to_ascii_lowercase().contains("timeout") =>
+        {
+            (
+                "timeout",
+                "请求超时",
+                "连接或响应超时：请检查网络与代理设置；推理模型或本地模型首次加载较慢，可稍后重试。",
+            )
+        }
+        Network(_) => (
+            "network",
+            "连不上",
+            if is_local {
+                "本地服务未启动或端口不对（Ollama 默认 11434，LM Studio 默认 1234），请先启动后再试。"
+            } else {
+                "无法连接到服务器：请检查 Base URL 是否拼写正确、网络是否通畅或代理是否开启。"
+            },
+        ),
+        Server { status, .. } => (
+            "server",
+            if *status == 503 {
+                "服务繁忙 (503)"
+            } else {
+                "服务端出错"
+            },
+            "对方服务端返回 5xx 故障（上游繁忙或中转渠道异常），请稍后再试或更换模型。",
+        ),
+        Client { status: 404, .. } => (
+            "not_found",
+            "地址或模型不存在 (404)",
+            "接口地址有误（常见：漏了 /v1 或多填了 /chat/completions），或该服务商不支持所填的模型名（404）。",
+        ),
+        Client { .. } => (
+            "client",
+            "请求被拒",
+            "请求参数被拒（400）：可能是该模型不支持 JSON 模式（可尝试取消勾选「要求返回 JSON」），或模型名/地域有误。",
+        ),
+        BadResponse(_) => (
+            "bad",
+            "返回异常",
+            "返回内容不是预期的 OpenAI 格式或有效 JSON：请确认地址为 OpenAI 兼容接口，或关闭「要求返回 JSON」重试。",
+        ),
+        Refused(_) => (
+            "refused",
+            "安全策略拒答",
+            "文本触发了模型安全过滤或拒答：可在批量翻译时自动隔离，或换用本地模型/宽松模型补刀。",
+        ),
     };
-    json!({ "code": code, "label": label, "detail": e.to_string() })
+    json!({ "code": code, "label": label, "advice": advice, "detail": e.to_string() })
 }
 
-/// 本机 Ollama 是否在运行（只看 11434 端口能不能连上）。
-fn ollama_running() -> bool {
-    std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], 11434)),
-        std::time::Duration::from_millis(300),
-    )
-    .is_ok()
+/// 刷新检测本地 Ollama (11434) / LM Studio (1234) 运行状态与已装模型数。
+async fn engines_local() -> R<Value> {
+    let st = unilang_mt::llm::detect_local_services().await;
+    Ok(Json(json!({
+        "ollama": st.ollama,
+        "ollama_models": st.ollama_models,
+        "lmstudio": st.lmstudio,
+        "lmstudio_models": st.lmstudio_models,
+    })))
 }
 
 async fn engines(State(st): S) -> R<Value> {
     let path = st.engines_path.clone();
     let tests = st.engine_tests.lock().expect("测试结果锁").clone();
-    let v = db(&st, move |s, _| {
+    let local_st = unilang_mt::llm::detect_local_services().await;
+    let v = db_read(&st, move |s, _| {
         let cfg = unilang_ops::env::load_engines_or_empty(&path)?;
         let month = unilang_mt::engines::utc_month_now();
         let mut items = Vec::new();
         for e in &cfg.engines {
             let u = s.usage(&e.id, &month)?;
             let built = e.build().err();
+            let local = e
+                .base_url
+                .as_deref()
+                .is_some_and(unilang_mt::llm::is_local_base_url);
             items.push(json!({
                 "id": e.id,
                 "kind": kind_name(e.kind),
@@ -1254,8 +2195,11 @@ async fn engines(State(st): S) -> R<Value> {
                 "enabled": e.enabled,
                 "ready": built.is_none(),
                 "problem": built.as_ref().map(|x| x.to_string()),
-                "error": built.as_ref().map(error_json).or_else(|| tests.get(&e.id).cloned()),
+                "error": built.as_ref().map(|err| error_json_for(err, local)).or_else(|| tests.get(&e.id).cloned()),
                 "used": u.chars,
+                "requests": u.requests,
+                "prompt_tokens": u.prompt_tokens,
+                "completion_tokens": u.completion_tokens,
                 "limit": e.monthly_chars,
                 "exhausted": u.exhausted,
                 "exhausted_note": u.note,
@@ -1263,6 +2207,11 @@ async fn engines(State(st): S) -> R<Value> {
                 "model": e.model,
                 "base_url": e.base_url,
                 "json_mode": e.json_mode,
+                "auth_header": e.auth_header,
+                "thinking": e.thinking,
+                "system_prompt": e.system_prompt,
+                "min_interval_ms": e.min_interval_ms,
+                "max_batch": e.max_batch,
                 "key_hint": key_hint(&e.key),
                 "secret_hint": key_hint(&e.secret),
             }));
@@ -1271,7 +2220,10 @@ async fn engines(State(st): S) -> R<Value> {
             "configured": path.exists(),
             "path": path.display().to_string(),
             "month": month,
-            "ollama": ollama_running(),
+            "ollama": local_st.ollama,
+            "ollama_models": local_st.ollama_models,
+            "lmstudio": local_st.lmstudio,
+            "lmstudio_models": local_st.lmstudio_models,
             "items": items,
         }))
     })
@@ -1291,8 +2243,14 @@ struct EngineBody {
     model: Option<String>,
     base_url: Option<String>,
     json_mode: Option<bool>,
+    auth_header: Option<String>,
+    thinking: Option<String>,
+    system_prompt: Option<String>,
+    min_interval_ms: Option<u64>,
+    max_batch: Option<usize>,
     key: Option<String>,
     secret: Option<String>,
+    reuse_key_from: Option<String>,
 }
 
 impl EngineBody {
@@ -1306,8 +2264,14 @@ impl EngineBody {
             model: self.model,
             base_url: self.base_url,
             json_mode: self.json_mode,
+            auth_header: self.auth_header,
+            thinking: self.thinking,
+            system_prompt: self.system_prompt,
+            min_interval_ms: self.min_interval_ms,
+            max_batch: self.max_batch,
             key: self.key,
             secret: self.secret,
+            reuse_key_from: self.reuse_key_from,
         }
     }
 }
@@ -1351,6 +2315,145 @@ async fn engines_order(State(st): S, Json(b): Json<OrderBody>) -> R<Value> {
 }
 
 #[derive(Deserialize)]
+struct ProbeModelsBody {
+    id: Option<String>,
+    base_url: String,
+    key: Option<String>,
+    auth_header: Option<String>,
+}
+
+/// 解析界面传入的临时密钥与认证头；若为空且传了已有引擎 id，则从配置/钥匙串读取已保存值。
+fn resolve_probe_auth(
+    engines_path: &std::path::Path,
+    id: Option<&str>,
+    inline_key: Option<&str>,
+    inline_header: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let cfg = id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|_| unilang_ops::env::load_engines_or_empty(engines_path).ok());
+    let existing = id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|eid| cfg.as_ref()?.get(eid));
+    let key = inline_key
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned)
+        .or_else(|| existing?.key.as_ref()?.resolve().ok());
+    let auth_header = match inline_header {
+        Some(h) => {
+            let t = h.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        }
+        None => existing.and_then(|e| e.auth_header.clone()),
+    };
+    (key, auth_header)
+}
+
+/// 主动探测 `/models`：归一化 Base URL、自动试探 `/v1`、过滤非对话模型、标出推理模型；禁用时优雅降级。
+async fn engines_models(State(st): S, Json(b): Json<ProbeModelsBody>) -> R<Value> {
+    let base_url = b.base_url.trim().to_owned();
+    if base_url.is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "请先填写接口地址（Base URL）".into()));
+    }
+    let path = st.engines_path.clone();
+    let id = b.id.clone();
+    let inline_key = b.key.clone();
+    let inline_header = b.auth_header.clone();
+    let (key, auth_header) = tokio::task::spawn_blocking(move || {
+        resolve_probe_auth(&path, id.as_deref(), inline_key.as_deref(), inline_header.as_deref())
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let local = unilang_mt::llm::is_local_base_url(&base_url);
+    match unilang_mt::llm::probe_models(&base_url, key.as_deref(), auth_header.as_deref()).await {
+        Ok(res) => Ok(Json(json!({
+            "ok": true,
+            "resolved_base_url": res.resolved_base_url,
+            "normalized_from": res.normalized_from,
+            "models": res.models,
+            "total_raw": res.total_raw,
+            "filtered_out": res.filtered_out,
+            "degraded": res.degraded,
+            "warning": res.warning,
+        }))),
+        Err(e) => Ok(Json(json!({
+            "ok": false,
+            "error": error_json_for(&e, local),
+        }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct PingModelsBody {
+    id: Option<String>,
+    base_url: String,
+    key: Option<String>,
+    auth_header: Option<String>,
+    models: Vec<String>,
+}
+
+/// 单模型 / 批量快速测活（最多 10 个并发）：验证真实权限与延迟（ms）。
+async fn engines_ping(State(st): S, Json(b): Json<PingModelsBody>) -> R<Value> {
+    let base_url = b.base_url.trim().to_owned();
+    if base_url.is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "请先填写接口地址（Base URL）".into()));
+    }
+    let models: Vec<String> = b
+        .models
+        .into_iter()
+        .map(|m| m.trim().to_owned())
+        .filter(|m| !m.is_empty())
+        .take(10)
+        .collect();
+    if models.is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "请至少指定一个模型名".into()));
+    }
+    let path = st.engines_path.clone();
+    let id = b.id.clone();
+    let inline_key = b.key.clone();
+    let inline_header = b.auth_header.clone();
+    let (key, auth_header) = tokio::task::spawn_blocking(move || {
+        resolve_probe_auth(&path, id.as_deref(), inline_key.as_deref(), inline_header.as_deref())
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let local = unilang_mt::llm::is_local_base_url(&base_url);
+    let futs = models.into_iter().map(|model| {
+        let base_url = base_url.clone();
+        let key = key.clone();
+        let auth_header = auth_header.clone();
+        async move {
+            match unilang_mt::llm::ping_model(&base_url, &model, key.as_deref(), auth_header.as_deref()).await {
+                Ok((ms, resolved)) => (
+                    Some(resolved),
+                    json!({ "model": model, "ok": true, "ms": ms }),
+                ),
+                Err(e) => (
+                    None,
+                    json!({ "model": model, "ok": false, "error": error_json_for(&e, local) }),
+                ),
+            }
+        }
+    });
+    let outcomes = futures_util::future::join_all(futs).await;
+    let resolved_base_url = outcomes
+        .iter()
+        .find_map(|(r, _)| r.clone())
+        .unwrap_or_else(|| unilang_mt::llm::normalize_base_url(&base_url));
+    let results: Vec<Value> = outcomes.into_iter().map(|(_, v)| v).collect();
+    Ok(Json(json!({
+        "ok": true,
+        "resolved_base_url": resolved_base_url,
+        "results": results,
+    })))
+}
+
+#[derive(Deserialize)]
 struct EngineTestBody {
     id: String,
     #[serde(flatten)]
@@ -1364,7 +2467,7 @@ fn zh_hans() -> String {
     "zh-Hans".into()
 }
 
-/// 「试一句」：用界面上还没保存的设置（含新填的密钥）翻译一句。不记用量。
+/// 「试一句」：用界面上还没保存的设置（含新填的密钥）翻译一句并校验 Mod 占位符。不记用量。
 async fn engine_test(State(st): S, Json(b): Json<EngineTestBody>) -> R<Value> {
     if b.text.trim().is_empty() || b.text.chars().count() > 500 {
         return Err(ApiError(StatusCode::BAD_REQUEST, "试译内容要在 1~500 字之间".into()));
@@ -1375,15 +2478,34 @@ async fn engine_test(State(st): S, Json(b): Json<EngineTestBody>) -> R<Value> {
     let inp = b.engine.input(b.id);
     let r = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
         let cfg = unilang_ops::env::load_engines_or_empty(&path)?;
-        let c = unilang_ops::env::merge_engine(cfg.get(&inp.id), &inp)?;
+        let mut c = unilang_ops::env::merge_engine(cfg.get(&inp.id), &inp)?;
+        if c.kind == unilang_mt::config::Kind::Openai
+            && c.key.is_none()
+            && let Some(src_id) = inp.reuse_key_from.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(src) = cfg.get(src_id)
+        {
+            c.key = src.key.clone();
+        }
+        let local = c
+            .base_url
+            .as_deref()
+            .is_some_and(unilang_mt::llm::is_local_base_url);
         Ok(match unilang_ops::env::test_engine(&c, &text, &target) {
-            Ok((out, ms)) => json!({ "ok": true, "text": out, "ms": ms as u64 }),
-            Err(e) => json!({ "ok": false, "error": error_json(&e) }),
+            Ok(res) => json!({
+                "ok": true,
+                "text": res.text,
+                "ms": res.ms as u64,
+                "placeholders_checked": res.placeholders_checked,
+                "placeholders_ok": res.placeholders_ok,
+                "placeholder_warning": res.placeholder_warning,
+                "resolved_base_url": res.resolved_base_url,
+            }),
+            Err(e) => json!({ "ok": false, "error": error_json_for(&e, local) }),
         })
     })
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
-    // 记住失败原因，列表里显示「密钥无效」等；成功就清掉。
+    // 记住失败原因，列表里显示「鉴权失败」等；成功就清掉。
     let mut t = st.engine_tests.lock().expect("测试结果锁");
     match r.get("error") {
         Some(e) => {
@@ -1456,7 +2578,7 @@ async fn translate_estimate(
 /// 看板右上角「N 项建议」。每条带一个 `sig`：数字变了，前端「不再提示」就失效。
 async fn advice(State(st): S) -> R<Value> {
     let path = st.engines_path.clone();
-    let v = db(&st, move |s, _| {
+    let v = db_read(&st, move |s, _| {
         let mut items = Vec::new();
         let mut push = |id: String, sig: String, level: &str, text: String, href: Option<String>, job: Option<Value>| {
             items.push(json!({ "id": id, "sig": sig, "level": level, "text": text, "href": href, "job": job }));
@@ -1622,6 +2744,19 @@ async fn settings_put(State(st): S, Json(mut s): Json<Settings>) -> R<Settings> 
             ));
         }
     }
+    unilang_ops::translate::compile_protect(&s.protect_patterns)?;
+    let to_ops = |v: &[crate::TextRule]| -> Vec<unilang_ops::translate::ReplaceRule> {
+        v.iter()
+            .filter(|r| r.enabled && !r.pattern.is_empty())
+            .map(|r| unilang_ops::translate::ReplaceRule {
+                pattern: r.pattern.clone(),
+                replace: r.replace.clone(),
+                regex: r.regex,
+            })
+            .collect()
+    };
+    unilang_ops::translate::validate_replace_rules(&to_ops(&s.pre_replace))?;
+    unilang_ops::translate::validate_replace_rules(&to_ops(&s.post_replace))?;
     s.save(&st.settings_path)?;
     *st.settings.lock().expect("设置锁") = s.clone();
     Ok(Json(s))

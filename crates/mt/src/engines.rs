@@ -13,11 +13,16 @@ use crate::engine::{Batch, Engine, EngineError, EngineKind, classify};
 use crate::mask::{MaskStyle, html_unescape};
 
 fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .user_agent(concat!("Unilang/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .expect("HTTP 客户端构建失败")
+    static SHARED: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(60))
+                .user_agent(concat!("Unilang/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .expect("HTTP 客户端构建失败")
+        })
+        .clone()
 }
 
 fn bad(msg: impl Into<String>) -> EngineError {

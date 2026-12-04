@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["desktop-dialogs"]
+desktop-dialogs = ["unilang-server/desktop-dialogs"]
+
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env"] }
@@ -17,7 +21,7 @@ unilang-mt = { version = "0.1.0", path = "../mt" }
 unilang-ops = { version = "0.1.0", path = "../ops" }
 unilang-profiles = { version = "0.1.0", path = "../profiles" }
 unilang-qa = { version = "0.1.0", path = "../qa" }
-unilang-server = { version = "0.1.0", path = "../server" }
+unilang-server = { version = "0.1.0", path = "../server", default-features = false }
 unilang-store = { version = "0.1.0", path = "../store" }
 unilang-sync = { version = "0.1.0", path = "../sync" }
 unilang-termbase = { version = "0.1.0", path = "../termbase" }

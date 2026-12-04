@@ -128,6 +128,21 @@ pub struct EngineConfig {
     /// 大模型是否发送 `response_format: json_object`（部分本地模型不支持时关掉）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub json_mode: Option<bool>,
+    /// 大模型自定义认证请求头名（留空默认 `Authorization: Bearer`；如 Dots / Azure 填 `api-key`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<String>,
+    /// 推理模型思考开关/等级：`off`（关闭思考）、`low` / `medium` / `high`；留空为默认。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    /// 附加在系统提示词末尾的自定义风格指令（如科幻硬核、简洁 UI）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    /// 两次请求之间的最小间隔（毫秒），防止触发中转站/本地服务限速。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_interval_ms: Option<u64>,
+    /// 单批最大条数上限（留空按引擎默认值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_batch: Option<usize>,
 }
 
 fn yes() -> bool {
@@ -217,26 +232,52 @@ impl EngineConfig {
                 need(&self.secret, id, "secret（密钥）")?,
                 base,
             ))),
-            Kind::Openai => {
-                let key = match &self.key {
-                    Some(s) => Some(s.resolve()?),
-                    None => None,
-                };
-                let mut e = OpenAiCompat::new(
-                    id,
-                    base.expect("from_toml 已校验"),
-                    self.model.clone().expect("from_toml 已校验"),
-                    key,
-                );
-                if let Some(t) = self.temperature {
-                    e = e.with_temperature(t);
-                }
-                if let Some(j) = self.json_mode {
-                    e = e.with_json_mode(j);
-                }
-                Built::Llm(Rc::new(e))
-            }
+            Kind::Openai => Built::Llm(Rc::new(self.build_llm()?)),
         })
+    }
+
+    /// 直接构建 `Send + Sync` 的大模型客户端，供异步 HTTP handler 直接 `.await` 使用（无需 `Rc` 或嵌套运行时）。
+    pub fn build_llm(&self) -> Result<OpenAiCompat, EngineError> {
+        if self.kind != Kind::Openai {
+            return Err(EngineError::Config(format!(
+                "引擎 `{}` 不是大模型（openai）",
+                self.id
+            )));
+        }
+        let id = self.id.as_str();
+        let base_url = self
+            .base_url
+            .clone()
+            .ok_or_else(|| EngineError::Config(format!("引擎 `{id}` 缺少 base_url")))?;
+        let model = self
+            .model
+            .clone()
+            .ok_or_else(|| EngineError::Config(format!("引擎 `{id}` 缺少 model")))?;
+        let key = match &self.key {
+            Some(s) => match s.resolve() {
+                Ok(v) => Some(v),
+                Err(_) if crate::llm::is_local_base_url(&base_url) => None,
+                Err(e) => return Err(e),
+            },
+            None => None,
+        };
+        let mut e = OpenAiCompat::new(id, base_url, model, key);
+        if let Some(t) = self.temperature {
+            e = e.with_temperature(t);
+        }
+        if let Some(j) = self.json_mode {
+            e = e.with_json_mode(j);
+        }
+        if let Some(h) = &self.auth_header {
+            e = e.with_auth_header(Some(h.clone()));
+        }
+        if let Some(th) = &self.thinking {
+            e = e.with_thinking(Some(th.clone()));
+        }
+        if let Some(sp) = &self.system_prompt {
+            e = e.with_custom_prompt(Some(sp.clone()));
+        }
+        Ok(e)
     }
 }
 

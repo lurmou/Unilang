@@ -51,7 +51,6 @@
 
 <div class="wiz">
   <h2>开始汉化</h2>
-  <p class="muted">选一个游戏，Unilang 会找到你启用的 mod。</p>
 
   {#if !game}
     <div class="games">
@@ -90,12 +89,6 @@
     {/if}
   {/if}
   {#if err}<p class="error small">{err}</p>{/if}
-
-  <div class="steps">
-    <div class="step" class:on={!game}><b>1 选游戏</b><span class="muted small">从 Steam 库自动找</span></div>
-    <div class="step" class:on={!!game}><b>2 选 mod</b><span class="muted small">勾选要汉化的</span></div>
-    <div class="step"><b>3 开始</b><span class="muted small">导入并对照已有中文</span></div>
-  </div>
 </div>
 
 <style>
@@ -108,8 +101,5 @@
   .m:last-child { border-bottom: 0; }
   .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .end { justify-content: flex-end; margin-top: 10px; }
-  .steps { display: flex; gap: 10px; justify-content: center; margin: 22px 0 0; }
-  .step { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; width: 160px; text-align: left; display: flex; flex-direction: column; }
-  .step.on { border-color: var(--accent); }
   .small { font-size: 12px; }
 </style>

@@ -41,6 +41,9 @@ pub enum EngineError {
     Network(String),
     #[error("返回内容无法解析：{0}")]
     BadResponse(String),
+    /// 内容触发模型安全过滤或拒答：单条隔离，不重试也不停用整条引擎。
+    #[error("模型安全策略拒答：{0}")]
+    Refused(String),
     #[error("配置错误：{0}")]
     Config(String),
 }
@@ -56,7 +59,9 @@ impl EngineError {
 
 impl From<reqwest::Error> for EngineError {
     fn from(e: reqwest::Error) -> Self {
-        if e.is_decode() {
+        if e.is_timeout() {
+            EngineError::Network(format!("请求超时：{e}"))
+        } else if e.is_decode() {
             EngineError::BadResponse(e.to_string())
         } else {
             EngineError::Network(e.to_string())
@@ -121,6 +126,23 @@ pub async fn translate_with_retry(
     }
 }
 
+/// 判断 429 响应体是否实际为余额/额度耗尽（例如 OpenAI 返回 429 + `insufficient_quota`）。
+pub(crate) fn looks_like_quota(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    [
+        "insufficient_quota",
+        "exceeded your current quota",
+        "insufficient balance",
+        "balance is insufficient",
+        "credit balance",
+        "out of credits",
+        "余额不足",
+        "欠费",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
 /// 把 HTTP 状态码分类为引擎错误。`quota_statuses` 是该服务表示「额度用完」的状态码。
 pub(crate) async fn classify(resp: reqwest::Response, quota_statuses: &[u16]) -> EngineError {
     let status = resp.status().as_u16();
@@ -142,6 +164,7 @@ pub(crate) async fn classify(resp: reqwest::Response, quota_statuses: &[u16]) ->
     }
     match status {
         401 | 403 => EngineError::Auth(body),
+        429 if looks_like_quota(&body) => EngineError::Quota(body),
         429 => EngineError::RateLimited { retry_after },
         500..=599 => EngineError::Server { status, body },
         _ => EngineError::Client { status, body },

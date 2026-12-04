@@ -277,6 +277,85 @@ CREATE TABLE version_text (
     PRIMARY KEY (version_id, unit_id)
 ) STRICT;
 "#,
+    r#"
+-- 大模型真实 Token 用量统计（按自然月累计输入 / 输出 Token）。
+ALTER TABLE engine_usage ADD COLUMN prompt_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE engine_usage ADD COLUMN completion_tokens INTEGER NOT NULL DEFAULT 0;
+"#,
+    r#"
+-- 条目级校对备注（供校对记录疑点、上下文或待确认事项）。
+CREATE TABLE unit_note (
+    unit_id    INTEGER PRIMARY KEY REFERENCES unit(id) ON DELETE CASCADE,
+    note       TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+) STRICT;
+"#,
+    r#"
+-- 高频查询索引：同原文查重、同实体大小写不敏感查 key、资源内排序与状态/疑问筛选。
+CREATE INDEX IF NOT EXISTS unit_source_hash ON unit(source_hash);
+CREATE INDEX IF NOT EXISTS unit_resource_seq ON unit(resource_id, obsolete, seq);
+CREATE INDEX IF NOT EXISTS unit_resource_key_lower ON unit(resource_id, lower(key));
+CREATE INDEX IF NOT EXISTS translation_lang_state ON translation(lang, state, doubt);
+"#,
+    r#"
+-- Mod 级背景与翻译风格说明（注入该 Mod 的大模型 Prompt，辅助稳定画风与世界观）。
+CREATE TABLE mod_brief (
+    mod_id     INTEGER PRIMARY KEY REFERENCES mod(id) ON DELETE CASCADE,
+    brief      TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+) STRICT;
+"#,
+    r#"
+-- 游戏级官方背景说明（可从 Steam 商店拉取，所有同游戏 Mod 共享注入大模型 Prompt）。
+CREATE TABLE game_brief (
+    game_id    TEXT PRIMARY KEY,
+    brief      TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+) STRICT;
+"#,
+    r#"
+-- 大 Mod 毫秒级子串全文索引：FTS5 trigram 覆盖 unit(key, source) 与 translation(text)。
+CREATE VIRTUAL TABLE unit_fts USING fts5(
+    key,
+    source,
+    content = 'unit',
+    content_rowid = 'id',
+    tokenize = 'trigram'
+);
+CREATE TRIGGER unit_fts_ai AFTER INSERT ON unit BEGIN
+    INSERT INTO unit_fts(rowid, key, source) VALUES (new.id, new.key, new.source);
+END;
+CREATE TRIGGER unit_fts_ad AFTER DELETE ON unit BEGIN
+    INSERT INTO unit_fts(unit_fts, rowid, key, source) VALUES ('delete', old.id, old.key, old.source);
+END;
+CREATE TRIGGER unit_fts_au AFTER UPDATE OF key, source ON unit BEGIN
+    INSERT INTO unit_fts(unit_fts, rowid, key, source) VALUES ('delete', old.id, old.key, old.source);
+    INSERT INTO unit_fts(rowid, key, source) VALUES (new.id, new.key, new.source);
+END;
+INSERT INTO unit_fts(unit_fts) VALUES ('rebuild');
+
+CREATE VIRTUAL TABLE translation_fts USING fts5(
+    unit_id UNINDEXED,
+    text,
+    tokenize = 'trigram'
+);
+CREATE TRIGGER translation_fts_ai AFTER INSERT ON translation
+WHEN new.text IS NOT NULL AND new.text != '' BEGIN
+    INSERT INTO translation_fts(rowid, unit_id, text) VALUES (new.rowid, new.unit_id, new.text);
+END;
+CREATE TRIGGER translation_fts_ad AFTER DELETE ON translation
+WHEN old.text IS NOT NULL AND old.text != '' BEGIN
+    DELETE FROM translation_fts WHERE rowid = old.rowid;
+END;
+CREATE TRIGGER translation_fts_au AFTER UPDATE OF text ON translation BEGIN
+    DELETE FROM translation_fts WHERE rowid = old.rowid;
+    INSERT INTO translation_fts(rowid, unit_id, text)
+    SELECT new.rowid, new.unit_id, new.text
+    WHERE new.text IS NOT NULL AND new.text != '';
+END;
+INSERT INTO translation_fts(rowid, unit_id, text)
+SELECT rowid, unit_id, text FROM translation WHERE text IS NOT NULL AND text != '';
+"#,
 ];
 
 mod versions;
@@ -292,7 +371,9 @@ mod tracking;
 pub use tracking::{ModSource, ModVersion};
 
 mod browse;
-pub use browse::{UnitFilter, UnitPage, UnitView};
+pub use browse::{
+    ConcordanceHit, NeighborUnit, RelatedUnit, UnitCursor, UnitFilter, UnitPage, UnitView,
+};
 
 mod usage;
 pub use usage::Usage;
@@ -356,31 +437,141 @@ pub struct EventRec<'a> {
     pub new_text: Option<&'a str>,
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_MEM_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct Store {
     conn: Connection,
+    cache_id: String,
 }
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
-        Store::init(Connection::open(path)?)
+        let id = path
+            .canonicalize()
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        Store::init(Connection::open(path)?, id, Some(path))
+    }
+
+    /// 打开只读连接（供 WAL 并发读池使用：跳过迁移、强制 `query_only = ON`，不阻塞写连接）。
+    pub fn open_readonly(path: &Path) -> Result<Store> {
+        let id = path
+            .canonicalize()
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.pragma_update(None, "query_only", "ON")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", -16000)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(Store { conn, cache_id: id })
     }
 
     pub fn open_in_memory() -> Result<Store> {
-        Store::init(Connection::open_in_memory()?)
+        let id = format!("mem:{}", NEXT_MEM_ID.fetch_add(1, Ordering::Relaxed));
+        Store::init(Connection::open_in_memory()?, id, None)
     }
 
-    fn init(conn: Connection) -> Result<Store> {
+    /// 用 SQLite 原生 `VACUUM INTO` 生成一份一致性紧致快照（WAL 安全）。
+    pub fn backup_to(&self, dest: &Path) -> Result<()> {
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if dest.exists() {
+            let _ = std::fs::remove_file(dest);
+        }
+        let dest_str = dest.to_string_lossy();
+        self.conn.execute("VACUUM INTO ?1", [dest_str.as_ref()])?;
+        Ok(())
+    }
+
+    /// 当前数据库 Schema 版本号。
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))?)
+    }
+
+    /// 数据库基础统计：(mod 数, 词条数, 译文数)。
+    pub fn db_stats(&self) -> Result<(i64, i64, i64)> {
+        let mods: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM mod", [], |r| r.get(0))?;
+        let units: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM unit", [], |r| r.get(0))?;
+        let translations: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM translation", [], |r| r.get(0))?;
+        Ok((mods, units, translations))
+    }
+
+    /// 数据库实例标识：同一文件的读写连接共享相同标识，内存库彼此隔离，供上层进程内缓存分桶。
+    pub fn cache_id(&self) -> &str {
+        &self.cache_id
+    }
+
+    /// 优雅退出前执行 SQLite 统计优化与 WAL 截断合并，防止 `.db-wal` 长期膨胀并保持最优索引规划。
+    pub fn optimize_and_checkpoint(&self) {
+        let _ = self
+            .conn
+            .execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    fn init(conn: Connection, cache_id: String, db_path: Option<&Path>) -> Result<Store> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", -16000)?;
         // 后台服务与 CLI 可能同时写库：等锁最多 5 秒，而不是立刻报 SQLITE_BUSY。
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let mut s = Store { conn };
-        s.migrate()?;
+        let mut s = Store { conn, cache_id };
+        s.migrate(db_path)?;
         Ok(s)
     }
 
-    fn migrate(&mut self) -> Result<()> {
+    fn auto_backup_before_migration(&self, db_path: &Path, from_v: i64, to_v: i64) {
+        let Some(parent) = db_path.parent() else {
+            return;
+        };
+        let dir = parent.join("backups");
+        let dest = dir.join(format!("unilang-pre-v{from_v}-to-v{to_v}-{}.db", now()));
+        if self.backup_to(&dest).is_err() {
+            return;
+        }
+        // 仅保留最近 5 份迁移前自动备份，避免长期占盘。
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut snaps: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("unilang-pre-") && name.ends_with(".db") {
+                        let mtime = e
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .unwrap_or(UNIX_EPOCH);
+                        Some((mtime, e.path()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            snaps.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (_, old) in snaps.into_iter().skip(5) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+    }
+
+    fn migrate(&mut self, db_path: Option<&Path>) -> Result<()> {
         let version: i64 = self
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -390,6 +581,11 @@ impl Store {
                 found: version,
                 supported,
             });
+        }
+        if version > 0 && version < supported
+            && let Some(p) = db_path
+        {
+            self.auto_backup_before_migration(p, version, supported);
         }
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
             let tx = self.conn.transaction()?;
@@ -709,6 +905,84 @@ impl Store {
             c.add(state, n as u64);
         }
         Ok(c)
+    }
+
+    pub fn unit_note(&self, unit_id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT note FROM unit_note WHERE unit_id = ?1",
+                [unit_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_unit_note(&self, unit_id: i64, note: &str) -> Result<()> {
+        let trimmed = note.trim();
+        if trimmed.is_empty() {
+            self.conn
+                .execute("DELETE FROM unit_note WHERE unit_id = ?1", [unit_id])?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO unit_note(unit_id, note, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(unit_id) DO UPDATE SET note = excluded.note, updated_at = excluded.updated_at",
+                params![unit_id, trimmed, now()],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn mod_brief(&self, mod_id: i64) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT brief FROM mod_brief WHERE mod_id = ?1",
+                [mod_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_mod_brief(&self, mod_id: i64, brief: &str) -> Result<()> {
+        let trimmed = brief.trim();
+        if trimmed.is_empty() {
+            self.conn
+                .execute("DELETE FROM mod_brief WHERE mod_id = ?1", [mod_id])?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO mod_brief(mod_id, brief, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(mod_id) DO UPDATE SET brief = excluded.brief, updated_at = excluded.updated_at",
+                params![mod_id, trimmed, now()],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn game_brief(&self, game_id: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT brief FROM game_brief WHERE game_id = ?1",
+                [game_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_game_brief(&self, game_id: &str, brief: &str) -> Result<()> {
+        let trimmed = brief.trim();
+        if trimmed.is_empty() {
+            self.conn
+                .execute("DELETE FROM game_brief WHERE game_id = ?1", [game_id])?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO game_brief(game_id, brief, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(game_id) DO UPDATE SET brief = excluded.brief, updated_at = excluded.updated_at",
+                params![game_id, trimmed, now()],
+            )?;
+        }
+        Ok(())
     }
 }
 

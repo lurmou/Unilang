@@ -1,13 +1,48 @@
 <script lang="ts">
-  // 翻译引擎：全部在界面里配置。机翻、大模型各一列，按顺序使用；点一行在右侧编辑。
+  // 翻译引擎：分组选择、OpenAI 兼容厂商预设胶囊、/models 主动探测、单/批量测活与占位符试翻校验。
   import { api } from '../lib/api';
-  import { app, toast } from '../lib/app.svelte';
-  import { wan, type EngineRow, type EngineKind } from '../lib/types';
-  import { PRESETS, LLM_SERVICES, KIND_NAME, isLocal, advise, nextReset, type Preset } from '../lib/engines';
+  import { app, go, toast } from '../lib/app.svelte';
+  import Icon from '../lib/Icon.svelte';
+  import {
+    wan,
+    type EngineError,
+    type EngineKind,
+    type EngineRow,
+    type ModelInfo,
+    type PingModelsResponse,
+    type PingResult,
+    type ProbeModelsResponse,
+  } from '../lib/types';
+  import {
+    DEFAULT_TEST_SAMPLE,
+    KIND_NAME,
+    LLM_PRESETS,
+    LLM_SERVICES,
+    MT_PRESETS,
+    PRESETS,
+    PROMPT_PRESETS,
+    advise,
+    isLocal,
+    localServiceOf,
+    nextReset,
+    normalizeBaseUrl,
+    type Preset,
+  } from '../lib/engines';
 
-  type Data = { configured: boolean; path: string; month: string; ollama: boolean; items: EngineRow[] };
+  type Data = {
+    configured: boolean;
+    path: string;
+    month: string;
+    ollama: boolean;
+    ollama_models?: number | null;
+    lmstudio: boolean;
+    lmstudio_models?: number | null;
+    items: EngineRow[];
+  };
+
   let data = $state<Data | null>(null);
   let loadErr = $state('');
+  let checkingLocal = $state(false);
 
   async function reload() {
     try {
@@ -17,6 +52,34 @@
       loadErr = (e as Error).message;
     }
   }
+
+  async function refreshLocal() {
+    checkingLocal = true;
+    try {
+      const r = await api.get<{
+        ollama: boolean;
+        ollama_models?: number | null;
+        lmstudio: boolean;
+        lmstudio_models?: number | null;
+      }>('/api/engines/local-status');
+      if (data) {
+        data.ollama = r.ollama;
+        data.ollama_models = r.ollama_models ?? null;
+        data.lmstudio = r.lmstudio;
+        data.lmstudio_models = r.lmstudio_models ?? null;
+      }
+      const found = [
+        r.ollama && (r.ollama_models != null ? `Ollama (${r.ollama_models} 个模型)` : 'Ollama'),
+        r.lmstudio && (r.lmstudio_models != null ? `LM Studio (${r.lmstudio_models} 个模型)` : 'LM Studio'),
+      ].filter(Boolean);
+      toast(found.length ? `已检测到本机服务：${found.join('、')}` : '未检测到本机 Ollama (11434) 或 LM Studio (1234)');
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      checkingLocal = false;
+    }
+  }
+
   $effect(() => {
     void app.version;
     reload();
@@ -26,21 +89,45 @@
   const mtList = $derived(items.filter((e) => !e.llm));
   const llmList = $derived(items.filter((e) => e.llm));
   const usedTotal = $derived(items.reduce((a, e) => a + e.used, 0));
+  const tokensTotal = $derived(items.reduce((a, e) => a + (e.prompt_tokens ?? 0) + (e.completion_tokens ?? 0), 0));
+
+  function fmtTok(n: number): string {
+    if (n >= 1_000_000) return (n / 1_000_000).toFixed(2) + 'M';
+    if (n >= 1_000) return (n / 1_000).toFixed(1) + 'k';
+    return String(n);
+  }
 
   // ── 行状态 ──
   type Pill = { cls: string; text: string; tip?: string; fix?: boolean };
   function pill(e: EngineRow): Pill {
     if (!e.enabled) return { cls: '', text: '已关闭' };
     if (e.exhausted) return { cls: 'warn', text: `本月用完 · ${nextReset()}恢复`, tip: e.exhausted_note ?? undefined };
-    if (e.kind === 'openai' && isLocal(e.base_url) && !data?.ollama) return { cls: '', text: '未连接', tip: 'Ollama 没在运行' };
-    if (e.error) return { cls: 'bad', text: e.error.label, tip: advise(e.error.code, isLocal(e.base_url)) || e.error.detail, fix: true };
-    if (e.limit && e.used / e.limit > 0.9) return { cls: 'warn', text: '快用完', tip: `本月还剩 ${wan(Math.max(e.limit - e.used, 0))} 字` };
+    if (e.kind === 'openai' && isLocal(e.base_url)) {
+      const svc = localServiceOf(e.base_url);
+      if (svc === 'ollama' && data && !data.ollama) return { cls: '', text: '未连接', tip: '本机 Ollama (11434) 未运行' };
+      if (svc === 'lmstudio' && data && !data.lmstudio) return { cls: '', text: '未连接', tip: '本机 LM Studio (1234) 未运行' };
+    }
+    if (e.error) {
+      return {
+        cls: 'bad',
+        text: e.error.label,
+        tip: advise(e.error.code, isLocal(e.base_url), e.error.advice) || e.error.detail,
+        fix: true,
+      };
+    }
+    if (e.limit && e.used / e.limit > 0.9) {
+      return { cls: 'warn', text: '快用完', tip: `本月还剩 ${wan(Math.max(e.limit - e.used, 0))} 字` };
+    }
     return { cls: 'ok', text: '可用' };
   }
+
   function sub(e: EngineRow) {
-    if (e.kind === 'openai') return [e.model, isLocal(e.base_url) ? '本机' : hostOf(e.base_url)].filter(Boolean).join(' · ');
+    if (e.kind === 'openai') {
+      return [e.model, isLocal(e.base_url) ? '本机' : hostOf(e.base_url)].filter(Boolean).join(' · ');
+    }
     return [KIND_NAME[e.kind], e.region].filter(Boolean).join(' · ');
   }
+
   function hostOf(u: string | null) {
     try { return u ? new URL(u).host : ''; } catch { return ''; }
   }
@@ -78,26 +165,131 @@
   type Form = {
     id: string; kind: EngineKind; isNew: boolean; preset?: Preset;
     enabled: boolean; limit: string; region: string; model: string; base_url: string; json_mode: boolean;
+    auth_header: string; thinking: string; system_prompt: string;
+    min_interval_ms: string; max_batch: string;
     key: string; secret: string; keyHint: string | null; secretHint: string | null;
+    reuseFromId?: string | null;
   };
+  type TestResultState = {
+    ok: boolean;
+    text?: string;
+    ms?: number;
+    placeholders_checked?: number;
+    placeholders_ok?: boolean;
+    placeholder_warning?: string | null;
+    code?: string;
+    label?: string;
+    advice?: string;
+    detail?: string;
+  };
+
   let picking = $state(false);
   let form = $state<Form | null>(null);
-  let sample = $state('Insert the Power Core into the reactor.');
+  let sample = $state(DEFAULT_TEST_SAMPLE);
   let testing = $state(false);
-  let result = $state<{ ok: boolean; text?: string; ms?: number; code?: string; label?: string; detail?: string } | null>(null);
+  let result = $state<TestResultState | null>(null);
   let saving = $state(false);
+  let quickEnabling = $state<string | null>(null);
 
-  const presetOf = (e: EngineRow) =>
-    e.kind === 'openai' ? (isLocal(e.base_url) ? PRESETS.find((p) => p.id === 'ollama') : PRESETS.find((p) => p.id === 'openai')) : PRESETS.find((p) => p.kind === e.kind);
+  async function quickEnableLocal(p: Preset) {
+    if (!p.localService || quickEnabling) return;
+    quickEnabling = p.id;
+    try {
+      const base_url = p.base_url ?? (p.localService === 'ollama' ? 'http://127.0.0.1:11434/v1' : 'http://127.0.0.1:1234/v1');
+      const r = await api.post<{ models?: ModelInfo[]; error?: EngineError }>('/api/engines/models', { base_url });
+      const first = r.models?.find((m) => !m.reasoning)?.id ?? r.models?.[0]?.id;
+      if (!first) {
+        toast(`${p.name} 在线但未检测到已加载模型，请先在本地加载一个模型`);
+        startNew(p);
+        return;
+      }
+      const id = items.some((x) => x.id === p.id) ? `${p.id}-${Date.now().toString(36).slice(-3)}` : p.id;
+      await api.put(`/api/engines/${encodeURIComponent(id)}`, {
+        kind: 'openai',
+        enabled: true,
+        base_url,
+        model: first,
+        json_mode: true,
+      });
+      toast(`已一键启用 ${p.name}（${first}）`);
+      picking = false;
+      form = null;
+      await reload();
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      quickEnabling = null;
+    }
+  }
+
+  // ── OpenAI 主动探测与测活状态 ──
+  let customMode = $state(false);
+  let customAuthHeader = $state(false);
+  let normHint = $state('');
+  let probing = $state(false);
+  let probedModels = $state<ModelInfo[]>([]);
+  let probeMeta = $state<{ total: number; filtered: number } | null>(null);
+  let probeDegraded = $state<string | null>(null);
+  let probeErr = $state<EngineError | null>(null);
+  let comboOpen = $state(false);
+  let pingMap = $state<Record<string, PingResult>>({});
+  let pingingModels = $state<Record<string, boolean>>({});
+  let batchPinging = $state(false);
+  let lastAutoProbed = $state('');
+
+  function resetProbeState() {
+    normHint = '';
+    probing = false;
+    probedModels = [];
+    probeMeta = null;
+    probeDegraded = null;
+    probeErr = null;
+    comboOpen = false;
+    pingMap = {};
+    pingingModels = {};
+    batchPinging = false;
+    lastAutoProbed = '';
+  }
+
+  const filteredModels = $derived.by(() => {
+    const q = form?.model.trim().toLowerCase() ?? '';
+    if (!q) return probedModels;
+    // 如果输入框刚好等于某个已选模型名，仍展示全部方便切换
+    if (probedModels.some((m) => m.id.toLowerCase() === q)) return probedModels;
+    return probedModels.filter((m) => m.id.toLowerCase().includes(q));
+  });
+
+  const presetOf = (e: EngineRow) => {
+    if (e.kind !== 'openai') return PRESETS.find((p) => p.kind === e.kind);
+    const svc = localServiceOf(e.base_url);
+    if (svc === 'ollama') return PRESETS.find((p) => p.id === 'ollama');
+    if (svc === 'lmstudio') return PRESETS.find((p) => p.id === 'lmstudio');
+    if (e.base_url?.includes('deepseek.com')) return PRESETS.find((p) => p.id === 'deepseek');
+    if (e.base_url?.includes('siliconflow.cn')) return PRESETS.find((p) => p.id === 'siliconflow');
+    if (e.base_url?.includes('askdiandian.com')) return PRESETS.find((p) => p.id === 'dots');
+    return PRESETS.find((p) => p.id === 'openai');
+  };
 
   function edit(e: EngineRow) {
     picking = false;
-    result = e.error ? { ok: false, code: e.error.code, label: e.error.label, detail: e.error.detail } : null;
+    resetProbeState();
+    result = e.error
+      ? { ok: false, code: e.error.code, label: e.error.label, advice: e.error.advice, detail: e.error.detail }
+      : null;
+    const base = e.base_url ?? '';
+    const ah = e.auth_header ?? '';
+    customMode = e.kind === 'openai' && !LLM_SERVICES.some((s) => s.base_url === normalizeBaseUrl(base));
+    customAuthHeader = !!ah && ah !== 'api-key' && ah !== 'x-api-key';
     form = {
       id: e.id, kind: e.kind, isNew: false, preset: presetOf(e), enabled: e.enabled,
-      limit: e.limit ? String(e.limit) : '', region: e.region ?? '', model: e.model ?? '', base_url: e.base_url ?? '',
-      json_mode: e.json_mode ?? true, key: '', secret: '', keyHint: e.key_hint, secretHint: e.secret_hint,
+      limit: e.limit ? String(e.limit) : '', region: e.region ?? '', model: e.model ?? '', base_url: base,
+      json_mode: e.json_mode ?? true, auth_header: ah, thinking: e.thinking ?? '', system_prompt: e.system_prompt ?? '',
+      min_interval_ms: e.min_interval_ms ? String(e.min_interval_ms) : '', max_batch: e.max_batch ? String(e.max_batch) : '',
+      key: '', secret: '', keyHint: e.key_hint, secretHint: e.secret_hint,
     };
+    if (e.kind === 'openai' && isLocal(base)) {
+      void probeModels(false);
+    }
   }
 
   function freeId(base: string) {
@@ -108,51 +300,297 @@
 
   function startNew(p: Preset) {
     picking = false;
+    resetProbeState();
     result = null;
+    const base = p.base_url ?? '';
+    const ah = p.auth_header ?? '';
+    customMode = p.id === 'openai';
+    customAuthHeader = !!ah && ah !== 'api-key' && ah !== 'x-api-key';
     form = {
       id: freeId(p.id), kind: p.kind, isNew: true, preset: p, enabled: true,
-      limit: p.monthly ? String(p.monthly) : '', region: p.region ?? '', model: p.model ?? '', base_url: p.base_url ?? '',
-      json_mode: true, key: '', secret: '', keyHint: null, secretHint: null,
+      limit: p.monthly ? String(p.monthly) : '', region: p.region ?? '', model: p.model ?? '', base_url: base,
+      json_mode: true, auth_header: ah, thinking: p.thinking ?? '', system_prompt: '', min_interval_ms: '', max_batch: '', key: '', secret: '', keyHint: null, secretHint: null, reuseFromId: null,
     };
+    if (p.kind === 'openai' && p.localService) {
+      void probeModels(false);
+    }
+  }
+
+  /** 复用已有 OpenAI 引擎的 Base URL 与 Key，快速添加第二个模型。 */
+  function duplicateWithSameKey(e: EngineRow) {
+    picking = false;
+    resetProbeState();
+    result = null;
+    const base = e.base_url ?? '';
+    const ah = e.auth_header ?? '';
+    customMode = !LLM_SERVICES.some((s) => s.base_url === normalizeBaseUrl(base));
+    customAuthHeader = !!ah && ah !== 'api-key' && ah !== 'x-api-key';
+    form = {
+      id: freeId(e.id), kind: 'openai', isNew: true, preset: presetOf(e), enabled: true,
+      limit: e.limit ? String(e.limit) : '', region: '', model: '', base_url: base,
+      json_mode: e.json_mode ?? true, auth_header: ah, thinking: e.thinking ?? '', system_prompt: e.system_prompt ?? '',
+      min_interval_ms: e.min_interval_ms ? String(e.min_interval_ms) : '', max_batch: e.max_batch ? String(e.max_batch) : '',
+      key: '', secret: '', keyHint: e.key_hint, secretHint: null,
+      reuseFromId: e.id,
+    };
+    toast(`已复用「${e.id}」的接口地址与密钥，选择新模型即可保存`);
+    void probeModels(true);
   }
 
   function close() {
     form = null;
     picking = false;
     result = null;
+    resetProbeState();
   }
 
   function body(f: Form) {
-    const b: Record<string, unknown> = { enabled: f.enabled, limit_set: true, monthly_chars: f.limit.trim() ? Number(f.limit) : null };
+    const b: Record<string, unknown> = {
+      enabled: f.enabled,
+      limit_set: true,
+      monthly_chars: f.limit.trim() ? Number(f.limit) : null,
+    };
     if (f.isNew) b.kind = f.kind;
     if (needsRegion(f)) b.region = f.region;
-    if (f.kind === 'openai') Object.assign(b, { model: f.model, base_url: f.base_url, json_mode: f.json_mode });
+    if (f.kind === 'openai') {
+      Object.assign(b, {
+        model: f.model.trim(),
+        base_url: normalizeBaseUrl(f.base_url),
+        json_mode: f.json_mode,
+        auth_header: f.auth_header.trim(),
+        thinking: f.thinking.trim(),
+        system_prompt: f.system_prompt.trim(),
+        min_interval_ms: Number(f.min_interval_ms.trim()) || 0,
+        max_batch: Number(f.max_batch.trim()) || 0,
+      });
+    }
     if (f.key.trim()) b.key = f.key.trim();
+    else if (f.isNew && f.reuseFromId) b.reuse_key_from = f.reuseFromId;
     if (f.secret.trim()) b.secret = f.secret.trim();
     return b;
   }
+
   const needsRegion = (f: Form) => f.kind === 'microsoft' || f.kind === 'tencent';
   const needsSecret = (f: Form) => f.kind === 'tencent' || f.kind === 'baidu';
   const keyless = (f: Form) => f.kind === 'openai' && isLocal(f.base_url);
   const limitBad = (f: Form) => !!f.limit.trim() && !(Number(f.limit) >= 0);
   const missing = (f: Form) => {
     if (!/^[A-Za-z0-9_-]{1,40}$/.test(f.id)) return '名称只能用字母、数字、- 和 _';
-    if (f.kind === 'openai' && (!f.base_url.trim() || !f.model.trim())) return '要填地址和模型';
-    if (!keyless(f) && !f.key.trim() && !f.keyHint) return '要填' + (f.preset?.keyLabel ?? '密钥');
-    if (needsSecret(f) && !f.secret.trim() && !f.secretHint) return '要填' + (f.preset?.secretLabel ?? '第二个密钥');
+    if (f.kind === 'openai' && (!f.base_url.trim() || !f.model.trim())) return '请填接口地址和模型名';
+    if (!keyless(f) && !f.key.trim() && !f.keyHint) return '请填 ' + (f.preset?.keyLabel ?? 'API Key');
+    if (needsSecret(f) && !f.secret.trim() && !f.secretHint) return '请填 ' + (f.preset?.secretLabel ?? '第二个密钥');
     if (limitBad(f)) return '上限要填数字';
     return '';
   };
+
+  function activeServiceId(f: Form): string {
+    if (customMode) return 'custom';
+    const norm = normalizeBaseUrl(f.base_url);
+    return LLM_SERVICES.find((s) => s.base_url === norm)?.id ?? 'custom';
+  }
+
+  function pickService(id: string) {
+    if (!form) return;
+    resetProbeState();
+    result = null;
+    if (id === 'custom') {
+      customMode = true;
+      return;
+    }
+    const s = LLM_SERVICES.find((x) => x.id === id);
+    if (!s) return;
+    customMode = false;
+    form.base_url = s.base_url;
+    form.model = s.model;
+    form.auth_header = s.auth_header ?? '';
+    form.thinking = s.thinking ?? '';
+    customAuthHeader = !!form.auth_header && form.auth_header !== 'api-key' && form.auth_header !== 'x-api-key';
+    if (s.local) {
+      void probeModels(false);
+    }
+  }
+
+  function onBaseUrlBlur() {
+    if (!form || form.kind !== 'openai') return;
+    const raw = form.base_url.trim();
+    if (!raw) return;
+    const norm = normalizeBaseUrl(raw);
+    if (norm !== raw) {
+      form.base_url = norm;
+      normHint = `已自动剥离冗余后缀 → ${norm}`;
+    }
+    maybeAutoProbe();
+  }
+
+  function maybeAutoProbe() {
+    if (!form || form.kind !== 'openai' || probing) return;
+    const norm = normalizeBaseUrl(form.base_url);
+    if (!norm) return;
+    const hasCred = isLocal(norm) || !!form.key.trim() || !!form.keyHint || !!form.reuseFromId;
+    if (!hasCred) return;
+    const sig = `${norm}|${form.key.trim() ? 'k' : (form.reuseFromId ?? (form.isNew ? '' : form.id))}`;
+    if (sig === lastAutoProbed) return;
+    lastAutoProbed = sig;
+    void probeModels(false);
+  }
+
+  function pingBadge(pr: PingResult): { cls: string; text: string } {
+    if (pr.ok) return { cls: 'ok', text: `✅ ${pr.ms ?? 0} ms` };
+    if (pr.error?.code === 'timeout') return { cls: 'warn', text: '⏳ 超时' };
+    if (pr.error?.code === 'auth' || pr.error?.code === 'not_found' || pr.error?.code === 'server') {
+      return { cls: 'bad', text: '❌ 无权限或渠道不可用' };
+    }
+    return { cls: 'bad', text: `❌ ${pr.error?.label ?? '不可用'}` };
+  }
+
+  function activeService(f: Form) {
+    if (customMode) return undefined;
+    const norm = normalizeBaseUrl(f.base_url);
+    return LLM_SERVICES.find((s) => s.base_url === norm);
+  }
+
+  async function probeModels(openDropdown = true) {
+    if (!form || form.kind !== 'openai') return;
+    const raw = form.base_url.trim();
+    if (!raw) {
+      toast('请先填写接口地址（Base URL）');
+      return;
+    }
+    probing = true;
+    probeErr = null;
+    probeDegraded = null;
+    try {
+      const r = await api.post<ProbeModelsResponse>('/api/engines/models', {
+        id: form.isNew ? (form.reuseFromId ?? undefined) : form.id,
+        base_url: raw,
+        key: form.key.trim() || undefined,
+        auth_header: form.auth_header.trim(),
+      });
+      if (!r.ok) {
+        probeErr = r.error ?? { code: 'bad', label: '拉取失败', detail: '未知错误' };
+        return;
+      }
+      if (r.resolved_base_url && r.resolved_base_url !== form.base_url.trim()) {
+        form.base_url = r.resolved_base_url;
+        normHint = `已自动归一化地址 → ${r.resolved_base_url}`;
+      }
+      if (r.degraded) {
+        probedModels = [];
+        probeMeta = null;
+        probeDegraded = r.warning ?? '该服务商未开放 /models 列表，请直接手动输入模型名。';
+        return;
+      }
+      probedModels = r.models ?? [];
+      probeMeta = { total: r.total_raw ?? probedModels.length, filtered: r.filtered_out ?? 0 };
+      if (!form.model.trim() && probedModels.length > 0) {
+        form.model = probedModels[0].id;
+      }
+      if (openDropdown && probedModels.length > 0) {
+        comboOpen = true;
+      }
+    } catch (e) {
+      probeErr = { code: 'network', label: '拉取失败', detail: (e as Error).message };
+    } finally {
+      probing = false;
+    }
+  }
+
+  async function pingOne(modelId: string) {
+    if (!form || !modelId.trim()) return;
+    const m = modelId.trim();
+    pingingModels = { ...pingingModels, [m]: true };
+    try {
+      const r = await api.post<PingModelsResponse>('/api/engines/ping', {
+        id: form.isNew ? (form.reuseFromId ?? undefined) : form.id,
+        base_url: form.base_url,
+        key: form.key.trim() || undefined,
+        auth_header: form.auth_header.trim(),
+        models: [m],
+      });
+      if (r.resolved_base_url && r.resolved_base_url !== form.base_url.trim()) {
+        form.base_url = r.resolved_base_url;
+        normHint = `已自动归一化地址 → ${r.resolved_base_url}`;
+      }
+      const item = r.results?.[0];
+      if (item) {
+        pingMap = { ...pingMap, [m]: item };
+      }
+    } catch (e) {
+      pingMap = {
+        ...pingMap,
+        [m]: { model: m, ok: false, error: { code: 'network', label: '测活失败', detail: (e as Error).message } },
+      };
+    } finally {
+      const next = { ...pingingModels };
+      delete next[m];
+      pingingModels = next;
+    }
+  }
+
+  async function pingBatch() {
+    if (!form) return;
+    const targets = filteredModels.slice(0, 5).map((m) => m.id);
+    if (targets.length === 0) return;
+    batchPinging = true;
+    const busy = { ...pingingModels };
+    for (const m of targets) busy[m] = true;
+    pingingModels = busy;
+    try {
+      const r = await api.post<PingModelsResponse>('/api/engines/ping', {
+        id: form.isNew ? (form.reuseFromId ?? undefined) : form.id,
+        base_url: form.base_url,
+        key: form.key.trim() || undefined,
+        auth_header: form.auth_header.trim(),
+        models: targets,
+      });
+      if (r.resolved_base_url && r.resolved_base_url !== form.base_url.trim()) {
+        form.base_url = r.resolved_base_url;
+        normHint = `已自动归一化地址 → ${r.resolved_base_url}`;
+      }
+      const nextMap = { ...pingMap };
+      for (const item of r.results ?? []) {
+        nextMap[item.model] = item;
+      }
+      pingMap = nextMap;
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      const nextBusy = { ...pingingModels };
+      for (const m of targets) delete nextBusy[m];
+      pingingModels = nextBusy;
+      batchPinging = false;
+    }
+  }
 
   async function test() {
     if (!form) return;
     testing = true;
     result = null;
     try {
-      const r = await api.post<{ ok: boolean; text?: string; ms?: number; error?: { code: string; label: string; detail: string } }>(
-        '/api/engines/test', { id: form.id, text: sample, ...body(form) },
-      );
-      result = r.ok ? { ok: true, text: r.text, ms: r.ms } : { ok: false, ...r.error };
+      const r = await api.post<{
+        ok: boolean;
+        text?: string;
+        ms?: number;
+        placeholders_checked?: number;
+        placeholders_ok?: boolean;
+        placeholder_warning?: string | null;
+        resolved_base_url?: string | null;
+        error?: EngineError;
+      }>('/api/engines/test', { id: form.id, text: sample, ...body(form) });
+      if (r.resolved_base_url && form.kind === 'openai' && r.resolved_base_url !== form.base_url.trim()) {
+        form.base_url = r.resolved_base_url;
+        normHint = `已自动归一化地址 → ${r.resolved_base_url}`;
+      }
+      result = r.ok
+        ? {
+            ok: true,
+            text: r.text,
+            ms: r.ms,
+            placeholders_checked: r.placeholders_checked,
+            placeholders_ok: r.placeholders_ok,
+            placeholder_warning: r.placeholder_warning,
+          }
+        : { ok: false, ...r.error };
     } catch (e) {
       result = { ok: false, label: '失败', detail: (e as Error).message };
     } finally {
@@ -187,17 +625,19 @@
     }
   }
 
-  function useService(label: string) {
-    const s = LLM_SERVICES.find((x) => x.label === label);
-    if (!form || !s) return;
-    form.base_url = s.base_url;
-    form.model = s.model;
-  }
-  const serviceOf = (base: string) => LLM_SERVICES.find((s) => s.base_url === base)?.label ?? '自定义';
-  const helpOf = (f: Form) => (f.kind === 'openai' ? LLM_SERVICES.find((s) => s.base_url === f.base_url)?.help : f.preset?.help);
+  const helpOf = (f: Form) =>
+    f.kind === 'openai'
+      ? LLM_SERVICES.find((s) => s.base_url === normalizeBaseUrl(f.base_url))?.help ?? f.preset?.help
+      : f.preset?.help;
 
   function onKey(e: KeyboardEvent) {
-    if (e.key === 'Escape' && (form || picking)) close();
+    if (e.key === 'Escape') {
+      if (comboOpen) {
+        comboOpen = false;
+      } else if (form || picking) {
+        close();
+      }
+    }
   }
 </script>
 
@@ -206,9 +646,14 @@
 <div class="page" class:withside={!!form || (picking && items.length > 0)}>
   <div class="row head">
     <h2>翻译引擎</h2>
-    {#if items.length}<span class="muted small">{data?.month} 已用 {wan(usedTotal)} 字</span>{/if}
+    {#if items.length}<span class="muted small">{data?.month} 已用 {wan(usedTotal)} 字{#if tokensTotal > 0} · {fmtTok(tokensTotal)} tokens{/if}</span>{/if}
     <span class="grow"></span>
-    {#if items.length}<button class="btn pri" onclick={() => { form = null; picking = true; }}>＋ 添加引擎</button>{/if}
+    {#if items.length}
+      <button class="ib box" disabled={checkingLocal} onclick={refreshLocal} title={checkingLocal ? '检测中…' : '重新检测本机 Ollama (11434) 与 LM Studio (1234)'} aria-label="刷新本地检测">
+        <Icon name="refresh" size={14} />
+      </button>
+      <button class="ib pri" onclick={() => { form = null; picking = true; }} title="添加翻译引擎" aria-label="添加引擎"><Icon name="plus" size={15} /></button>
+    {/if}
   </div>
 
   {#if loadErr}
@@ -216,26 +661,32 @@
   {:else if !data}
     <div class="muted">读取中…</div>
   {:else if items.length === 0}
-    <!-- 第一次：空页面本身就是引导 -->
+    <!-- 第一次：空页面直接按 AI 大模型 / 传统机翻 分组引导 -->
     <div class="empty-guide">
       <h3>添加一个翻译引擎</h3>
-      <p class="muted small">没有引擎也能用：翻译记忆和本体官译照常填充，引擎用来补剩下的。</p>
       {@render picker()}
+      <div class="skip-row">
+        <button type="button" class="link muted small" onclick={() => go('#/board')}>
+          暂不添加 →
+        </button>
+      </div>
     </div>
   {:else}
-    {@render lane('机翻', '从上往下用；额度用完或出错，剩下的条目交给下一个', mtList, '用完 ↓')}
+    {@render lane('机翻', '', mtList, '↓')}
     {#if llmList.length}
-      {@render lane('大模型精修', '拿机翻结果统一术语、润色；第一个出错或用完，换下一个', llmList, '出错 ↓')}
+      {@render lane('大模型', '', llmList, '↓')}
     {:else}
-      <div class="lane"><div class="lane-h"><h3>大模型精修</h3><span class="muted tiny">可选。没有时直接用机翻结果</span></div>
-        <button class="btn sm" onclick={() => { form = null; picking = true; }}>＋ 添加大模型</button></div>
+      <div class="lane">
+        <div class="lane-h"><h3>大模型</h3></div>
+        <button class="btn sm" onclick={() => { form = null; picking = true; }}>＋ 添加大模型</button>
+      </div>
     {/if}
   {/if}
 </div>
 
 {#snippet lane(title: string, hint: string, list: EngineRow[], arrow: string)}
   <div class="lane">
-    <div class="lane-h"><h3>{title}</h3><span class="muted tiny">{hint}</span></div>
+    <div class="lane-h"><h3>{title}</h3>{#if hint}<span class="muted tiny">{hint}</span>{/if}</div>
     {#each list as e, i (e.id)}
       {@const p = pill(e)}
       {#if i > 0}<div class="flow">{arrow}</div>{/if}
@@ -253,9 +704,19 @@
         <span class="grip" title="拖动调整顺序">⋮⋮</span>
         <span class="ord">{i + 1}</span>
         <div class="nm"><b>{e.id}</b><div class="muted tiny">{sub(e)}</div></div>
-        <span class="st"><span class="pill {p.cls}" title={p.tip}>{p.text}</span>{#if p.fix}<button class="link tiny" onclick={(ev) => { ev.stopPropagation(); edit(e); }}>重新填写</button>{/if}</span>
-        <div class="usage" title="本月发送的字数（缓存命中的不算）">
-          {#if e.kind === 'openai' && isLocal(e.base_url)}<span>不计费</span>
+        <span class="st">
+          <span class="pill {p.cls}" title={p.tip}>{p.text}</span>
+          {#if p.fix}<button class="ib sm" onclick={(ev) => { ev.stopPropagation(); edit(e); }} title="打开配置排查问题" aria-label="排查"><Icon name="wand" size={13} /></button>{/if}
+          {#if e.kind === 'openai'}
+            <button class="ib sm" title="复用相同接口地址与密钥，快速添加第二个模型" aria-label="添加模型" onclick={(ev) => { ev.stopPropagation(); duplicateWithSameKey(e); }}><Icon name="plus" size={13} /></button>
+          {/if}
+        </span>
+        <div class="usage" title={e.llm ? `本月请求 ${e.requests ?? 0} 次 · 发送 ${e.used} 字${(e.prompt_tokens ?? 0) + (e.completion_tokens ?? 0) > 0 ? ` · 输入 ${e.prompt_tokens ?? 0} / 输出 ${e.completion_tokens ?? 0} tokens` : ''}` : '本月发送的字数（缓存命中的不算）'}>
+          {#if e.kind === 'openai' && isLocal(e.base_url)}
+            <span>{(e.prompt_tokens ?? 0) + (e.completion_tokens ?? 0) > 0 ? `${fmtTok((e.prompt_tokens ?? 0) + (e.completion_tokens ?? 0))} tok · 本地` : '不计费'}</span>
+          {:else if e.llm && (e.prompt_tokens ?? 0) + (e.completion_tokens ?? 0) > 0}
+            <span>{fmtTok((e.prompt_tokens ?? 0) + (e.completion_tokens ?? 0))} tok</span>
+            <span class="tiny">入 {fmtTok(e.prompt_tokens ?? 0)} · 出 {fmtTok(e.completion_tokens ?? 0)}</span>
           {:else}
             <div class="bar" class:full={e.exhausted}><i style="width:{e.limit ? Math.min(100, (e.used * 100) / e.limit) : 0}%"></i></div>
             <span>{wan(e.used)} / {e.limit ? wan(e.limit) : '不限'}</span>
@@ -267,14 +728,74 @@
   </div>
 {/snippet}
 
+{#snippet presetCard(p: Preset)}
+  {@const running = p.localService === 'ollama' ? data?.ollama : p.localService === 'lmstudio' ? data?.lmstudio : undefined}
+  {@const modelCount = p.localService === 'ollama' ? data?.ollama_models : p.localService === 'lmstudio' ? data?.lmstudio_models : null}
+  <div
+    class="opt"
+    role="button"
+    tabindex="0"
+    onclick={() => startNew(p)}
+    onkeydown={(ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); startNew(p); } }}
+  >
+    <div class="opt-top">
+      <span class="pill tag {p.tagCls}">{p.tag}</span>
+      {#if p.localService}
+        <span class="pill tiny-pill {running ? 'ok' : ''}">
+          {running ? (modelCount != null ? `● 在线 · ${modelCount} 个模型` : '● 在线') : '○ 未检测到'}
+        </span>
+      {/if}
+    </div>
+    <b>{p.name}</b>
+    <span class="muted small">{p.blurb}</span>
+    <div class="opt-foot">
+      <span class="muted tiny">{p.needs}</span>
+      {#if p.localService}
+        {#if running}
+          <button
+            type="button"
+            class="btn sm pri"
+            disabled={quickEnabling === p.id}
+            onclick={(ev) => { ev.stopPropagation(); quickEnableLocal(p); }}
+          >{quickEnabling === p.id ? '启用中…' : '⚡ 一键启用'}</button>
+        {:else}
+          <button
+            type="button"
+            class="link tiny"
+            disabled={checkingLocal}
+            onclick={(ev) => { ev.stopPropagation(); refreshLocal(); }}
+          >{checkingLocal ? '检测中…' : '重新检测'}</button>
+        {/if}
+      {/if}
+    </div>
+  </div>
+{/snippet}
+
 {#snippet picker()}
-  <div class="choose">
-    {#each PRESETS as p}
-      <button class="opt" class:on={form?.isNew && form.preset?.id === p.id} onclick={() => startNew(p)}>
-        <span class="pill tag {p.tagCls}">{p.tag}</span><b>{p.name}</b>
-        <span class="muted small">{p.blurb}</span><span class="muted tiny">{p.needs}{p.id === 'ollama' ? (data?.ollama ? ' · 已检测到' : ' · 没检测到') : ''}</span>
+  <div class="pick-group">
+    <div class="row pick-head">
+      <span class="pick-title">AI 大模型</span>
+      <span class="grow"></span>
+      <button type="button" class="link tiny" disabled={checkingLocal} onclick={refreshLocal}>
+        {checkingLocal ? '检测中…' : '↻ 重新检测'}
       </button>
-    {/each}
+    </div>
+    <div class="choose">
+      {#each LLM_PRESETS as p (p.id)}
+        {@render presetCard(p)}
+      {/each}
+    </div>
+  </div>
+
+  <div class="pick-group">
+    <div class="row pick-head">
+      <span class="pick-title">传统机翻</span>
+    </div>
+    <div class="choose">
+      {#each MT_PRESETS as p (p.id)}
+        {@render presetCard(p)}
+      {/each}
+    </div>
   </div>
 {/snippet}
 
@@ -288,61 +809,342 @@
 {#if form}
   {@const f = form}
   {@const need = missing(f)}
+  {@const currentPing = f.model.trim() ? pingMap[f.model.trim()] : undefined}
   <aside class="drawer">
     <div class="row">
       <h3 class="grow">{f.isNew ? '添加 ' + (f.preset?.name ?? KIND_NAME[f.kind]) : f.id}</h3>
-      {#if f.isNew && items.length}<button class="link muted small" onclick={() => { form = null; picking = true; }}>← 换一个</button>{/if}
+      {#if f.isNew}<button class="link muted small" onclick={() => { form = null; picking = true; resetProbeState(); }}>← 换一个</button>{/if}
       <button class="link muted" aria-label="关闭" onclick={close}>✕</button>
     </div>
 
-    <div class="field"><label for="e-id">名称</label>
+    <div class="field">
+      <label for="e-id">名称</label>
       <input id="e-id" class="input" bind:value={form.id} disabled={!f.isNew} />
-      {#if !f.isNew}<div class="hint">名称建好后不能改</div>{/if}</div>
+    </div>
 
     {#if f.kind === 'openai'}
-      <div class="field"><label for="e-svc">服务</label>
-        <select id="e-svc" class="input" value={serviceOf(f.base_url)} onchange={(e) => useService((e.currentTarget as HTMLSelectElement).value)}>
-          {#each LLM_SERVICES as s}<option>{s.label}</option>{/each}<option>自定义</option>
-        </select></div>
-      <div class="field"><label for="e-url">地址<span class="q" title="OpenAI 兼容接口，通常以 /v1 结尾">?</span></label><input id="e-url" class="input mono" bind:value={form.base_url} /></div>
-      <div class="field"><label for="e-model">模型</label><input id="e-model" class="input mono" bind:value={form.model} /></div>
+      <div class="field">
+        <span class="flabel">厂商快捷预设</span>
+        <div class="chips">
+          {#each LLM_SERVICES as s (s.id)}
+            <button
+              type="button"
+              class="chip"
+              aria-pressed={activeServiceId(f) === s.id}
+              onclick={() => pickService(s.id)}
+            >{s.label}</button>
+          {/each}
+          <button
+            type="button"
+            class="chip"
+            aria-pressed={activeServiceId(f) === 'custom'}
+            onclick={() => pickService('custom')}
+          >自定义</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="e-url">
+          接口地址（Base URL）
+          <span class="q" title="支持自动剥离 /chat/completions，缺失 /v1 时探测会自动补齐">?</span>
+        </label>
+        <input
+          id="e-url"
+          class="input mono"
+          bind:value={form.base_url}
+          onblur={onBaseUrlBlur}
+          placeholder="https://api.deepseek.com/v1"
+        />
+        {#if normHint}
+          <div class="hint ok-text">{normHint}</div>
+        {/if}
+      </div>
     {/if}
 
-    {#if !keyless(f)}
-      <div class="field"><label for="e-key">{f.preset?.keyLabel ?? '密钥'}{#if f.preset?.keyHint}<span class="q" title={f.preset.keyHint}>?</span>{/if}</label>
-        <input id="e-key" class="input mono" type="password" autocomplete="off" bind:value={form.key} placeholder={f.keyHint ? `已保存 ••••${f.keyHint}，留空不改` : '粘贴密钥'} />
-        <div class="hint">{#if helpOf(f)}<a href={helpOf(f)} target="_blank" rel="noreferrer">去哪里拿</a> · {/if}存在 Windows 凭据管理器，不写进配置文件</div></div>
+    {#if f.kind === 'openai' || !keyless(f)}
+      <div class="field">
+        <label for="e-key">
+          {f.preset?.keyLabel ?? 'API Key'}
+          {#if keyless(f)}<span class="opt-badge">选填</span>{/if}
+          {#if f.preset?.keyHint}<span class="q" title={f.preset.keyHint}>?</span>{/if}
+        </label>
+        <input
+          id="e-key"
+          class="input mono"
+          type="password"
+          autocomplete="off"
+          bind:value={form.key}
+          onblur={maybeAutoProbe}
+          placeholder={f.reuseFromId ? `复用「${f.reuseFromId}」的密钥，留空即可` : f.keyHint ? `已保存 ••••${f.keyHint}，留空不改` : keyless(f) ? '本机服务通常可留空' : '粘贴密钥'}
+        />
+        {#if helpOf(f)}
+          <div class="hint"><a href={helpOf(f)} target="_blank" rel="noreferrer">获取密钥 ↗</a></div>
+        {/if}
+      </div>
     {/if}
+
+    {#if f.kind === 'openai'}
+      <div class="field">
+        <label for="e-auth-hdr">
+          认证请求头
+          <span class="q" title="绝大多数服务使用标准 Authorization: Bearer；Dots / Azure 等平台需要改为 api-key">?</span>
+        </label>
+        <div class="row">
+          <select
+            id="e-auth-hdr"
+            class="input"
+            value={customAuthHeader ? '__custom__' : f.auth_header}
+            onchange={(e) => {
+              const v = (e.currentTarget as HTMLSelectElement).value;
+              if (v === '__custom__') {
+                customAuthHeader = true;
+                if (!form!.auth_header || form!.auth_header === 'api-key' || form!.auth_header === 'x-api-key') {
+                  form!.auth_header = '';
+                }
+              } else {
+                customAuthHeader = false;
+                form!.auth_header = v;
+              }
+            }}
+          >
+            <option value="">Authorization: Bearer（标准）</option>
+            <option value="api-key">api-key（Dots / Azure）</option>
+            <option value="x-api-key">x-api-key</option>
+            <option value="__custom__">自定义请求头…</option>
+          </select>
+          {#if customAuthHeader}
+            <input
+              class="input mono"
+              style="width:150px"
+              bind:value={form.auth_header}
+              placeholder="如 X-Auth-Token"
+              aria-label="自定义认证请求头名"
+            />
+          {/if}
+        </div>
+      </div>
+    {/if}
+
+    {#if f.kind === 'openai'}
+      <div class="field combo-wrap">
+        <div class="row" style="margin-bottom:3px">
+          <label for="e-model" style="margin:0">模型</label>
+          <span class="grow"></span>
+          <button
+            type="button"
+            class="link tiny"
+            disabled={probing || !f.base_url.trim()}
+            onclick={() => probeModels(true)}
+          >{probing ? '拉取中…' : '↻ 拉取 /models'}</button>
+        </div>
+        <div class="row">
+          <input
+            id="e-model"
+            class="input mono grow"
+            bind:value={form.model}
+            placeholder={activeService(f)?.modelPlaceholder ?? '输入或选择对话模型名'}
+            onfocus={() => { if (probedModels.length > 0) comboOpen = true; }}
+            oninput={() => { if (probedModels.length > 0) comboOpen = true; }}
+          />
+          <button
+            type="button"
+            class="btn sm"
+            disabled={!f.model.trim() || !f.base_url.trim() || !!pingingModels[f.model.trim()]}
+            onclick={() => pingOne(f.model)}
+            title="发送极短请求验证该模型的真实权限与延迟"
+          >{pingingModels[f.model.trim()] ? '测活中…' : '测活'}</button>
+        </div>
+
+        {#if activeService(f)?.modelHint}
+          <div class="hint warn-box">{activeService(f)?.modelHint}</div>
+        {/if}
+
+        {#if currentPing}
+          {@const badge = pingBadge(currentPing)}
+          <div class="hint">
+            <span class={badge.cls}>{badge.text}</span>
+            {#if !currentPing.ok}
+              <span class="muted"> — {advise(currentPing.error?.code ?? '', isLocal(f.base_url), currentPing.error?.advice) || currentPing.error?.detail}</span>
+            {/if}
+          </div>
+        {/if}
+
+        {#if probeMeta}
+          <div class="hint">
+            已获取 {probedModels.length} 个对话模型{#if probeMeta.filtered > 0}（已自动过滤 {probeMeta.filtered} 个非对话模型）{/if}
+            {#if probedModels.length > 0}
+              · <button type="button" class="link tiny" onclick={() => (comboOpen = !comboOpen)}>{comboOpen ? '收起列表' : '展开列表'}</button>
+            {/if}
+          </div>
+        {/if}
+        {#if probeDegraded}
+          <div class="hint warn-box">{probeDegraded}</div>
+        {/if}
+        {#if probeErr}
+          <div class="hint err-box">
+            <b class="bad">{probeErr.label}</b>：{advise(probeErr.code, isLocal(f.base_url), probeErr.advice) || probeErr.detail}
+          </div>
+        {/if}
+
+        {#if comboOpen && probedModels.length > 0}
+          <div class="combo-list">
+            <div class="combo-head row">
+              <span class="muted tiny">匹配 {filteredModels.length} / {probedModels.length}</span>
+              <span class="grow"></span>
+              <button
+                type="button"
+                class="link tiny"
+                disabled={batchPinging || filteredModels.length === 0}
+                onclick={pingBatch}
+              >{batchPinging ? '批量测活中…' : `⚡ 批量测活前 ${Math.min(5, filteredModels.length)} 个`}</button>
+              <button type="button" class="link muted tiny" onclick={() => (comboOpen = false)}>收起</button>
+            </div>
+            <div class="combo-scroll">
+              {#each filteredModels.slice(0, 80) as m (m.id)}
+                {@const pr = pingMap[m.id]}
+                <div class="combo-item" class:active={f.model === m.id}>
+                  <button
+                    type="button"
+                    class="combo-pick"
+                    onclick={() => { if (form) form.model = m.id; comboOpen = false; }}
+                  >
+                    <span class="mono m-id" title={m.id}>{m.id}</span>
+                    {#if m.reasoning}<span class="pill info tiny-pill">推理·较慢</span>{/if}
+                  </button>
+                  {#if pr}
+                    {@const badge = pingBadge(pr)}
+                    <span
+                      class="pill {badge.cls} tiny-pill"
+                      title={pr.ok ? `响应延迟 ${pr.ms} ms` : (advise(pr.error?.code ?? '', isLocal(f.base_url), pr.error?.advice) || pr.error?.detail)}
+                    >
+                      {badge.text}
+                    </span>
+                  {/if}
+                  <button
+                    type="button"
+                    class="link tiny"
+                    disabled={!!pingingModels[m.id]}
+                    onclick={() => pingOne(m.id)}
+                  >{pingingModels[m.id] ? '…' : '测活'}</button>
+                </div>
+              {:else}
+                <div class="muted tiny" style="padding:8px">没有匹配项，可直接按当前输入的模型名使用</div>
+              {/each}
+            </div>
+          </div>
+        {/if}
+      </div>
+    {/if}
+
     {#if needsSecret(f)}
-      <div class="field"><label for="e-sec">{f.preset?.secretLabel ?? '第二个密钥'}</label>
-        <input id="e-sec" class="input mono" type="password" autocomplete="off" bind:value={form.secret} placeholder={f.secretHint ? `已保存 ••••${f.secretHint}，留空不改` : '粘贴密钥'} /></div>
+      <div class="field">
+        <label for="e-sec">{f.preset?.secretLabel ?? '第二个密钥'}</label>
+        <input id="e-sec" class="input mono" type="password" autocomplete="off" bind:value={form.secret} placeholder={f.secretHint ? `已保存 ••••${f.secretHint}，留空不改` : '粘贴密钥'} />
+      </div>
     {/if}
     {#if needsRegion(f)}
-      <div class="field"><label for="e-reg">地域<span class="q" title="要和你创建资源时选的地域一致">?</span></label>
+      <div class="field">
+        <label for="e-reg">地域<span class="q" title="要和你创建资源时选的地域一致">?</span></label>
         {#if f.preset?.regions}
           <select id="e-reg" class="input" bind:value={form.region}>
             {#each f.preset.regions as r}<option value={r.value}>{r.label}</option>{/each}
             {#if f.region && !f.preset.regions.some((r) => r.value === f.region)}<option value={f.region}>{f.region}</option>{/if}
           </select>
-        {:else}<input id="e-reg" class="input" bind:value={form.region} />{/if}</div>
+        {:else}<input id="e-reg" class="input" bind:value={form.region} />{/if}
+      </div>
     {/if}
     {#if !keyless(f)}
-      <div class="field"><label for="e-lim">每月上限<span class="q" title="到了就不再调用，交给下一个引擎。留空 = 不限">?</span></label>
-        <div class="row"><input id="e-lim" class="input" style="width:140px" bind:value={form.limit} placeholder="不限" inputmode="numeric" /><span class="muted small">字{#if f.limit && Number(f.limit) >= 10000} · {wan(Number(f.limit))}{/if}</span></div></div>
+      <div class="field">
+        <label for="e-lim">每月上限<span class="q" title="到了就不再调用，交给下一个引擎。留空 = 不限">?</span></label>
+        <div class="row">
+          <input id="e-lim" class="input" style="width:140px" bind:value={form.limit} placeholder="不限" inputmode="numeric" />
+          <span class="muted small">字{#if f.limit && Number(f.limit) >= 10000} · {wan(Number(f.limit))}{/if}</span>
+        </div>
+      </div>
     {/if}
     {#if f.kind === 'openai'}
-      <label class="row small check"><input type="checkbox" bind:checked={form.json_mode} />要求返回 JSON<span class="q" title="部分本地模型不支持时关掉">?</span></label>
+      <div class="field">
+        <label for="e-think">
+          推理模型思考控制
+          <span class="q" title="Dots / Qwen3 等默认开启思考的模型，批量翻译时选「关闭思考」可提速 3~5 倍；若上游不支持会自动降级重试">?</span>
+        </label>
+        <select id="e-think" class="input" bind:value={form.thinking}>
+          <option value="">默认（不额外传参）</option>
+          <option value="off">关闭思考（提速省费 · Dots / Qwen3）</option>
+          <option value="low">低强度思考 (reasoning_effort: low)</option>
+          <option value="medium">中强度思考 (reasoning_effort: medium)</option>
+          <option value="high">高强度思考 (reasoning_effort: high)</option>
+        </select>
+      </div>
+
+      <details class="field" open={!!f.system_prompt.trim()}>
+        <summary class="flabel" style="cursor:pointer">自定义风格提示词</summary>
+        <div class="chips" style="margin:4px 0 6px">
+          {#each PROMPT_PRESETS as pp (pp.id)}
+            <button
+              type="button"
+              class="chip"
+              aria-pressed={f.system_prompt.trim() === pp.text}
+              onclick={() => (form!.system_prompt = pp.text)}
+            >{pp.label}</button>
+          {/each}
+        </div>
+        <textarea
+          class="input small"
+          rows="3"
+          bind:value={form.system_prompt}
+          placeholder="自定义提示词"
+          aria-label="自定义风格提示词"
+        ></textarea>
+      </details>
+
+      <div class="row" style="gap:8px">
+        <label class="field grow">
+          <span class="flabel">请求间隔 (ms)</span>
+          <input class="input" type="number" min="0" step="100" bind:value={form.min_interval_ms} placeholder="0" />
+        </label>
+        <label class="field grow">
+          <span class="flabel">单批条数</span>
+          <input class="input" type="number" min="1" max="50" bind:value={form.max_batch} placeholder="25" />
+        </label>
+      </div>
+
+      <label class="row small check">
+        <input type="checkbox" bind:checked={form.json_mode} />
+        要求返回 JSON
+        <span class="q" title="部分本地模型或中转站不支持 response_format 时关掉">?</span>
+      </label>
     {/if}
 
     <div class="test">
-      <div class="row"><input class="input" bind:value={sample} aria-label="试译内容" /><button class="btn sm" disabled={testing} onclick={test}>{testing ? '…' : '试一句'}</button></div>
+      <div class="row" style="margin-bottom:5px">
+        <span class="tiny muted">试翻校验</span>
+        <span class="grow"></span>
+        {#if sample !== DEFAULT_TEST_SAMPLE}
+          <button type="button" class="link tiny" onclick={() => (sample = DEFAULT_TEST_SAMPLE)}>恢复默认词条</button>
+        {/if}
+      </div>
+      <div class="row">
+        <input class="input mono" bind:value={sample} aria-label="试译内容" />
+        <button type="button" class="btn sm" disabled={testing} onclick={test}>{testing ? '试翻中…' : '试翻校验'}</button>
+      </div>
       {#if result}
         {#if result.ok}
-          <div class="small res"><span class="ok">●</span> {result.text} <span class="muted tiny">· {((result.ms ?? 0) / 1000).toFixed(1)} 秒</span></div>
+          <div class="small res">
+            <div><span class="ok">●</span> {result.text} <span class="muted tiny">· {result.ms ?? 0} ms</span></div>
+            {#if (result.placeholders_checked ?? 0) > 0}
+              {#if result.placeholders_ok}
+                <div class="tiny ok" style="margin-top:3px">✓ 占位符校验通过（完整保留 {result.placeholders_checked} 处标签/变量）</div>
+              {:else}
+                <div class="tiny bad" style="margin-top:3px">⚠ 占位符受损：{result.placeholder_warning}</div>
+              {/if}
+            {/if}
+          </div>
         {:else}
-          <div class="small res"><span class="bad">● {result.label}</span>
-            <div class="muted tiny">{advise(result.code ?? '', isLocal(f.base_url)) || result.detail}</div>
-            {#if advise(result.code ?? '', isLocal(f.base_url))}<div class="tiny dim" title={result.detail}>{result.detail}</div>{/if}
+          <div class="small res">
+            <span class="bad">● {result.label}</span>
+            <div class="muted tiny" style="margin-top:2px">{advise(result.code ?? '', isLocal(f.base_url), result.advice) || result.detail}</div>
+            {#if result.detail}<div class="tiny dim" title={result.detail}>{result.detail}</div>{/if}
           </div>
         {/if}
       {/if}
@@ -351,6 +1153,12 @@
     <span class="grow"></span>
     <div class="row">
       {#if !f.isNew}<button class="link small danger" onclick={remove}>删除</button>{/if}
+      {#if !f.isNew && f.kind === 'openai'}
+        {@const orig = items.find((x) => x.id === f.id)}
+        {#if orig}
+          <button type="button" class="link small" onclick={() => duplicateWithSameKey(orig)}>同接口加模型</button>
+        {/if}
+      {/if}
       <span class="grow"></span>
       {#if need}<span class="muted tiny">{need}</span>{/if}
       <button class="btn" onclick={close}>取消</button>
@@ -360,7 +1168,7 @@
 {/if}
 
 <style>
-  .page.withside { padding-right: 410px; }
+  .page.withside { padding-right: 460px; }
   .head { margin-bottom: 4px; }
   .head h2 { margin: 0; }
   h3 { font-size: 13px; margin: 0; }
@@ -382,25 +1190,46 @@
   .pill { background: var(--panel2); color: var(--muted); font-size: 11px; }
   .pill.ok { background: var(--ok-bg); color: var(--ok); } .pill.warn { background: var(--warn-bg); color: var(--warn); }
   .pill.bad { background: var(--danger-bg); color: var(--danger); } .pill.info { background: var(--info-bg); color: var(--info); }
+  .tiny-pill { font-size: 10px; padding: 0 6px; line-height: 16px; }
   .sw { width: 28px; height: 16px; border-radius: 99px; background: var(--ok); position: relative; border: 0; padding: 0; cursor: pointer; }
   .sw::after { content: ''; position: absolute; right: 2px; top: 2px; width: 12px; height: 12px; border-radius: 50%; background: #fff; }
   .sw.off { background: var(--border); } .sw.off::after { left: 2px; right: auto; }
   .link { border: 0; background: none; color: var(--accent); cursor: pointer; padding: 0; font: inherit; }
+  .link:disabled { opacity: .5; cursor: default; }
   .link.muted { color: var(--muted); } .link.danger { color: var(--danger); }
-  .empty-guide { max-width: 780px; margin: 36px auto 0; }
-  .empty-guide p { margin: 4px 0 14px; }
+  .empty-guide { max-width: 820px; margin: 28px auto 0; }
+  .pick-group { margin-bottom: 18px; }
+  .pick-head { margin-bottom: 8px; flex-wrap: wrap; }
+  .pick-title { font-size: 13px; font-weight: 600; color: var(--text); }
   .choose { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
   .drawer .choose { grid-template-columns: 1fr 1fr; }
-  .opt { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--panel); color: var(--text); display: flex; flex-direction: column; gap: 3px; cursor: pointer; text-align: left; font: inherit; }
-  .opt:hover, .opt.on { border-color: var(--accent); }
-  .opt .tag { align-self: flex-start; }
-  .drawer { position: fixed; top: 41px; right: 0; bottom: 0; width: 390px; background: var(--panel); border-left: 1px solid var(--border); box-shadow: -10px 0 30px rgba(0, 0, 0, .25); padding: 16px; display: flex; flex-direction: column; gap: 12px; overflow: auto; z-index: 10; }
-  .field label { display: flex; align-items: center; font-size: 12px; color: var(--muted); margin-bottom: 3px; }
-  .field .hint { font-size: 11px; color: var(--muted); margin-top: 3px; opacity: .85; }
+  .opt { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--panel); color: var(--text); display: flex; flex-direction: column; gap: 4px; cursor: pointer; text-align: left; font: inherit; transition: border-color .15s, background .15s; }
+  .opt:hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent-bg) 35%, var(--panel)); }
+  .opt-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; }
+  .opt-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; margin-top: 2px; }
+  .skip-row { margin-top: 20px; padding-top: 12px; border-top: 1px dashed var(--border); text-align: center; }
+  .drawer { position: fixed; top: 41px; right: 0; bottom: 0; width: 440px; background: var(--panel); border-left: 1px solid var(--border); box-shadow: -10px 0 30px rgba(0, 0, 0, .25); padding: 16px; display: flex; flex-direction: column; gap: 12px; overflow: auto; z-index: 10; }
+  .field label, .flabel { display: flex; align-items: center; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .field .hint { font-size: 11px; color: var(--muted); margin-top: 4px; opacity: .9; }
   .field .hint a { color: var(--accent); }
+  .opt-badge { margin-left: 6px; padding: 0 5px; border-radius: 4px; background: var(--panel2); font-size: 10px; color: var(--muted); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
   .q { display: inline-grid; place-items: center; width: 14px; height: 14px; border-radius: 50%; border: 1px solid var(--border); color: var(--muted); font-size: 10px; cursor: help; margin-left: 4px; }
   .check { color: var(--muted); }
+  .ok-text { color: var(--ok) !important; opacity: 1 !important; }
+  .warn-box { background: var(--warn-bg); color: var(--warn) !important; padding: 6px 8px; border-radius: 6px; opacity: 1 !important; }
+  .err-box { background: var(--danger-bg); color: var(--text) !important; padding: 6px 8px; border-radius: 6px; opacity: 1 !important; }
+  .combo-wrap { position: relative; }
+  .combo-list { margin-top: 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); overflow: hidden; }
+  .combo-head { padding: 6px 8px; background: var(--panel2); border-bottom: 1px solid var(--border); }
+  .combo-scroll { max-height: 210px; overflow: auto; }
+  .combo-item { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-bottom: 1px solid color-mix(in srgb, var(--border) 50%, transparent); }
+  .combo-item:last-child { border-bottom: 0; }
+  .combo-item.active { background: var(--accent-bg); }
+  .combo-pick { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; border: 0; background: none; padding: 2px 0; cursor: pointer; text-align: left; }
+  .m-id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .test { border: 1px solid var(--border); border-radius: 8px; padding: 8px; background: var(--panel2); }
   .res { margin-top: 6px; }
-  .ok { color: var(--ok); } .bad { color: var(--danger); } .dim { color: var(--muted); opacity: .7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ok { color: var(--ok); } .bad { color: var(--danger); }
+  .dim { color: var(--muted); opacity: .7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
 </style>

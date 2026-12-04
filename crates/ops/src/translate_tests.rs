@@ -63,6 +63,11 @@ fn cfg(id: &str, monthly: Option<u64>) -> EngineConfig {
         model: None,
         temperature: None,
         json_mode: None,
+        auth_header: None,
+        thinking: None,
+        system_prompt: None,
+        min_interval_ms: None,
+        max_batch: None,
     }
 }
 
@@ -398,4 +403,120 @@ fn llm_falls_back_to_next() {
     assert!(rep.llm_filled > 0, "{rep:?}");
     assert_eq!(rep.sent.get("main"), None);
     assert!(rep.sent.get("backup").is_some_and(|n| *n > 0));
+}
+
+/// 大模型整批返回残缺 JSON 时自动对半拆批，拆小后全部成功译出。
+#[test]
+fn llm_splits_batch_on_bad_json() {
+    let (_d, mut s, p, id) = setup();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let srv = rt.block_on(MockServer::start());
+    rt.block_on(
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(|r: &Request| {
+                let v: Value = serde_json::from_slice(&r.body).unwrap();
+                let user: Value =
+                    serde_json::from_str(v["messages"][1]["content"].as_str().unwrap()).unwrap();
+                let items = user["items"].as_array().unwrap();
+                if items.len() > 1 {
+                    // 模拟批量过大时模型截断 JSON
+                    return ResponseTemplate::new(200).set_body_json(json!({
+                        "choices": [{"message": {"content": "{\"translations\":[{\"id\":\"0\",\"text\":\"截断"}}]
+                    }));
+                }
+                let out: Vec<Value> = items
+                    .iter()
+                    .map(|it| json!({"id": it["id"], "text": format!("拆批 {}", it["source"].as_str().unwrap())}))
+                    .collect();
+                let content = json!({ "translations": out }).to_string();
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices": [{"message": {"content": content}}]}))
+            })
+            .mount(&srv),
+    );
+    let llm = LlmEngine {
+        config: EngineConfig {
+            kind: Kind::Openai,
+            ..cfg("split", None)
+        },
+        engine: Rc::new(unilang_mt::llm::OpenAiCompat::new(
+            "split",
+            srv.uri(),
+            "m".into(),
+            None,
+        )),
+    };
+    let rep = translate(&mut s, &p, id, &[], &[llm], &Options::default()).unwrap();
+    assert_eq!(rep.llm_filled, 3, "{rep:?}");
+    assert!(rep.failed.is_empty(), "{rep:?}");
+}
+
+/// 大模型仅对单条触发安全过滤时，自动拆批隔离该条，其余条目正常完成且不停用引擎。
+#[test]
+fn llm_isolates_refused_item_without_stopping_engine() {
+    let (_d, mut s, p, id) = setup();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let srv = rt.block_on(MockServer::start());
+    rt.block_on(
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(|r: &Request| {
+                let v: Value = serde_json::from_slice(&r.body).unwrap();
+                let user: Value =
+                    serde_json::from_str(v["messages"][1]["content"].as_str().unwrap()).unwrap();
+                let items = user["items"].as_array().unwrap();
+                if items
+                    .iter()
+                    .any(|it| it["source"].as_str().unwrap_or("").contains("Power Core"))
+                {
+                    return ResponseTemplate::new(200).set_body_json(json!({
+                        "choices": [{"finish_reason": "content_filter", "message": {"content": ""}}]
+                    }));
+                }
+                let out: Vec<Value> = items
+                    .iter()
+                    .map(|it| json!({"id": it["id"], "text": format!("译 {}", it["source"].as_str().unwrap())}))
+                    .collect();
+                let content = json!({ "translations": out }).to_string();
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices": [{"finish_reason": "stop", "message": {"content": content}}]}))
+            })
+            .mount(&srv),
+    );
+    let llm = LlmEngine {
+        config: EngineConfig {
+            kind: Kind::Openai,
+            ..cfg("safe", None)
+        },
+        engine: Rc::new(unilang_mt::llm::OpenAiCompat::new(
+            "safe",
+            srv.uri(),
+            "m".into(),
+            None,
+        )),
+    };
+    let rep = translate(&mut s, &p, id, &[], &[llm], &Options::default()).unwrap();
+    assert_eq!(rep.llm_filled, 2, "{rep:?}");
+    assert_eq!(rep.refused, 1, "{rep:?}");
+    assert!(rep.skipped.is_empty(), "安全拒答不应停用整个引擎: {rep:?}");
+}
+
+/// 自定义文本保护正则 + 译前/译后替换规则在流水线中端到端生效。
+#[test]
+fn protect_and_pre_post_replace_rules_work() {
+    let re = compile_protect(&["@[a-zA-Z0-9_]+@".into()]).unwrap();
+    assert_eq!(re.len(), 1);
+    assert!(compile_protect(&["[invalid".into()]).is_err());
+
+    let pre = vec![ReplaceRule {
+        pattern: "HP".into(),
+        replace: "Health".into(),
+        regex: false,
+    }];
+    let post = vec![ReplaceRule {
+        pattern: "　".into(),
+        replace: " ".into(),
+        regex: false,
+    }];
+    assert_eq!(apply_rules("Restore HP", &pre), "Restore Health");
+    assert_eq!(apply_rules("恢复　生命", &post), "恢复 生命");
 }

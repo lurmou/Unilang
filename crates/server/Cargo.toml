@@ -4,19 +4,27 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["desktop-dialogs"]
+desktop-dialogs = ["dep:rfd"]
+
 [dependencies]
 anyhow = "1.0.105"
-axum = "0.8.9"
+axum = { version = "0.8.9", features = ["multipart"] }
 futures-util = "0.3.34"
 getrandom = "0.4.3"
 hex = "0.4.3"
+rfd = { version = "0.17.2", optional = true }
 rust-embed = { version = "8.14.0", features = ["debug-embed", "mime-guess"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.10.9"
+tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "signal"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 toml = "1.2.3"
 tower-http = { version = "0.7.1", features = ["fs"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 unilang-core = { version = "0.1.0", path = "../core" }
 unilang-games = { version = "0.1.0", path = "../games" }
 unilang-mt = { version = "0.1.0", path = "../mt" }
@@ -24,6 +32,7 @@ unilang-ops = { version = "0.1.0", path = "../ops" }
 unilang-profiles = { version = "0.1.0", path = "../profiles" }
 unilang-qa = { version = "0.1.0", path = "../qa" }
 unilang-store = { version = "0.1.0", path = "../store" }
+unilang-sync = { version = "0.1.0", path = "../sync" }
 unilang-termbase = { version = "0.1.0", path = "../termbase" }
 unilang-tm = { version = "0.1.0", path = "../tm" }
 

@@ -10,6 +10,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use unilang_core::lang::canonical;
@@ -39,6 +42,103 @@ pub struct LlmEngine {
     pub engine: Rc<OpenAiCompat>,
 }
 
+/// 译前 / 译后替换规则。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaceRule {
+    pub pattern: String,
+    pub replace: String,
+    pub regex: bool,
+}
+
+/// 编译用户自定义文本保护正则（每条非空行按正则编译，用于送翻前掩码、译后无损还原）。
+pub fn compile_protect(patterns: &[String]) -> Result<Vec<regex::Regex>> {
+    let mut out = Vec::new();
+    for raw in patterns {
+        let p = raw.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let re = regex::RegexBuilder::new(p)
+            .size_limit(1 << 20)
+            .build()
+            .with_context(|| format!("文本保护正则无效：{p}"))?;
+        out.push(re);
+    }
+    Ok(out)
+}
+
+/// 校验并编译替换规则中的正则（给设置保存前做校验）。
+pub fn validate_replace_rules(rules: &[ReplaceRule]) -> Result<()> {
+    for r in rules {
+        if r.regex && !r.pattern.is_empty() {
+            regex::RegexBuilder::new(&r.pattern)
+                .size_limit(1 << 20)
+                .build()
+                .with_context(|| format!("替换规则正则无效：{}", r.pattern))?;
+        }
+    }
+    Ok(())
+}
+
+/// 已预编译的替换规则（避免在批量翻译热循环中逐条重复编译正则）。
+enum CompiledRule {
+    Literal { pattern: String, replace: String },
+    Regex { re: regex::Regex, replace: String },
+}
+
+fn compile_replace_rules(rules: &[ReplaceRule]) -> Vec<CompiledRule> {
+    let mut out = Vec::with_capacity(rules.len());
+    for r in rules {
+        if r.pattern.is_empty() {
+            continue;
+        }
+        if r.regex {
+            if let Ok(re) = regex::RegexBuilder::new(&r.pattern)
+                .size_limit(1 << 20)
+                .build()
+            {
+                out.push(CompiledRule::Regex {
+                    re,
+                    replace: r.replace.clone(),
+                });
+            }
+        } else {
+            out.push(CompiledRule::Literal {
+                pattern: r.pattern.clone(),
+                replace: r.replace.clone(),
+            });
+        }
+    }
+    out
+}
+
+fn apply_compiled_rules(text: &str, rules: &[CompiledRule]) -> String {
+    if rules.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = text.to_owned();
+    for r in rules {
+        match r {
+            CompiledRule::Regex { re, replace } => {
+                out = re.replace_all(&out, replace.as_str()).into_owned();
+            }
+            CompiledRule::Literal { pattern, replace } => {
+                out = out.replace(pattern, replace);
+            }
+        }
+    }
+    out
+}
+
+/// 顺序应用一组译前或译后替换规则。
+pub fn apply_rules(text: &str, rules: &[ReplaceRule]) -> String {
+    if rules.is_empty() {
+        return text.to_owned();
+    }
+    let compiled = compile_replace_rules(rules);
+    apply_compiled_rules(text, &compiled)
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// 每批条数（会再按各引擎上限切分）。
@@ -51,6 +151,16 @@ pub struct Options {
     pub only: Option<std::collections::HashSet<i64>>,
     /// 给大模型看哪些上下文。
     pub context: ContextOpts,
+    /// 同批相同原文是否合并只发一次给大模型（默认 true 省 Token；关闭时每条按各自上下文独立翻译）。
+    pub dedup_source: bool,
+    /// 外部取消信号：置为 true 后在当前批次结束后安全停跑（已完成批次已落库）。
+    pub cancel: Option<Arc<AtomicBool>>,
+    /// 额外的自定义文本保护正则（与游戏内置占位符一起掩码保护）。
+    pub extra_protect: Vec<regex::Regex>,
+    /// 译前替换规则（送翻前作用于原文）。
+    pub pre_replace: Vec<ReplaceRule>,
+    /// 译后替换规则（还原占位符后、写库前作用于译文）。
+    pub post_replace: Vec<ReplaceRule>,
 }
 
 /// 大模型上下文开关。全开最准，关掉能省输入字数。
@@ -62,6 +172,8 @@ pub struct ContextOpts {
     pub examples: bool,
     /// 同一文件里前后相邻的条目。
     pub neighbors: bool,
+    /// 同实体关联条目（仅对适配器显式声明的游戏生效，如潜渊症；默认关闭以防 Token 膨胀与 Prompt 干扰）。
+    pub related: bool,
 }
 
 impl Default for ContextOpts {
@@ -70,16 +182,44 @@ impl Default for ContextOpts {
             terms: true,
             examples: true,
             neighbors: true,
+            related: false,
         }
     }
 }
 
 impl ContextOpts {
     fn tag(self) -> String {
-        format!(
+        let base = format!(
             "t{}e{}n{}",
             self.terms as u8, self.examples as u8, self.neighbors as u8
-        )
+        );
+        if self.related {
+            format!("{base}r1")
+        } else {
+            base
+        }
+    }
+}
+
+/// 把一条同实体关联词条压缩为单行只读参考摘要（截断长度，避免撑大 Prompt）。
+pub fn format_related_snippet(label: &str, source: &str, translation: Option<&str>) -> String {
+    let clean = |s: &str, limit: usize| -> String {
+        let flat = s
+            .replace("\r\n", " ")
+            .replace('\n', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut out: String = flat.chars().take(limit).collect();
+        if flat.chars().count() > limit {
+            out.push('…');
+        }
+        out
+    };
+    let src = clean(source, 160);
+    match translation.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("[{label}] {src} → {}", clean(t, 80)),
+        None => format!("[{label}] {src}"),
     }
 }
 
@@ -91,6 +231,11 @@ impl Default for Options {
             dry_run: false,
             only: None,
             context: ContextOpts::default(),
+            dedup_source: true,
+            cancel: None,
+            extra_protect: Vec::new(),
+            pre_replace: Vec::new(),
+            post_replace: Vec::new(),
         }
     }
 }
@@ -104,8 +249,15 @@ pub struct Report {
     /// 写入了，但没通过术语检查，已标「有疑问」。
     pub doubtful: usize,
     pub cache_hits: usize,
+    /// 因模型安全策略拒答而被隔离的条目数。
+    pub refused: usize,
+    /// 是否被用户中途取消。
+    pub cancelled: bool,
     /// 每个引擎本次实际发送的字符数。
     pub sent: BTreeMap<String, u64>,
+    /// 大模型本次实际消耗的输入 / 输出 Token 数。
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
     /// 被跳过 / 停用的引擎及原因（每个引擎只记第一次）。
     pub skipped: Vec<(String, String)>,
     /// 没能产出可用译文的条目：(key, 原因)。
@@ -129,6 +281,8 @@ struct Pending {
     old: Option<String>,
     /// 前后相邻条目：「原文」或「原文 → 已有译文」。
     nearby: Vec<String>,
+    /// 同实体关联条目（截断后的只读摘要）。
+    related: Vec<String>,
 }
 
 /// 一条候选：来源引擎、`⟦n⟧` 风格的遮罩译文、还原后的译文、术语问题。
@@ -169,7 +323,9 @@ struct Ctx<'a> {
     sl: String,
     tl: String,
     game: &'a str,
+    game_brief: Option<&'a str>,
     mod_name: &'a str,
+    mod_brief: Option<&'a str>,
     term_version: String,
     matcher: &'a Matcher,
     masker: &'a Masker,
@@ -233,10 +389,20 @@ async fn run_mt(
         rep.cache_hits += hit.is_some() as usize;
         raw.push(hit);
     }
-    let miss: Vec<usize> = (0..todo.len()).filter(|&j| raw[j].is_none()).collect();
-    let need: u64 = miss
+    // 批次内按缓存键去重：相同原文只发一次给机翻，拿到结果后回填同组所有下标。
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut key_to_group: HashMap<&str, usize> = HashMap::new();
+    for j in (0..todo.len()).filter(|&j| raw[j].is_none()) {
+        if let Some(&g) = key_to_group.get(keys[j].as_str()) {
+            groups[g].1.push(j);
+        } else {
+            key_to_group.insert(keys[j].as_str(), groups.len());
+            groups.push((j, vec![j]));
+        }
+    }
+    let need: u64 = groups
         .iter()
-        .map(|&j| masked[j].text.chars().count() as u64)
+        .map(|(rep_j, _)| masked[*rep_j].text.chars().count() as u64)
         .sum();
     let over = e
         .config
@@ -253,9 +419,9 @@ async fn run_mt(
         );
         down.insert(id.to_owned());
     } else {
-        for chunk in miss.chunks(e.engine.max_batch().max(1)) {
+        for chunk in groups.chunks(e.engine.max_batch().max(1)) {
             let batch = Batch {
-                texts: chunk.iter().map(|&j| masked[j].text.clone()).collect(),
+                texts: chunk.iter().map(|(rep_j, _)| masked[*rep_j].text.clone()).collect(),
                 source_lang: cx.sl.clone(),
                 target_lang: cx.tl.clone(),
             };
@@ -264,9 +430,11 @@ async fn run_mt(
                     let chars = batch.chars();
                     cx.store.add_usage(id, cx.month, chars)?;
                     *rep.sent.entry(id.into()).or_insert(0) += chars;
-                    for (&j, t) in chunk.iter().zip(out) {
-                        cx.store.cache_put(&keys[j], id, &t)?;
-                        raw[j] = Some(t);
+                    for ((rep_j, members), t) in chunk.iter().zip(out) {
+                        cx.store.cache_put(&keys[*rep_j], id, &t)?;
+                        for &j in members {
+                            raw[j] = Some(t.clone());
+                        }
                     }
                 }
                 Err(err) => {
@@ -301,7 +469,9 @@ fn llm_context(items: &[Pending], cx: &Ctx<'_>) -> Result<Context> {
     let mut seen = HashSet::new();
     let mut ctx = Context {
         game: Some(cx.game.into()),
+        game_brief: cx.game_brief.map(str::to_owned),
         mod_name: Some(cx.mod_name.into()),
+        mod_brief: cx.mod_brief.map(str::to_owned),
         ..Default::default()
     };
     for p in items {
@@ -335,11 +505,11 @@ async fn refine_with_retry(
     items: &[Item],
     cx: &Ctx<'_>,
     ctx: &Context,
-) -> Result<HashMap<String, String>, EngineError> {
+) -> Result<(HashMap<String, String>, unilang_mt::llm::TokenUsage), EngineError> {
     let mut delay = std::time::Duration::from_millis(800);
     let mut attempt = 1;
     loop {
-        match e.refine(items, &cx.sl, &cx.tl, ctx).await {
+        match e.refine_with_usage(items, &cx.sl, &cx.tl, ctx).await {
             Err(err) if err.retryable() && attempt < 3 => {
                 tokio::time::sleep(delay).await;
                 delay *= 2;
@@ -350,12 +520,105 @@ async fn refine_with_retry(
     }
 }
 
-/// 大模型精修 / 翻译：返回 条目下标 → 候选。
+/// 动态对半拆批的大模型调用：遇到 JSON 截断/解析失败、模型漏条或安全拒答时，自动二分拆批（如 25 → 12 → 6 → 单条兜底），
+/// 隔离问题句且避免整批反复失败烧 Token；鉴权/额度/网络错误则立刻上抛。
+async fn refine_adaptive(
+    e: &OpenAiCompat,
+    items: &[Item],
+    cx: &Ctx<'_>,
+    ctx: &Context,
+    min_interval_ms: Option<u64>,
+    cancel: Option<&AtomicBool>,
+) -> Result<
+    (
+        HashMap<String, String>,
+        HashMap<String, String>,
+        unilang_mt::llm::TokenUsage,
+    ),
+    EngineError,
+> {
+    let mut merged: HashMap<String, String> = HashMap::new();
+    let mut refused: HashMap<String, String> = HashMap::new();
+    let mut total_usage = unilang_mt::llm::TokenUsage::default();
+    let mut queue: Vec<Vec<Item>> = vec![items.to_vec()];
+    let mut last_bad: Option<EngineError> = None;
+    let mut calls = 0usize;
+
+    while let Some(batch) = queue.pop() {
+        if batch.is_empty() {
+            continue;
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        if calls > 0
+            && let Some(ms) = min_interval_ms.filter(|&m| m > 0)
+        {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+        calls += 1;
+        match refine_with_retry(e, &batch, cx, ctx).await {
+            Ok((m, u)) => {
+                total_usage.add(u);
+                let got_any = !m.is_empty();
+                for (k, v) in m {
+                    merged.insert(k, v);
+                }
+                let missing: Vec<Item> = batch
+                    .iter()
+                    .filter(|it| !merged.contains_key(&it.id))
+                    .cloned()
+                    .collect();
+                if !missing.is_empty() && batch.len() > 1 {
+                    if !got_any || missing.len() == batch.len() {
+                        let mid = batch.len() / 2;
+                        queue.push(batch[mid..].to_vec());
+                        queue.push(batch[..mid].to_vec());
+                    } else if missing.len() == 1 {
+                        queue.push(missing);
+                    } else {
+                        let mid = missing.len() / 2;
+                        queue.push(missing[mid..].to_vec());
+                        queue.push(missing[..mid].to_vec());
+                    }
+                }
+            }
+            Err(EngineError::Refused(msg)) => {
+                if batch.len() > 1 {
+                    let mid = batch.len() / 2;
+                    queue.push(batch[mid..].to_vec());
+                    queue.push(batch[..mid].to_vec());
+                } else {
+                    refused.insert(batch[0].id.clone(), msg);
+                }
+            }
+            Err(err @ EngineError::BadResponse(_)) => {
+                if batch.len() > 1 {
+                    let mid = batch.len() / 2;
+                    queue.push(batch[mid..].to_vec());
+                    queue.push(batch[..mid].to_vec());
+                } else {
+                    last_bad = Some(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    if merged.is_empty()
+        && refused.is_empty()
+        && let Some(err) = last_bad
+    {
+        return Err(err);
+    }
+    Ok((merged, refused, total_usage))
+}
 async fn run_llm(
     l: &LlmEngine,
     items: &[Pending],
     mt: &[Option<Candidate>],
     cx: &Ctx<'_>,
+    opts: &Options,
     down: &mut Down,
     rep: &mut Report,
 ) -> Result<HashMap<usize, Candidate>> {
@@ -386,9 +649,21 @@ async fn run_llm(
         .collect();
     let mut todo: Vec<usize> = (0..items.len()).collect();
 
+    let batch_size = l
+        .config
+        .max_batch
+        .map(|n| n.clamp(1, 50))
+        .unwrap_or_else(|| l.engine.max_batch().max(1));
+
     for round in 0..2 {
+        if opts.cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
         let mut retry = Vec::new();
-        for chunk in todo.chunks(l.engine.max_batch().max(1)) {
+        for chunk in todo.chunks(batch_size) {
+            if opts.cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                break;
+            }
             // (下标, 请求, 缓存键)
             let reqs: Vec<(usize, Item, String)> = chunk
                 .iter()
@@ -404,6 +679,11 @@ async fn run_llm(
                         } else {
                             Vec::new()
                         },
+                        related: if cx.context.related {
+                            items[i].related.clone()
+                        } else {
+                            Vec::new()
+                        },
                     };
                     let key = cache_key(&[
                         "llm",
@@ -412,35 +692,71 @@ async fn run_llm(
                         &cx.tl,
                         &cx.term_version,
                         &cx.context.tag(),
+                        cx.game_brief.unwrap_or(""),
+                        cx.mod_brief.unwrap_or(""),
                         &item.source,
                         &item.candidates.join("\u{1e}"),
                         item.problem.as_deref().unwrap_or(""),
                         &item.nearby.join("\u{1e}"),
+                        &item.related.join("\u{1e}"),
                     ]);
                     (i, item, key)
                 })
                 .collect();
             let mut got: HashMap<usize, String> = HashMap::new();
+            let mut refused_here: HashMap<usize, String> = HashMap::new();
             let mut ask: Vec<Item> = Vec::new();
+            // 批次内按缓存键去重（可由 opts.dedup_source 开关控制）。
+            let mut ask_groups: HashMap<String, (usize, String, Vec<usize>)> = HashMap::new();
             for (i, item, key) in &reqs {
                 match cx.store.cache_get(key)? {
-                    Some(t) => {
+                    Some(t) if opts.dedup_source => {
                         rep.cache_hits += 1;
                         got.insert(*i, t);
                     }
-                    None => ask.push(item.clone()),
+                    _ => {
+                        let gkey = if opts.dedup_source {
+                            key.clone()
+                        } else {
+                            format!("{i}:{key}")
+                        };
+                        if let Some((_, _, members)) = ask_groups.get_mut(&gkey) {
+                            members.push(*i);
+                        } else {
+                            ask_groups.insert(gkey, (*i, key.clone(), vec![*i]));
+                            ask.push(item.clone());
+                        }
+                    }
                 }
             }
             if !ask.is_empty() {
-                match refine_with_retry(&l.engine, &ask, cx, &ctx).await {
-                    Ok(m) => {
+                match refine_adaptive(
+                    &l.engine,
+                    &ask,
+                    cx,
+                    &ctx,
+                    l.config.min_interval_ms,
+                    opts.cancel.as_deref(),
+                )
+                .await
+                {
+                    Ok((m, ref_map, tok)) => {
                         let chars: u64 = ask.iter().map(|r| r.source.chars().count() as u64).sum();
                         cx.store.add_usage(id, cx.month, chars)?;
+                        cx.store.add_tokens(id, cx.month, tok.prompt, tok.completion)?;
+                        rep.prompt_tokens += tok.prompt;
+                        rep.completion_tokens += tok.completion;
                         *rep.sent.entry(id.into()).or_insert(0) += chars;
-                        for (i, _, key) in &reqs {
-                            if let Some(t) = m.get(&i.to_string()) {
-                                cx.store.cache_put(key, id, t)?;
-                                got.insert(*i, t.clone());
+                        for (rep_i, cache_k, members) in ask_groups.values() {
+                            if let Some(t) = m.get(&rep_i.to_string()) {
+                                cx.store.cache_put(cache_k, id, t)?;
+                                for &idx in members {
+                                    got.insert(idx, t.clone());
+                                }
+                            } else if let Some(why) = ref_map.get(&rep_i.to_string()) {
+                                for &idx in members {
+                                    refused_here.insert(idx, why.clone());
+                                }
                             }
                         }
                     }
@@ -451,6 +767,12 @@ async fn run_llm(
                 }
             }
             for &i in chunk {
+                if let Some(why) = refused_here.get(&i) {
+                    rep.refused += 1;
+                    rep.failed
+                        .push((items[i].key.clone(), format!("模型安全拒答：{why}")));
+                    continue;
+                }
                 let Some(t) = got.get(&i) else {
                     problems.insert(i, "上一次漏掉了这一条".into());
                     retry.push(i);
@@ -521,18 +843,58 @@ pub fn translate(
     let m = store
         .get_mod(mod_id)?
         .with_context(|| format!("没有 id 为 {mod_id} 的 mod"))?;
+    let game_brief = store.game_brief(&m.game_id)?;
+    let mod_brief = store.mod_brief(mod_id)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("启动异步运行时")?;
-    let masker = Masker::new(profile.placeholders.clone());
+    let mut patterns = profile.placeholders.clone();
+    patterns.extend(opts.extra_protect.iter().cloned());
+    let masker = Masker::new(patterns);
+    let pre_compiled = compile_replace_rules(&opts.pre_replace);
+    let post_compiled = compile_replace_rules(&opts.post_replace);
     let month = utc_month_now();
     let mut rep = Report::default();
     let mut down = Down::new();
     let mut budget = opts.limit.unwrap_or(usize::MAX);
 
-    for r in store.resources(mod_id)? {
+    struct EntityPeer {
+        unit_id: i64,
+        role: unilang_games::EntityRole,
+        label: &'static str,
+        source: String,
+        translation: Option<String>,
+    }
+    let resources = store.resources(mod_id)?;
+    // 仅在显式开启「同实体描述」时，按游戏适配器声明的实体规则建立同 Mod 索引（支持跨文件配对）。
+    let mut entity_index: HashMap<String, Vec<EntityPeer>> = HashMap::new();
+    if opts.context.related {
+        for r in &resources {
+            for u in store.units_with_translation(r.id, &r.target_lang)? {
+                if u.source.trim().is_empty() {
+                    continue;
+                }
+                if let Some(er) = unilang_games::entity_ref(&m.game_id, &u.key) {
+                    let tr_text = u.tr.and_then(|t| t.text);
+                    entity_index.entry(er.entity_id).or_default().push(EntityPeer {
+                        unit_id: u.unit_id,
+                        role: er.role,
+                        label: er.label,
+                        source: u.source,
+                        translation: tr_text,
+                    });
+                }
+            }
+        }
+    }
+
+    for r in resources {
         if budget == 0 {
+            break;
+        }
+        if opts.cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            rep.cancelled = true;
             break;
         }
         let langs = Langs::new(&r.source_lang, &r.target_lang);
@@ -568,18 +930,65 @@ pub fn translate(
                 let open = matches!(status.state, State::Untranslated | State::NeedsReview)
                     && !status.locked;
                 let picked = opts.only.as_ref().is_none_or(|o| o.contains(&u.unit_id));
-                (open && picked && !u.source.trim().is_empty()).then(|| Pending {
-                    unit_id: u.unit_id,
-                    key: u.key.clone(),
-                    source: u.source.clone(),
-                    status,
-                    old,
-                    nearby: i
-                        .checked_sub(1)
-                        .and_then(brief)
-                        .into_iter()
-                        .chain(brief(i + 1))
-                        .collect(),
+                (open && picked && !u.source.trim().is_empty()).then(|| {
+                    let related = if opts.context.related {
+                        unilang_games::entity_ref(&m.game_id, &u.key)
+                            .and_then(|me| {
+                                let peers = entity_index.get(&me.entity_id)?;
+                                let mut picked_peers: Vec<_> = peers
+                                    .iter()
+                                    .filter(|p| p.unit_id != u.unit_id)
+                                    .collect();
+                                // 翻名称优先看描述；翻描述优先看名称；附属字段先看名称再看描述。
+                                picked_peers.sort_by_key(|p| {
+                                    use unilang_games::EntityRole::*;
+                                    match (me.role, p.role) {
+                                        (Name, Description) => 0,
+                                        (Name, Detail) => 1,
+                                        (Description, Name) => 0,
+                                        (Description, Detail) => 1,
+                                        (Detail, Name) => 0,
+                                        (Detail, Description) => 1,
+                                        _ => 2,
+                                    }
+                                });
+                                let cap = if me.role == unilang_games::EntityRole::Description {
+                                    1
+                                } else {
+                                    2
+                                };
+                                Some(
+                                    picked_peers
+                                        .into_iter()
+                                        .take(cap)
+                                        .map(|p| {
+                                            format_related_snippet(
+                                                p.label,
+                                                &p.source,
+                                                p.translation.as_deref(),
+                                            )
+                                        })
+                                        .collect::<Vec<_>>(),
+                                )
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    Pending {
+                        unit_id: u.unit_id,
+                        key: u.key.clone(),
+                        source: apply_compiled_rules(&u.source, &pre_compiled),
+                        status,
+                        old,
+                        nearby: i
+                            .checked_sub(1)
+                            .and_then(brief)
+                            .into_iter()
+                            .chain(brief(i + 1))
+                            .collect(),
+                        related,
+                    }
                 })
             })
             .take(budget)
@@ -595,6 +1004,10 @@ pub fn translate(
         }
 
         for chunk in pending.chunks(opts.batch.max(1)) {
+            if opts.cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                rep.cancelled = true;
+                break;
+            }
             let (picks, failed_keys) = {
                 let cx = Ctx {
                     store,
@@ -602,7 +1015,9 @@ pub fn translate(
                     sl: canonical(&r.source_lang),
                     tl: canonical(&r.target_lang),
                     game: &m.game_id,
+                    game_brief: game_brief.as_deref(),
                     mod_name: &m.name,
+                    mod_brief: mod_brief.as_deref(),
                     term_version: term_version.clone(),
                     matcher: &matcher,
                     masker: &masker,
@@ -627,7 +1042,7 @@ pub fn translate(
                     let sub_mt: Vec<Option<Candidate>> =
                         rest.iter().map(|&i| cands[i].clone()).collect();
                     let got =
-                        rt.block_on(run_llm(l, &sub, &sub_mt, &cx, &mut down, &mut rep))?;
+                        rt.block_on(run_llm(l, &sub, &sub_mt, &cx, opts, &mut down, &mut rep))?;
                     for (j, c) in got {
                         refined.insert(rest[j], c);
                     }
@@ -656,10 +1071,16 @@ pub fn translate(
                         next = next.apply(Event::MarkDoubt)?;
                         rep.doubtful += 1;
                     }
+                    let replaced = apply_compiled_rules(&c.text, &post_compiled);
+                    let final_text = if replaced.trim().is_empty() {
+                        c.text.clone()
+                    } else {
+                        replaced
+                    };
                     s.put_translation(
                         p.unit_id,
                         &r.target_lang,
-                        Some(&c.text),
+                        Some(&final_text),
                         next,
                         Some(*origin),
                     )?;
@@ -673,7 +1094,7 @@ pub fn translate(
                         },
                         actor: &c.engine,
                         old_text: p.old.as_deref(),
-                        new_text: Some(&c.text),
+                        new_text: Some(&final_text),
                     })?;
                     if *origin == Origin::Llm {
                         rep.llm_filled += 1;

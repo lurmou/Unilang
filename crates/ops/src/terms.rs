@@ -85,8 +85,49 @@ pub fn effective(
     Ok(resolve(&layers))
 }
 
-pub fn matcher(store: &Store, game_id: &str, mod_id: Option<i64>, l: &Langs) -> Result<Matcher> {
-    Ok(Matcher::new(effective(store, game_id, mod_id, l)?))
+type MatcherKey = (String, String, Option<i64>, String, String, String);
+
+fn matcher_cache() -> &'static std::sync::Mutex<std::collections::HashMap<MatcherKey, std::sync::Arc<Matcher>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<MatcherKey, std::sync::Arc<Matcher>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 获取生效术语的 Aho-Corasick 匹配器（按库标识 + 作用域 + 术语版本号缓存 `Arc<Matcher>`，避免逐次点选和打字检查重复构建）。
+pub fn matcher(
+    store: &Store,
+    game_id: &str,
+    mod_id: Option<i64>,
+    l: &Langs,
+) -> Result<std::sync::Arc<Matcher>> {
+    let mut scopes = vec!["global".to_owned(), format!("game:{game_id}")];
+    if let Some(m) = mod_id {
+        scopes.push(format!("mod:{m}"));
+    }
+    let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
+    let ver = store.term_version(&scope_refs, &l.source, &l.target)?;
+    let key: MatcherKey = (
+        store.cache_id().to_owned(),
+        game_id.to_owned(),
+        mod_id,
+        l.source.clone(),
+        l.target.clone(),
+        ver,
+    );
+    if let Ok(guard) = matcher_cache().lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return Ok(std::sync::Arc::clone(hit));
+    }
+    let built = std::sync::Arc::new(Matcher::new(effective(store, game_id, mod_id, l)?));
+    if let Ok(mut guard) = matcher_cache().lock() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key, std::sync::Arc::clone(&built));
+    }
+    Ok(built)
 }
 
 pub fn list(store: &Store, scope: &Scope, l: &Langs) -> Result<Vec<TermRow>> {

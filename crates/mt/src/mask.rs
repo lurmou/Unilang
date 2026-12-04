@@ -26,6 +26,8 @@ pub struct Masked {
 pub enum MaskError {
     #[error("译文丢了占位符 {0:?}")]
     Missing(Vec<String>),
+    #[error("译文重复了占位符 {0:?}")]
+    Duplicate(Vec<String>),
     #[error("译文多出了未知记号 {0}")]
     Unknown(usize),
 }
@@ -85,6 +87,20 @@ pub fn html_unescape(s: &str) -> String {
 
 impl Masker {
     pub fn new(patterns: Vec<Regex>) -> Masker {
+        Masker { patterns }
+    }
+
+    /// 通用游戏 Mod 占位符遮罩器（用于试翻校验：`{0}`、`<color=...>`、`</color>`、`%s`/`%d`、`\\n` 等）。
+    pub fn default_mod_placeholders() -> Masker {
+        let patterns = [
+            r"<[^>]+>",
+            r"\{[^{}\r\n]+\}",
+            r"%[0-9$+\-#0.*]*[sdifuxXeEgGc%]",
+            r"\\[nrt]",
+        ]
+        .into_iter()
+        .map(|p| Regex::new(p).expect("内置占位符正则合法"))
+        .collect();
         Masker { patterns }
     }
 
@@ -166,6 +182,13 @@ impl Masker {
             .collect();
         if !missing.is_empty() {
             return Err(MaskError::Missing(missing));
+        }
+        let duplicate: Vec<String> = (0..masked.spans.len())
+            .filter(|i| used.get(i).copied().unwrap_or(0) > 1)
+            .map(|i| masked.spans[i].clone())
+            .collect();
+        if !duplicate.is_empty() {
+            return Err(MaskError::Duplicate(duplicate));
         }
         Ok(out)
     }
@@ -250,6 +273,10 @@ mod tests {
         assert_eq!(
             Masker::unmask("⟦0⟧⟦1⟧⟦5⟧", &masked, MaskStyle::Brackets),
             Err(MaskError::Unknown(5))
+        );
+        assert_eq!(
+            Masker::unmask("⟦0⟧ 和 ⟦0⟧ 与 ⟦1⟧", &masked, MaskStyle::Brackets),
+            Err(MaskError::Duplicate(vec!["[a]".into()]))
         );
     }
 

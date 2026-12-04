@@ -2,6 +2,7 @@
   // 个人汉化包：自己玩游戏时，把启用的 mod 里缺中文的条目补上，打成一个包放在加载列表最后。
   import { api } from '../lib/api';
   import { app, submit, toast } from '../lib/app.svelte';
+  import Icon from '../lib/Icon.svelte';
   import { when, wan, type Settings } from '../lib/types';
 
   type GameRow = { id: string; appid: number; game_dir: string | null };
@@ -165,7 +166,7 @@
       <div class="side">
         {#if running}<span class="pill warn">游戏运行中 · 退出后才能{installed ? '更新' : '安装'}</span>{/if}
         <span class="muted tiny" title={m.game_dir}>游戏目录 {m.game_dir}</span>
-        <button class="link tiny" onclick={() => game && submit({ kind: 'vanilla', game })} title="游戏本体的官方中文进翻译记忆，物品名等进术语库；补条目时更准">导入本体官译</button>
+        <button class="ib sm box" onclick={() => game && submit({ kind: 'vanilla', game })} title="导入游戏本体官方中文到翻译记忆与术语库" aria-label="导入本体官译"><Icon name="download" size={13} /></button>
       </div>
     </div>
 
@@ -196,7 +197,7 @@
                 <i style="width:{(q.missing * 100) / Math.max(q.keys, 1)}%;background:var(--warn)"></i>
               </div></td>
               <td class="num" class:warn={q.missing > 0} class:ok={q.missing === 0}>{q.missing}</td>
-              <td>{#if q.mod_id && q.missing > 0}<a class="small" href={'#/mod/' + q.mod_id + '?f=untranslated'}>看条目</a>{/if}</td>
+              <td>{#if q.mod_id && q.missing > 0}<a class="ib sm" href={'#/mod/' + q.mod_id + '?f=untranslated'} title="查看未翻译条目" aria-label="查看条目"><Icon name="jump" size={13} /></a>{/if}</td>
             {:else if p}
               <td class="muted small" colspan="5">{skipWhy(x) ?? ''}</td>
             {:else}

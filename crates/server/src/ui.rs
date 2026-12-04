@@ -65,8 +65,47 @@ async fn asset(Path(name): Path<String>) -> Response {
     file(&format!("assets/{name}"), true)
 }
 
+async fn manifest() -> Response {
+    let mut r = file("manifest.webmanifest", false);
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/manifest+json; charset=utf-8"),
+    );
+    r
+}
+
+async fn sw() -> Response {
+    let mut r = file("sw.js", false);
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    r.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
+    r
+}
+
+async fn icon_svg() -> Response {
+    file("icon.svg", true)
+}
+
+async fn icon_192() -> Response {
+    file("icon-192.png", true)
+}
+
+async fn icon_512() -> Response {
+    file("icon-512.png", true)
+}
+
 pub(crate) fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(index))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/sw.js", get(sw))
+        .route("/icon.svg", get(icon_svg))
+        .route("/icon-192.png", get(icon_192))
+        .route("/icon-512.png", get(icon_512))
         .route("/assets/{name}", get(asset))
 }

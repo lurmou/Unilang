@@ -160,23 +160,15 @@ struct Row {
     new: Option<String>,
 }
 
-fn group_name(key: &str) -> String {
+fn group_name(game_id: &str, key: &str) -> String {
+    if let Some(label) = unilang_games::key_group_label(game_id, key) {
+        return label.into();
+    }
     let prefix = key.split('.').next().unwrap_or(key).to_ascii_lowercase();
-    match prefix.as_str() {
-        "entityname" => "物品名称".into(),
-        "entitydescription" => "物品描述".into(),
-        "talentname" => "天赋名称".into(),
-        "talentdescription" => "天赋描述".into(),
-        "afflictionname" => "病症名称".into(),
-        "afflictiondescription" => "病症描述".into(),
-        "afflictioncauseofdeath" | "afflictioncauseofdeathself" => "死因".into(),
-        "jobname" => "职业".into(),
-        "skillname" => "技能".into(),
-        "missionname" | "missiondescription" => "任务".into(),
-        "eventtext" => "事件".into(),
-        "npcconversation" | "dialog" => "对话".into(),
-        "" => "其他".into(),
-        _ => prefix,
+    if prefix.is_empty() {
+        "其他".into()
+    } else {
+        prefix
     }
 }
 
@@ -192,14 +184,17 @@ fn cell(s: &str) -> String {
     }
 }
 
-fn section(md: &mut String, title: &str, rows: &[Row], cols: (&str, &str)) {
+fn section(md: &mut String, game_id: &str, title: &str, rows: &[Row], cols: (&str, &str)) {
     if rows.is_empty() {
         return;
     }
     md.push_str(&format!("\n## {title}（{}）\n", rows.len()));
     let mut groups: BTreeMap<String, Vec<&Row>> = BTreeMap::new();
     for r in rows {
-        groups.entry(group_name(&r.key)).or_default().push(r);
+        groups
+            .entry(group_name(game_id, &r.key))
+            .or_default()
+            .push(r);
     }
     for (g, list) in groups {
         md.push_str(&format!(
@@ -337,11 +332,11 @@ pub fn changelog(
         md.push_str(&format!("- 交稿后英文有变化 {} 条\n", stats.source_changed));
     }
     md.push_str("\n译文文件按英文 `English.xml` 的结构和顺序生成，可以直接覆盖原文件。\n");
-    section(&mut md, "修订", &modified, ("原译", "新译"));
-    section(&mut md, "新增", &added, ("原译", "新译"));
-    section(&mut md, "移除", &removed, ("原译", "—"));
-    section(&mut md, "英文有变化", &src_changed, ("旧英文", "新英文"));
-    section(&mut md, "仍缺", &missing, ("原译", "—"));
+    section(&mut md, &m.game_id, "修订", &modified, ("原译", "新译"));
+    section(&mut md, &m.game_id, "新增", &added, ("原译", "新译"));
+    section(&mut md, &m.game_id, "移除", &removed, ("原译", "—"));
+    section(&mut md, &m.game_id, "英文有变化", &src_changed, ("旧英文", "新英文"));
+    section(&mut md, &m.game_id, "仍缺", &missing, ("原译", "—"));
     Ok((md, stats))
 }
 

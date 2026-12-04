@@ -5,14 +5,14 @@
   import { num } from './types';
 
   let {
-    modId, only, label = '机翻', cls = 'btn sm', up = false, done,
-  }: { modId: number; only?: number[]; label?: string; cls?: string; up?: boolean; done?: () => void } = $props();
+    modId, only, label = '机翻', cls = 'btn sm', up = false, hasBrief = false, onEditBrief, done,
+  }: { modId: number; only?: number[]; label?: string; cls?: string; up?: boolean; hasBrief?: boolean; onEditBrief?: () => void; done?: () => void } = $props();
 
   type Est = { units: number; chars: number; engines: { id: string; llm: boolean; used: number; limit: number | null; exhausted: boolean }[]; notes: string[] };
 
   const KEY = 'unilang.ctx';
   const saved = JSON.parse(localStorage.getItem(KEY) || '{}') as Record<string, boolean>;
-  let ctx = $state({ terms: saved.terms ?? true, examples: saved.examples ?? true, neighbors: saved.neighbors ?? true });
+  let ctx = $state({ terms: saved.terms ?? true, examples: saved.examples ?? true, neighbors: saved.neighbors ?? true, related: saved.related ?? false, dedup: saved.dedup ?? true });
   let open = $state(false);
   let est = $state<Est | null>(null);
   let err = $state('');
@@ -41,7 +41,7 @@
 
   function go() {
     localStorage.setItem(KEY, JSON.stringify(ctx));
-    submit({ kind: 'translate', mod_id: modId, only, no_terms: !ctx.terms, no_examples: !ctx.examples, no_neighbors: !ctx.neighbors });
+    submit({ kind: 'translate', mod_id: modId, only, no_terms: !ctx.terms, no_examples: !ctx.examples, no_neighbors: !ctx.neighbors, with_related: ctx.related, no_dedup: !ctx.dedup });
     open = false;
     done?.();
   }
@@ -70,10 +70,15 @@
             <label><input type="checkbox" bind:checked={ctx.terms} />术语</label>
             <label><input type="checkbox" bind:checked={ctx.examples} />相似译文</label>
             <label><input type="checkbox" bind:checked={ctx.neighbors} />前后条目</label>
+            <label title="仅对适配器声明了实体关联的游戏（如潜渊症）生效：把同实体描述/名称截断后作为只读参考发给大模型，默认关闭以防 Token 膨胀"><input type="checkbox" bind:checked={ctx.related} />同实体描述</label>
+            <label title="开启时，同批完全相同的原文只翻一次并回填以省 Token；关闭时每条按各自上下文独立翻译"><input type="checkbox" bind:checked={ctx.dedup} />合并同原文</label>
+            {#if onEditBrief}
+              <button type="button" class="link small" onclick={() => { open = false; onEditBrief(); }} title="设置游戏官方简介与 Mod 工坊背景，帮助 AI 拿准画风">{hasBrief ? '背景:已设' : '＋背景设定'}</button>
+            {/if}
           </div>
         {/if}
         <div class="row end">
-          <span class="muted small grow">结果都是草稿，要人工校对</span>
+          <span class="grow"></span>
           <button class="btn sm pri" disabled={!usable} onclick={go}>开始</button>
         </div>
       {/if}
@@ -92,5 +97,6 @@
   .end { margin-top: 2px; }
   .warn { color: var(--warn); }
   .small { font-size: 11px; }
+  .link { background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; text-decoration: underline; }
   a { color: var(--accent); }
 </style>

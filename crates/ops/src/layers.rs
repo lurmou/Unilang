@@ -80,6 +80,8 @@ pub struct ReviewFilter {
     pub diff: Option<Diff>,
     /// 只看有告警（错误或警告）的。
     pub lint: bool,
+    /// 可选：只看指定类型（`Kind::as_str()`）的告警。
+    pub lint_kinds: Vec<String>,
     /// 比较时忽略标点与空白。
     pub loose: bool,
     /// 和哪个版本比；为空 = mod 自带。
@@ -109,12 +111,13 @@ pub struct ReviewItem {
 pub struct ReviewPage {
     pub total: usize,
     pub items: Vec<ReviewItem>,
+    pub next_cursor: Option<String>,
 }
 
 /// 逐条检查用的上下文（每个资源一份）。
 struct Linter {
     placeholders: Vec<regex::Regex>,
-    matchers: HashMap<i64, Matcher>,
+    matchers: HashMap<i64, std::sync::Arc<Matcher>>,
     /// 人工忽略的检查项（原文没变才有效）。
     ignored: HashMap<i64, Vec<String>>,
 }
@@ -157,7 +160,7 @@ impl Linter {
             &tgt,
             &[],
             &self.placeholders,
-            self.matchers.get(&u.resource_id),
+            self.matchers.get(&u.resource_id).map(std::sync::Arc::as_ref),
             QaOptions::default(),
         )
         .into_iter()
@@ -188,11 +191,12 @@ pub fn browse(store: &Store, reg: &Registry, mod_id: i64, f: &ReviewFilter) -> R
             lint,
         }
     };
-    if f.diff.is_none() && !f.lint {
+    if f.diff.is_none() && !f.lint && f.lint_kinds.is_empty() {
         let page = store.browse_units(mod_id, &f.base)?;
         return Ok(ReviewPage {
             total: page.total,
             items: page.items.into_iter().map(item).collect(),
+            next_cursor: page.next_cursor,
         });
     }
     // 差异和告警要逐条算：取全部再筛（一个 mod 通常几千条以内）。
@@ -201,6 +205,7 @@ pub fn browse(store: &Store, reg: &Registry, mod_id: i64, f: &ReviewFilter) -> R
         &UnitFilter {
             offset: 0,
             limit: 0,
+            after: None,
             ..f.base.clone()
         },
     )?;
@@ -208,7 +213,17 @@ pub fn browse(store: &Store, reg: &Registry, mod_id: i64, f: &ReviewFilter) -> R
         .items
         .into_iter()
         .map(item)
-        .filter(|i| f.diff.is_none_or(|d| i.diff == Some(d)) && (!f.lint || !i.lint.is_empty()))
+        .filter(|i| {
+            let diff_ok = f.diff.is_none_or(|d| i.diff == Some(d));
+            let lint_ok = if !f.lint_kinds.is_empty() {
+                i.lint
+                    .iter()
+                    .any(|x| f.lint_kinds.iter().any(|k| k == x.kind.as_str()))
+            } else {
+                !f.lint || !i.lint.is_empty()
+            };
+            diff_ok && lint_ok
+        })
         .collect();
     let total = kept.len();
     let limit = if f.base.limit == 0 {
@@ -217,7 +232,38 @@ pub fn browse(store: &Store, reg: &Registry, mod_id: i64, f: &ReviewFilter) -> R
         f.base.limit.clamp(1, 500)
     };
     let items = kept.into_iter().skip(f.base.offset).take(limit).collect();
-    Ok(ReviewPage { total, items })
+    Ok(ReviewPage {
+        total,
+        items,
+        next_cursor: None,
+    })
+}
+
+/// 按告警类型汇总当前 mod 下各告警命中的条目 id（用于定向重翻与分类筛选）。
+pub fn lint_summary(store: &Store, reg: &Registry, mod_id: i64) -> Result<Vec<(String, Vec<i64>)>> {
+    let linter = Linter::new(store, reg, mod_id)?;
+    let all = store.browse_units(
+        mod_id,
+        &UnitFilter {
+            states: ACTIVE.to_vec(),
+            limit: 0,
+            ..Default::default()
+        },
+    )?;
+    let mut by_kind: std::collections::BTreeMap<String, Vec<i64>> = std::collections::BTreeMap::new();
+    for u in all.items {
+        let findings = linter.check(&u);
+        let mut seen = std::collections::HashSet::new();
+        for f in findings {
+            let k = f.kind.as_str();
+            if seen.insert(k) {
+                by_kind.entry(k.to_owned()).or_default().push(u.unit_id);
+            }
+        }
+    }
+    let mut out: Vec<(String, Vec<i64>)> = by_kind.into_iter().collect();
+    out.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

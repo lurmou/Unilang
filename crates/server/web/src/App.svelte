@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { activeJobs, app, go, start, submit } from './lib/app.svelte';
+  import { api } from './lib/api';
+  import { activeJobs, app, doLogin, doLogout, go, start, submit, toast } from './lib/app.svelte';
+  import Icon, { type IconName } from './lib/Icon.svelte';
   import Board from './pages/Board.svelte';
   import Editor from './pages/Editor.svelte';
   import Play from './pages/Play.svelte';
@@ -11,42 +13,104 @@
 
   onMount(() => {
     start().catch((e) => (app.error = (e as Error).message));
+    const onDropFolders = async (ev: Event) => {
+      const paths = (ev as CustomEvent<{ paths?: string[] }>).detail?.paths ?? [];
+      for (const path of paths) {
+        try {
+          const d = await api.post<{ path: string; game_id: string; game_name: string; files: number }>(
+            '/api/mods/detect-folder',
+            { path },
+          );
+          toast(`已识别为 ${d.game_name}（${d.files} 个文本文件），开始导入…`);
+          await submit({ kind: 'import', game: d.game_id, root: d.path }, { autoOpen: true });
+        } catch (e) {
+          toast((e as Error).message);
+        }
+      }
+    };
+    window.addEventListener('unilang:drop-folders', onDropFolders);
+    return () => window.removeEventListener('unilang:drop-folders', onDropFolders);
   });
 
-  const nav = [
-    { page: 'board', hash: '#/', label: '看板', title: '所有 mod 的状态' },
-    { page: 'mod', hash: '#/mod', label: '编辑', title: '逐条审校译文' },
-    { page: 'play', hash: '#/play', label: '个人', title: '个人汉化包：只汉化当前启用的 mod' },
-    { page: 'terms', hash: '#/terms', label: '术语', title: '术语库' },
-    { page: 'engines', hash: '#/engines', label: '引擎', title: '翻译引擎与用量' },
-    { page: 'jobs', hash: '#/jobs', label: '任务', title: '后台任务记录' },
-    { page: 'settings', hash: '#/settings', label: '设置', title: '自动维护设置' },
-  ] as const;
+  const nav: readonly { page: string; hash: string; icon: IconName; label: string; title: string }[] = [
+    { page: 'board', hash: '#/', icon: 'board', label: '看板', title: '看板：所有 Mod 状态' },
+    { page: 'mod', hash: '#/mod', icon: 'edit', label: '编辑', title: '编辑：逐条审校译文' },
+    { page: 'play', hash: '#/play', icon: 'play', label: '个人', title: '个人汉化包：只汉化当前启用的 Mod' },
+    { page: 'terms', hash: '#/terms', icon: 'terms', label: '术语', title: '术语库' },
+    { page: 'engines', hash: '#/engines', icon: 'engines', label: '引擎', title: '翻译引擎与用量' },
+    { page: 'jobs', hash: '#/jobs', icon: 'jobs', label: '任务', title: '后台任务记录' },
+    { page: 'settings', hash: '#/settings', icon: 'settings', label: '设置', title: '设置' },
+  ];
+
+  const visibleNav = $derived(app.serverMode ? nav.filter((n) => n.page !== 'play') : nav);
 
   const running = $derived(activeJobs());
   const updates = $derived(app.overview?.mods.filter((m) => m.status === 'has_update').length ?? 0);
   const current = $derived(app.route.id ? app.overview?.mods.find((m) => m.id === app.route.id) : undefined);
+
+  let loginPwd = $state('');
+  let loginErr = $state('');
+  let loggingIn = $state(false);
+  async function handleLogin(e: SubmitEvent) {
+    e.preventDefault();
+    if (!loginPwd.trim() || loggingIn) return;
+    loggingIn = true;
+    loginErr = '';
+    try {
+      await doLogin(loginPwd);
+      loginPwd = '';
+    } catch (err) {
+      loginErr = (err as Error).message;
+    } finally {
+      loggingIn = false;
+    }
+  }
 </script>
 
+{#if app.sessionReady && app.authRequired && !app.authenticated}
+  <div class="login-wrap">
+    <form class="box login-card" onsubmit={handleLogin}>
+      <div class="row" style="justify-content:center;gap:8px;margin-bottom:4px">
+        <Icon name="lock" size={18} />
+        <strong style="font-size:16px">Unilang</strong>
+      </div>
+      <input
+        class="input"
+        type="password"
+        bind:value={loginPwd}
+        placeholder="输入访问密码"
+        aria-label="访问密码"
+        autocomplete="current-password"
+      />
+      {#if loginErr}<div class="error" style="font-size:12px">{loginErr}</div>{/if}
+      <button class="btn pri" type="submit" disabled={loggingIn || !loginPwd.trim()}>
+        {loggingIn ? '登录中…' : '登录'}
+      </button>
+    </form>
+  </div>
+{:else}
 <div class="shell">
   <header class="top">
     <strong class="brand">Unilang</strong>
     {#if current}<span class="muted crumb">· {current.game_id} / {current.name}</span>{/if}
     <span class="grow"></span>
-    {#if !app.connected}<span class="pill off" title="正在重新连接后台服务">未连接</span>{/if}
+    {#if !app.connected && app.sessionReady}<span class="pill off" title="正在重新连接后台服务">未连接</span>{/if}
     {#if updates > 0}
-      <button class="pill upd" onclick={() => go('#/')} title="创意工坊或本地原文有变化">{updates} 个 mod 有更新</button>
+      <button class="pill upd" onclick={() => go('#/')} title="创意工坊或本地原文有变化">{updates} 更新</button>
     {/if}
     {#if running.length > 0}
-      <button class="pill run" onclick={() => go('#/jobs')}>{running[0].label}{running.length > 1 ? ` 等 ${running.length} 个任务` : ''}…</button>
+      <button class="pill run" onclick={() => go('#/jobs')}>{running[0].label}{running.length > 1 ? ` +${running.length - 1}` : ''}…</button>
     {/if}
-    <button class="btn sm" onclick={() => submit({ kind: 'sync' })} title="检查本地原文和创意工坊有没有更新">检查更新</button>
+    <button class="ib box" onclick={() => submit({ kind: 'sync' })} title="检查本地原文和创意工坊更新" aria-label="检查更新"><Icon name="refresh" size={14} /></button>
+    {#if app.authRequired}
+      <button class="ib box" onclick={() => doLogout()} title="退出登录" aria-label="退出登录"><Icon name="logout" size={14} /></button>
+    {/if}
   </header>
 
   <div class="body">
     <nav class="rail" aria-label="主导航">
-      {#each nav as n}
-        <a href={n.hash} title={n.title} aria-current={app.route.page === n.page ? 'page' : undefined}>{n.label}</a>
+      {#each visibleNav as n}
+        <a href={n.hash} title={n.title} aria-label={n.label} aria-current={app.route.page === n.page ? 'page' : undefined}><Icon name={n.icon} size={18} /></a>
       {/each}
     </nav>
     <main class="main">
@@ -72,10 +136,13 @@
 
   {#if app.toast}<div class="toast" role="status">{app.toast}</div>{/if}
 </div>
+{/if}
 
 <style>
-  .shell { height: 100%; display: flex; flex-direction: column; }
-  .top { height: 42px; display: flex; align-items: center; gap: 8px; padding: 0 14px; border-bottom: 1px solid var(--border); background: var(--panel); flex: none; }
+  .login-wrap { height: 100%; display: grid; place-items: center; padding: 16px; background: var(--bg); }
+  .login-card { width: 100%; max-width: 320px; display: flex; flex-direction: column; gap: 12px; padding: 20px; }
+  .shell { height: 100%; height: 100dvh; display: flex; flex-direction: column; }
+  .top { height: 42px; display: flex; align-items: center; gap: 8px; padding: 0 12px; padding-top: env(safe-area-inset-top); border-bottom: 1px solid var(--border); background: var(--panel); flex: none; }
   .brand { font-size: 15px; }
   .crumb { max-width: 40vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .top .pill { border: 0; cursor: pointer; }
@@ -83,10 +150,30 @@
   .run { background: var(--accent-bg); color: var(--accent); max-width: 360px; overflow: hidden; text-overflow: ellipsis; }
   .off { background: var(--danger-bg); color: var(--danger); }
   .body { flex: 1; display: flex; min-height: 0; }
-  .rail { width: 58px; flex: none; border-right: 1px solid var(--border); background: var(--panel2); display: flex; flex-direction: column; align-items: center; padding: 8px 0; gap: 4px; }
-  .rail a { width: 44px; height: 40px; border-radius: 8px; display: grid; place-items: center; color: var(--muted); text-decoration: none; font-size: 12px; }
+  .rail { width: 48px; flex: none; border-right: 1px solid var(--border); background: var(--panel2); display: flex; flex-direction: column; align-items: center; padding: 8px 0; gap: 4px; }
+  .rail a { width: 36px; height: 36px; border-radius: 8px; display: grid; place-items: center; color: var(--muted); text-decoration: none; }
   .rail a:hover { background: var(--panel); color: var(--text); }
   .rail a[aria-current='page'] { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
   .main { flex: 1; min-width: 0; min-height: 0; }
-  .toast { position: fixed; right: 16px; bottom: 16px; background: var(--text); color: var(--bg); padding: 8px 14px; border-radius: 8px; max-width: 420px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); }
+  .toast { position: fixed; right: 16px; bottom: 16px; background: var(--text); color: var(--bg); padding: 8px 14px; border-radius: 8px; max-width: 420px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); z-index: 60; }
+
+  @media (max-width: 768px) {
+    .top { padding: 0 10px; gap: 6px; }
+    .crumb { max-width: 42vw; font-size: 12px; }
+    .run { max-width: 120px; }
+    .body { flex-direction: column; }
+    .rail {
+      order: 2;
+      width: 100%;
+      height: calc(52px + env(safe-area-inset-bottom));
+      padding: 4px 8px calc(4px + env(safe-area-inset-bottom));
+      border-right: 0;
+      border-top: 1px solid var(--border);
+      flex-direction: row;
+      justify-content: space-around;
+      background: var(--panel);
+    }
+    .rail a { width: 44px; height: 42px; }
+    .toast { left: 12px; right: 12px; bottom: calc(62px + env(safe-area-inset-bottom)); max-width: none; text-align: center; }
+  }
 </style>

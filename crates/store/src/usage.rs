@@ -8,6 +8,8 @@ use crate::{Result, Store, now};
 pub struct Usage {
     pub chars: u64,
     pub requests: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
     pub exhausted: bool,
     pub note: Option<String>,
 }
@@ -17,14 +19,16 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT chars, requests, exhausted, note FROM engine_usage WHERE engine = ?1 AND month = ?2",
+                "SELECT chars, requests, prompt_tokens, completion_tokens, exhausted, note FROM engine_usage WHERE engine = ?1 AND month = ?2",
                 params![engine, month],
                 |r| {
                     Ok(Usage {
                         chars: r.get::<_, i64>(0)? as u64,
                         requests: r.get::<_, i64>(1)? as u64,
-                        exhausted: r.get::<_, i64>(2)? != 0,
-                        note: r.get(3)?,
+                        prompt_tokens: r.get::<_, i64>(2)? as u64,
+                        completion_tokens: r.get::<_, i64>(3)? as u64,
+                        exhausted: r.get::<_, i64>(4)? != 0,
+                        note: r.get(5)?,
                     })
                 },
             )
@@ -37,6 +41,20 @@ impl Store {
             "INSERT INTO engine_usage(engine, month, chars, requests) VALUES (?1, ?2, ?3, 1)
              ON CONFLICT(engine, month) DO UPDATE SET chars = chars + excluded.chars, requests = requests + 1",
             params![engine, month, chars as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_tokens(&self, engine: &str, month: &str, prompt: u64, completion: u64) -> Result<()> {
+        if prompt == 0 && completion == 0 {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO engine_usage(engine, month, prompt_tokens, completion_tokens) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(engine, month) DO UPDATE SET
+               prompt_tokens = prompt_tokens + excluded.prompt_tokens,
+               completion_tokens = completion_tokens + excluded.completion_tokens",
+            params![engine, month, prompt as i64, completion as i64],
         )?;
         Ok(())
     }
@@ -78,9 +96,14 @@ mod tests {
         assert_eq!(s.usage("deepl", "2026-12").unwrap(), Usage::default());
         s.add_usage("deepl", "2026-12", 100).unwrap();
         s.add_usage("deepl", "2026-12", 50).unwrap();
+        s.add_tokens("deepl", "2026-12", 1200, 350).unwrap();
+        s.add_tokens("deepl", "2026-12", 800, 150).unwrap();
         s.add_usage("deepl", "2027-01", 7).unwrap();
         let u = s.usage("deepl", "2026-12").unwrap();
-        assert_eq!((u.chars, u.requests, u.exhausted), (150, 2, false));
+        assert_eq!(
+            (u.chars, u.requests, u.prompt_tokens, u.completion_tokens, u.exhausted),
+            (150, 2, 2000, 500, false)
+        );
         s.mark_exhausted("deepl", "2026-12", "456").unwrap();
         assert!(s.usage("deepl", "2026-12").unwrap().exhausted);
         assert!(

@@ -16,7 +16,7 @@ export interface ModRow {
   remote_time_updated: number | null; last_checked: number | null;
 }
 
-export type JobState = 'queued' | 'running' | 'done' | 'failed';
+export type JobState = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
 export interface Job {
   id: number; label: string; kind: Record<string, unknown> & { kind: string };
   state: JobState; summary: string; created_at: number; finished_at: number | null; scheduled: boolean;
@@ -57,24 +57,78 @@ export interface Finding { kind: string; severity: 'error' | 'warning' | 'info';
 
 export interface UnitDetail {
   unit: Unit; mod_id: number;
+  note?: string | null;
   terms: { source: string; target: string; forbidden: string[]; note: string | null }[];
   tm: { score: number; source: string; target: string; quality: string; game: string; mod: string | null }[];
   history: { at: number; kind: string; actor: string; old: string | null; new: string | null }[];
   qa: Finding[];
   source_change: { old: string; new: string } | null;
   siblings: { id: number; mod_id: number; mod: string; key: string; text: string | null; locked: boolean }[];
+  related?: { id: number; key: string; role: string; label: string; source: string; text: string | null; resource: string }[];
+  neighbors?: { id: number; seq: number; key: string; source: string; text: string | null; dir: 'prev' | 'next' }[];
   versions: { ref: string; name: string; text: string }[];
   placeholders: string[];
 }
 
 export type EngineKind = 'microsoft' | 'deepl' | 'google' | 'tencent' | 'baidu' | 'openai';
-export interface EngineError { code: string; label: string; detail: string }
+export interface EngineError { code: string; label: string; advice?: string; detail: string }
 export interface EngineRow {
   id: string; kind: EngineKind; llm: boolean; enabled: boolean; ready: boolean; problem: string | null;
   error: EngineError | null;
   used: number; limit: number | null; exhausted: boolean; exhausted_note: string | null;
+  requests?: number; prompt_tokens?: number; completion_tokens?: number;
   region: string | null; model: string | null; base_url: string | null; json_mode: boolean | null;
+  auth_header?: string | null;
+  thinking?: string | null;
+  system_prompt?: string | null;
+  min_interval_ms?: number | null;
+  max_batch?: number | null;
   key_hint: string | null; secret_hint: string | null;
+}
+
+export interface PromptPreview {
+  engine_id: string | null;
+  model: string | null;
+  thinking: string | null;
+  system_prompt: string;
+  user_message: string;
+  terms_count: number;
+  examples_count: number;
+  related_count?: number;
+  placeholders_count: number;
+  est_tokens: number;
+}
+
+export interface ModelInfo {
+  id: string;
+  owned_by?: string | null;
+  reasoning: boolean;
+}
+
+export interface ProbeModelsResponse {
+  ok: boolean;
+  resolved_base_url?: string;
+  normalized_from?: string | null;
+  models?: ModelInfo[];
+  total_raw?: number;
+  filtered_out?: number;
+  degraded?: boolean;
+  warning?: string | null;
+  error?: EngineError;
+}
+
+export interface PingResult {
+  model: string;
+  ok: boolean;
+  ms?: number;
+  error?: EngineError;
+}
+
+export interface PingModelsResponse {
+  ok: boolean;
+  resolved_base_url?: string;
+  results?: PingResult[];
+  error?: EngineError;
 }
 
 /** 用「万」显示字数：64万、1.2万、800。 */
@@ -84,7 +138,15 @@ export function wan(n: number): string {
   return (w >= 10 ? Math.round(w) : Math.round(w * 10) / 10) + ' 万';
 }
 
-export interface Settings { maintain_every_min: number; remote: boolean; auto_play: string[] }
+export interface TextRule { pattern: string; replace: string; regex: boolean; enabled: boolean }
+export interface Settings {
+  maintain_every_min: number;
+  remote: boolean;
+  auto_play: string[];
+  protect_patterns?: string[];
+  pre_replace?: TextRule[];
+  post_replace?: TextRule[];
+}
 
 export interface Term {
   id: number; scope: string; source: string; target: string; pos: string | null; note: string | null;

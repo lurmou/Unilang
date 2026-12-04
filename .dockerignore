@@ -1,0 +1,10 @@
+target/
+.git/
+.github/
+crates/desktop/
+crates/server/web/node_modules/
+crates/server/web/dist/
+*.db
+*.db-wal
+*.db-shm
+_tmp*

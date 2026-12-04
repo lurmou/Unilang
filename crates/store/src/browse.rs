@@ -1,21 +1,52 @@
 //! 给界面用的查询：按 mod 浏览条目（筛选、搜索、分页）、取单条详情。
 
-use rusqlite::params_from_iter;
+use rusqlite::{OptionalExtension, params_from_iter};
 use rusqlite::types::Value;
 use unilang_core::{State, Status};
 
 use crate::{Result, Store, StoreError};
+
+/// 游标分页锚点：按 `(source_path, seq, unit_id)` 精确续读，深分页恒定 O(log N)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitCursor {
+    pub source_path: String,
+    pub seq: i64,
+    pub unit_id: i64,
+}
+
+impl UnitCursor {
+    pub fn encode(&self) -> String {
+        format!("{}:{}:{}", self.seq, self.unit_id, self.source_path)
+    }
+
+    pub fn decode(s: &str) -> Option<Self> {
+        let mut parts = s.splitn(3, ':');
+        let seq = parts.next()?.parse::<i64>().ok()?;
+        let unit_id = parts.next()?.parse::<i64>().ok()?;
+        let source_path = parts.next()?.to_owned();
+        if source_path.is_empty() {
+            return None;
+        }
+        Some(UnitCursor {
+            source_path,
+            seq,
+            unit_id,
+        })
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UnitFilter {
     /// 只看这些状态；空表示不限。
     pub states: Vec<State>,
     pub doubt_only: bool,
-    /// 在原文、译文、key 里做子串搜索（大小写不敏感）。
+    /// 在原文、译文、key 里做子串搜索（大小写不敏感；≥3 字符自动走 FTS5 trigram 索引）。
     pub query: Option<String>,
     pub resource_id: Option<i64>,
     pub offset: usize,
     pub limit: usize,
+    /// 可选游标：提供后忽略 `offset`，从该锚点之后继续读取。
+    pub after: Option<UnitCursor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +68,8 @@ pub struct UnitView {
 pub struct UnitPage {
     pub total: usize,
     pub items: Vec<UnitView>,
+    /// 还有下一页时返回的游标；无更多数据或未分页时为 `None`。
+    pub next_cursor: Option<String>,
 }
 
 /// （时间，事件，执行者，旧文本，新文本）
@@ -69,6 +102,11 @@ fn view(r: &rusqlite::Row<'_>) -> rusqlite::Result<(UnitView, String)> {
     ))
 }
 
+/// 把用户输入包装成 FTS5 字面短语（双引号内所有符号均按字面匹配，不会触发 FTS 语法错误）。
+fn fts_phrase(q: &str) -> String {
+    format!("\"{}\"", q.replace('"', "\"\""))
+}
+
 impl Store {
     pub fn browse_units(&self, mod_id: i64, f: &UnitFilter) -> Result<UnitPage> {
         let mut wh = vec!["r.mod_id = ?".to_owned()];
@@ -86,9 +124,16 @@ impl Store {
             wh.push("COALESCE(t.doubt, 0) = 1".into());
         }
         if let Some(q) = f.query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
-            wh.push("(instr(lower(u.source), lower(?)) > 0 OR instr(lower(COALESCE(t.text, '')), lower(?)) > 0 OR instr(lower(u.key), lower(?)) > 0)".into());
-            for _ in 0..3 {
-                args.push(Value::Text(q.to_owned()));
+            if q.chars().count() >= 3 {
+                let phrase = fts_phrase(q);
+                wh.push("(u.id IN (SELECT rowid FROM unit_fts WHERE unit_fts MATCH ?) OR u.id IN (SELECT unit_id FROM translation_fts WHERE translation_fts MATCH ?))".into());
+                args.push(Value::Text(phrase.clone()));
+                args.push(Value::Text(phrase));
+            } else {
+                wh.push("(instr(lower(u.source), lower(?)) > 0 OR instr(lower(COALESCE(t.text, '')), lower(?)) > 0 OR instr(lower(u.key), lower(?)) > 0)".into());
+                for _ in 0..3 {
+                    args.push(Value::Text(q.to_owned()));
+                }
             }
         }
         let from = "FROM unit u
@@ -101,30 +146,76 @@ impl Store {
             params_from_iter(args.iter()),
             |r| r.get(0),
         )?;
-        let mut page_args = args.clone();
-        // limit = 0：不分页（调用方要在内存里再筛选时用）。
-        page_args.push(Value::Integer(if f.limit == 0 {
-            -1
+        let mut page_wh = wh;
+        let mut page_args = args;
+        if let Some(cur) = &f.after {
+            page_wh.push(
+                "(r.source_path > ? OR (r.source_path = ? AND (u.seq > ? OR (u.seq = ? AND u.id > ?))))"
+                    .into(),
+            );
+            page_args.push(Value::Text(cur.source_path.clone()));
+            page_args.push(Value::Text(cur.source_path.clone()));
+            page_args.push(Value::Integer(cur.seq));
+            page_args.push(Value::Integer(cur.seq));
+            page_args.push(Value::Integer(cur.unit_id));
+        }
+        let clamped_limit = if f.limit == 0 {
+            None
         } else {
-            f.limit.clamp(1, 500) as i64
+            Some(f.limit.clamp(1, 500))
+        };
+        // 多取 1 条用来精确判断是否存在下一页。
+        page_args.push(Value::Integer(match clamped_limit {
+            None => -1,
+            Some(lim) => (lim + 1) as i64,
         }));
-        page_args.push(Value::Integer(f.offset as i64));
+        page_args.push(Value::Integer(if f.after.is_some() {
+            0
+        } else {
+            f.offset as i64
+        }));
+        let page_cond = page_wh.join(" AND ");
         let sql = format!(
-            "SELECT u.id, r.id, r.source_path, u.key, u.source, t.text, {STATE_EXPR}, t.locked, t.doubt, t.origin, t.updated_at, b.text
-             {from} WHERE {cond} ORDER BY r.source_path, u.seq LIMIT ? OFFSET ?"
+            "SELECT u.id, r.id, r.source_path, u.key, u.source, t.text, {STATE_EXPR}, t.locked, t.doubt, t.origin, t.updated_at, b.text, u.seq
+             {from} WHERE {page_cond} ORDER BY r.source_path, u.seq, u.id LIMIT ? OFFSET ?"
         );
         let mut st = self.conn.prepare(&sql)?;
-        let rows = st.query_map(params_from_iter(page_args.iter()), view)?;
+        let rows = st.query_map(params_from_iter(page_args.iter()), |r| {
+            let (v, state) = view(r)?;
+            let seq: i64 = r.get(12)?;
+            Ok((v, state, seq))
+        })?;
         let mut items = Vec::new();
+        let mut seqs = Vec::new();
         for row in rows {
-            let (mut v, state) = row?;
+            let (mut v, state, seq) = row?;
             v.status.state = State::parse(&state)
                 .ok_or_else(|| StoreError::Corrupt(format!("未知状态 `{state}`")))?;
             items.push(v);
+            seqs.push(seq);
         }
+        let next_cursor = if let Some(lim) = clamped_limit {
+            if items.len() > lim {
+                items.pop();
+                seqs.pop();
+                items.last().zip(seqs.last()).map(|(last, &seq)| {
+                    UnitCursor {
+                        source_path: last.resource.clone(),
+                        seq,
+                        unit_id: last.unit_id,
+                    }
+                    .encode()
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Ok(UnitPage {
             total: total as usize,
             items,
+            next_cursor,
         })
     }
 
@@ -186,6 +277,247 @@ impl Store {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// 同实体关联词条的轻量视图。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelatedUnit {
+    pub unit_id: i64,
+    pub resource_id: i64,
+    pub resource: String,
+    pub key: String,
+    pub source: String,
+    pub text: Option<String>,
+}
+
+/// 源文件相邻词条视图（Surrounding Strings，供筛选模式下还原上下文）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeighborUnit {
+    pub unit_id: i64,
+    pub seq: i64,
+    pub key: String,
+    pub source: String,
+    pub text: Option<String>,
+    /// `true` 表示位于当前词条之前，`false` 表示位于之后。
+    pub is_before: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConcordanceHit {
+    pub source: String,
+    pub target: String,
+    pub origin: String,
+    pub mod_id: Option<i64>,
+    pub mod_name: Option<String>,
+    pub key: Option<String>,
+    pub state: Option<String>,
+}
+
+fn escape_like(q: &str) -> String {
+    let mut out = String::with_capacity(q.len() + 2);
+    out.push('%');
+    for c in q.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
+impl Store {
+    /// 按精确 key 集合（大小写不敏感）在同 mod 下查同实体关联词条（排除自身与已废弃条目）。
+    pub fn find_units_by_keys(
+        &self,
+        mod_id: i64,
+        exclude_unit_id: i64,
+        keys_lower: &[String],
+    ) -> Result<Vec<RelatedUnit>> {
+        if keys_lower.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = vec!["?"; keys_lower.len()].join(", ");
+        let sql = format!(
+            "SELECT u.id, r.id, r.source_path, u.key, u.source, t.text
+             FROM unit u
+             JOIN resource r ON r.id = u.resource_id
+             LEFT JOIN translation t ON t.unit_id = u.id AND t.lang = r.target_lang
+             WHERE r.mod_id = ? AND u.id != ? AND u.obsolete = 0 AND lower(u.key) IN ({marks})
+             ORDER BY r.source_path, u.seq"
+        );
+        let mut args: Vec<Value> = Vec::with_capacity(keys_lower.len() + 2);
+        args.push(Value::Integer(mod_id));
+        args.push(Value::Integer(exclude_unit_id));
+        for k in keys_lower {
+            args.push(Value::Text(k.to_ascii_lowercase()));
+        }
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(params_from_iter(args.iter()), |r| {
+            Ok(RelatedUnit {
+                unit_id: r.get(0)?,
+                resource_id: r.get(1)?,
+                resource: r.get(2)?,
+                key: r.get(3)?,
+                source: r.get(4)?,
+                text: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 查询同一资源文件中当前词条前后各 `radius` 条有效相邻词条（按 `seq` 排序）。
+    pub fn unit_neighbors(&self, unit_id: i64, radius: usize) -> Result<Vec<NeighborUnit>> {
+        if radius == 0 {
+            return Ok(Vec::new());
+        }
+        let Some((resource_id, my_seq)): Option<(i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT resource_id, seq FROM unit WHERE id = ?1",
+                [unit_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(Vec::new());
+        };
+        let lim = radius.min(10) as i64;
+        let mut st = self.conn.prepare(
+            "SELECT id, seq, key, source, text, is_before FROM (
+                 SELECT u.id, u.seq, u.key, u.source, t.text, 1 AS is_before
+                 FROM unit u
+                 JOIN resource r ON r.id = u.resource_id
+                 LEFT JOIN translation t ON t.unit_id = u.id AND t.lang = r.target_lang
+                 WHERE u.resource_id = ?1 AND u.obsolete = 0 AND u.seq < ?2
+                 ORDER BY u.seq DESC LIMIT ?3
+             )
+             UNION ALL
+             SELECT id, seq, key, source, text, is_before FROM (
+                 SELECT u.id, u.seq, u.key, u.source, t.text, 0 AS is_before
+                 FROM unit u
+                 JOIN resource r ON r.id = u.resource_id
+                 LEFT JOIN translation t ON t.unit_id = u.id AND t.lang = r.target_lang
+                 WHERE u.resource_id = ?1 AND u.obsolete = 0 AND u.seq > ?2
+                 ORDER BY u.seq ASC LIMIT ?3
+             )
+             ORDER BY seq ASC",
+        )?;
+        let rows = st.query_map(rusqlite::params![resource_id, my_seq, lim], |r| {
+            Ok(NeighborUnit {
+                unit_id: r.get(0)?,
+                seq: r.get(1)?,
+                key: r.get(2)?,
+                source: r.get(3)?,
+                text: r.get(4)?,
+                is_before: r.get::<_, i64>(5)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 语料库划词反查（Concordance）：同时检索当前项目已译条目与 TM 库，按本 Mod 优先、定稿/已校对优先去重返回。
+    pub fn search_concordance(
+        &self,
+        query: &str,
+        mod_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<ConcordanceHit>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lim = limit.clamp(1, 100);
+        let pat = escape_like(q);
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::<(String, String)>::new();
+
+        // 1) 当前项目已译条目（本 Mod 优先，其次高状态）
+        let mut st = self.conn.prepare(
+            "SELECT u.source, t.text, r.mod_id, m.name, u.key, t.state
+             FROM unit u
+             JOIN resource r ON r.id = u.resource_id
+             JOIN mod m ON m.id = r.mod_id
+             JOIN translation t ON t.unit_id = u.id AND t.lang = r.target_lang
+             WHERE t.text IS NOT NULL AND trim(t.text) != ''
+               AND (u.source LIKE ?1 ESCAPE '\\' OR t.text LIKE ?1 ESCAPE '\\')
+             ORDER BY
+               CASE WHEN ?2 IS NOT NULL AND r.mod_id = ?2 THEN 0 ELSE 1 END,
+               CASE t.state WHEN 'final' THEN 0 WHEN 'reviewed' THEN 1 WHEN 'translated' THEN 2 ELSE 3 END,
+               t.updated_at DESC
+             LIMIT ?3",
+        )?;
+        let rows = st.query_map(rusqlite::params![pat, mod_id, (lim * 2) as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (source, target, mid, mname, key, state) = row?;
+            if seen.insert((source.clone(), target.clone())) {
+                let origin = if mod_id == Some(mid) {
+                    "current_mod"
+                } else {
+                    "other_mod"
+                };
+                out.push(ConcordanceHit {
+                    source,
+                    target,
+                    origin: origin.into(),
+                    mod_id: Some(mid),
+                    mod_name: Some(mname),
+                    key: Some(key),
+                    state: Some(state),
+                });
+                if out.len() >= lim {
+                    return Ok(out);
+                }
+            }
+        }
+
+        // 2) TM 翻译记忆库补充
+        let mut st_tm = self.conn.prepare(
+            "SELECT source, target, mod_name, key, quality
+             FROM tm_entry
+             WHERE source LIKE ?1 ESCAPE '\\' OR target LIKE ?1 ESCAPE '\\'
+             ORDER BY
+               CASE quality WHEN 'final' THEN 0 WHEN 'reviewed' THEN 1 WHEN 'human' THEN 2 ELSE 3 END,
+               updated_at DESC
+             LIMIT ?2",
+        )?;
+        let tm_rows = st_tm.query_map(rusqlite::params![pat, (lim * 2) as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        for row in tm_rows {
+            let (source, target, mod_name, key, quality) = row?;
+            if seen.insert((source.clone(), target.clone())) {
+                out.push(ConcordanceHit {
+                    source,
+                    target,
+                    origin: "tm".into(),
+                    mod_id: None,
+                    mod_name,
+                    key,
+                    state: Some(quality),
+                });
+                if out.len() >= lim {
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -268,5 +600,133 @@ mod tests {
             (mid, lang.as_str(), v.status.state),
             (m, "zh", State::Translated)
         );
+        let hits = s.search_concordance("Source 1", Some(m), 10).unwrap();
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].origin, "current_mod");
+    }
+
+    #[test]
+    fn fts5_search_and_cursor_pagination_10k_units() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.upsert_game("g", "G").unwrap();
+        let m = s.upsert_mod("g", "BigMod", "/big").unwrap();
+        let r = s
+            .upsert_resource(m, 0, "xml", "en.xml", "zh.xml", "en", "zh")
+            .unwrap();
+        // 在单事务内写入 10,000 条词条模拟超大型 Mod。
+        s.with_tx(|tx| -> crate::Result<()> {
+            for i in 0..10_000 {
+                let src = if i == 9_876 {
+                    "Quantum Flux Capacitor MK-IV"
+                } else {
+                    "Standard Submarine Hull Plate"
+                };
+                let id = tx.insert_unit(r, i, &format!("item.{i:05}"), src, "h")?;
+                if i == 9_876 {
+                    let st = Status::NEW.apply(Event::Import).unwrap();
+                    tx.put_translation(id, "zh", Some("量子通量电容器四型"), st, Some(Origin::Import))?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        // 1) FTS5 trigram 原文子串搜索（大小写不敏感）
+        let hit = s
+            .browse_units(
+                m,
+                &UnitFilter {
+                    query: Some("flux capacitor".into()),
+                    limit: 20,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(hit.total, 1);
+        assert_eq!(hit.items[0].key, "item.09876");
+
+        // 2) FTS5 trigram 中文译文搜索
+        let hit_zh = s
+            .browse_units(
+                m,
+                &UnitFilter {
+                    query: Some("通量电容器".into()),
+                    limit: 20,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(hit_zh.total, 1);
+        assert_eq!(hit_zh.items[0].key, "item.09876");
+
+        // 3) 短词（<3 字符）自动回退 instr 子串匹配
+        let hit_short = s
+            .browse_units(
+                m,
+                &UnitFilter {
+                    query: Some("量子".into()),
+                    limit: 20,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(hit_short.total, 1);
+
+        // 4) 游标分页连续续读：第 1 页 → 第 2 页无重复无漏行
+        let p1 = s
+            .browse_units(
+                m,
+                &UnitFilter {
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(p1.total, 10_000);
+        assert_eq!(p1.items.len(), 50);
+        let cur1 = UnitCursor::decode(p1.next_cursor.as_deref().unwrap()).unwrap();
+        let p2 = s
+            .browse_units(
+                m,
+                &UnitFilter {
+                    limit: 50,
+                    after: Some(cur1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(p2.total, 10_000);
+        assert_eq!(p2.items.len(), 50);
+        assert_eq!(p1.items[49].key, "item.00049");
+        assert_eq!(p2.items[0].key, "item.00050");
+    }
+
+    #[test]
+    fn backup_to_creates_valid_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "unilang-store-backup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("main.db");
+        let snap_path = dir.join("snap.db");
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(&snap_path);
+
+        let s = Store::open(&db_path).unwrap();
+        s.upsert_game("g", "G").unwrap();
+        let m = s.upsert_mod("g", "M", "/m").unwrap();
+        let r = s
+            .upsert_resource(m, 0, "xml", "en.xml", "zh.xml", "en", "zh")
+            .unwrap();
+        s.insert_unit(r, 0, "k1", "Hello", "h").unwrap();
+        s.backup_to(&snap_path).unwrap();
+
+        let snap = Store::open_readonly(&snap_path).unwrap();
+        assert_eq!(snap.db_stats().unwrap(), (1, 1, 0));
+
+        drop(snap);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

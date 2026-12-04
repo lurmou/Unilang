@@ -7,6 +7,7 @@ pub mod engine;
 pub mod engines;
 pub mod llm;
 pub mod mask;
+pub mod quick;
 
 pub use config::{Built, EngineConfig, EnginesConfig};
 pub use engine::{Batch, Engine, EngineError, EngineKind, translate_with_retry};

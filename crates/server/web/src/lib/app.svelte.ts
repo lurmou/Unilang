@@ -1,6 +1,6 @@
 // 全局状态：概况、任务、路由、连接状态、提示消息。
 
-import { api, subscribe } from './api';
+import { api, initSession, loginApi, logoutApi, subscribe } from './api';
 import type { Job, Overview } from './types';
 
 export const app = $state({
@@ -13,6 +13,11 @@ export const app = $state({
   version: 0,
   changedMod: null as number | null,
   route: parse(location.hash),
+  sessionReady: false,
+  authRequired: false,
+  authenticated: true,
+  serverMode: false,
+  canPickPath: true,
 });
 
 export interface Route {
@@ -73,14 +78,19 @@ function scheduleRefresh() {
   refreshTimer = setTimeout(refresh, 300);
 }
 
-/** 提交后台任务。 */
-export async function submit(kind: Record<string, unknown>) {
+const autoOpenImportJobs = new Set<number>();
+
+/** 提交后台任务；`autoOpen` 为 true 时，导入完成后自动跳转到该 Mod 编辑页。 */
+export async function submit(kind: Record<string, unknown>, opts?: { autoOpen?: boolean }) {
   try {
     const job = await api.post<Job>('/api/jobs', kind);
+    if (opts?.autoOpen) autoOpenImportJobs.add(job.id);
     toast('已加入任务：' + job.label);
     upsertJob(job);
+    return job;
   } catch (e) {
     toast('无法提交：' + (e as Error).message);
+    return null;
   }
 }
 
@@ -90,10 +100,13 @@ function upsertJob(job: Job) {
   else app.jobs = [job, ...app.jobs];
 }
 
-export async function start() {
+let unsub: (() => void) | null = null;
+
+async function connectAuthed() {
   await refresh();
   await loadJobs();
-  await subscribe(
+  unsub?.();
+  unsub = await subscribe(
     (m) => {
       const msg = m as { type: string; job?: Job; mod_id?: number | null };
       if (msg.type === 'job' && msg.job) {
@@ -101,6 +114,20 @@ export async function start() {
         upsertJob(msg.job);
         if (prev && prev.state !== msg.job.state && (msg.job.state === 'done' || msg.job.state === 'failed') && !msg.job.scheduled) {
           toast((msg.job.state === 'done' ? '完成：' : '失败：') + msg.job.label);
+        }
+        if (msg.job.state === 'done' && autoOpenImportJobs.has(msg.job.id)) {
+          autoOpenImportJobs.delete(msg.job.id);
+          const root = (msg.job.kind as { root?: string }).root;
+          refresh().then(() => {
+            const target = root
+              ? app.overview?.mods.find((m) => m.root.toLowerCase() === root.toLowerCase())
+              : app.changedMod
+                ? app.overview?.mods.find((m) => m.id === app.changedMod)
+                : undefined;
+            if (target) go('#/mod/' + target.id);
+          });
+        } else if (msg.job.state === 'failed' || msg.job.state === 'cancelled') {
+          autoOpenImportJobs.delete(msg.job.id);
         }
       } else if (msg.type === 'changed') {
         app.changedMod = msg.mod_id ?? null;
@@ -117,6 +144,38 @@ export async function start() {
       }
     },
   );
+}
+
+export async function start() {
+  const info = await initSession();
+  app.authRequired = info.auth_required;
+  app.authenticated = info.authenticated;
+  app.serverMode = info.server_mode;
+  app.canPickPath = info.can_pick_path;
+  app.sessionReady = true;
+  if (info.auth_required && !info.authenticated) return;
+  await connectAuthed();
+}
+
+export async function doLogin(password: string) {
+  await loginApi(password);
+  app.authenticated = true;
+  app.error = '';
+  await connectAuthed();
+}
+
+export async function doLogout() {
+  unsub?.();
+  unsub = null;
+  await logoutApi();
+  app.authenticated = false;
+  app.connected = false;
+  app.overview = null;
+  app.jobs = [];
+}
+
+export function trackAutoOpenJob(jobId: number) {
+  autoOpenImportJobs.add(jobId);
 }
 
 export const activeJobs = () => app.jobs.filter((j) => j.state === 'queued' || j.state === 'running');

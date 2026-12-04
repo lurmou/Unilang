@@ -13,16 +13,6 @@ use unilang_store::{Store, TmNew};
 use unilang_termbase::Term;
 use unilang_tm::{norm_hash, normalize};
 
-/// 名称类 key 的前缀：这些条目的英文是专有名词，适合进术语库。
-const NAME_PREFIXES: &[&str] = &[
-    "entityname.",
-    "talentname.",
-    "afflictionname.",
-    "jobname.",
-    "skillname.",
-    "charactername.",
-];
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VanillaReport {
     pub pairs: usize,
@@ -100,7 +90,7 @@ pub fn import_vanilla(
             })? {
                 rep.tm_added += 1;
             }
-            let is_name = NAME_PREFIXES.iter().any(|p| k.starts_with(p));
+            let is_name = unilang_games::is_proper_noun_key(&game_id, k);
             let short =
                 src.split_whitespace().count() <= 4 && !src.contains('[') && !src.contains('‖');
             if is_name && short {

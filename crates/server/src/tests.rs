@@ -28,12 +28,14 @@ async fn start() -> T {
         "<infotexts language=\"English\">\n  <a.one>Power Core</a.one>\n  <a.two>Hello [name]</a.two>\n</infotexts>\n",
     );
     let cfg = ServeConfig {
+        host: "127.0.0.1".into(),
         port: 0,
         db: data.join("t.db"),
         engines: data.join("engines.toml"),
         data_dir: data,
         profiles: None,
         scheduler: false,
+        password: None,
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move { serve(cfg, Some(tx)).await.unwrap() });
@@ -449,4 +451,328 @@ async fn versions_flow() {
     assert_eq!(code, 400);
     let (code, _) = t.send(reqwest::Method::DELETE, &format!("/api/mods/{m}/versions/{vid}"), json!({})).await;
     assert_eq!(code, 200);
+}
+
+/// 本地检测、/models 探测、单/批量测活，以及带 `{0}` / `<color>` 占位符的试翻校验。
+#[tokio::test(flavor = "multi_thread")]
+async fn engines_probe_ping_and_placeholder_test() {
+    use axum::{Json, Router, routing::{get, post}};
+
+    let mock_app = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "data": [
+                        {"id": "deepseek-chat", "owned_by": "deepseek"},
+                        {"id": "deepseek-reasoner", "owned_by": "deepseek"},
+                        {"id": "BAAI/bge-m3", "owned_by": "baai"}
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let model = body["model"].as_str().unwrap_or("");
+                if model == "forbidden-model" {
+                    return (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        Json(json!({"error": {"message": "no permission"}})),
+                    );
+                }
+                let user_msg = body["messages"]
+                    .as_array()
+                    .and_then(|a| a.last())
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("");
+                let reply = if user_msg.contains("⟦0⟧") {
+                    // 试翻校验：完整保留 ⟦0⟧ ⟦1⟧ ⟦2⟧
+                    "{\"translations\":[{\"id\":\"0\",\"text\":\"对反应堆外壳造成 ⟦0⟧⟦1⟧⟦2⟧ 点伤害。\"}]}"
+                } else {
+                    "OK"
+                };
+                (
+                    axum::http::StatusCode::OK,
+                    Json(json!({"choices": [{"message": {"role": "assistant", "content": reply}}]})),
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+    let base_raw = format!("http://{mock_addr}/chat/completions");
+    let base_v1 = format!("http://{mock_addr}/v1");
+
+    let t = start().await;
+    let (code, local) = t.get("/api/engines/local-status").await;
+    assert_eq!(code, 200);
+    assert!(local["ollama"].is_boolean());
+    assert!(local["lmstudio"].is_boolean());
+
+    // 探测 /models：自动剥离 /chat/completions 并补探 /v1，过滤 bge-m3，标出 deepseek-reasoner
+    let (code, probed) = t
+        .send(
+            reqwest::Method::POST,
+            "/api/engines/models",
+            json!({ "base_url": base_raw }),
+        )
+        .await;
+    assert_eq!((code, probed["ok"].as_bool()), (200, Some(true)), "{probed}");
+    assert_eq!(probed["resolved_base_url"], base_v1);
+    assert_eq!(probed["filtered_out"], 1);
+    let models = probed["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[1]["id"], "deepseek-reasoner");
+    assert_eq!(models[1]["reasoning"], true);
+
+    // 批量测活：验证真实权限与延迟 ms
+    let (code, pinged) = t
+        .send(
+            reqwest::Method::POST,
+            "/api/engines/ping",
+            json!({ "base_url": format!("http://{mock_addr}"), "models": ["deepseek-chat", "forbidden-model"] }),
+        )
+        .await;
+    assert_eq!((code, pinged["ok"].as_bool()), (200, Some(true)), "{pinged}");
+    let results = pinged["results"].as_array().unwrap();
+    assert_eq!(results[0]["ok"], true);
+    assert!(results[0]["ms"].is_u64());
+    assert_eq!(results[1]["ok"], false);
+    assert_eq!(results[1]["error"]["code"], "auth");
+    assert!(results[1]["error"]["advice"].as_str().unwrap().contains("401"));
+
+    // 试翻校验：带 {0} / <color> 占位符
+    let (code, tested) = t
+        .send(
+            reqwest::Method::POST,
+            "/api/engines/test",
+            json!({
+                "id": "mock-llm",
+                "kind": "openai",
+                "base_url": base_raw,
+                "model": "deepseek-chat",
+                "text": "Deals <color=#ff5555>{0}</color> damage to the reactor hull."
+            }),
+        )
+        .await;
+    assert_eq!((code, tested["ok"].as_bool()), (200, Some(true)), "{tested}");
+    assert_eq!(tested["placeholders_checked"], 3);
+    assert_eq!(tested["placeholders_ok"], true);
+    assert_eq!(
+        tested["text"],
+        "对反应堆外壳造成 <color=#ff5555>{0}</color> 点伤害。"
+    );
+}
+
+#[tokio::test]
+async fn phase1_to_4_api_endpoints_work() {
+    let t = start().await;
+    let mdir = t._dir.path().join("ModQa");
+    std::fs::create_dir_all(mdir.join("Texts")).unwrap();
+    std::fs::write(
+        mdir.join("Texts/English.xml"),
+        "<infotexts language=\"English\">\n  <a.k>Damage: </a.k>\n  <b.k>Power Core</b.k>\n</infotexts>\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mdir.join("Texts/ChineseSimplified.xml"),
+        "<infotexts language=\"Simplified Chinese\">\n  <a.k>伤\u{200B}害：</a.k>\n  <b.k>能源核心</b.k>\n</infotexts>\n",
+    )
+    .unwrap();
+
+    let (code, job) = t
+        .send(
+            reqwest::Method::POST,
+            "/api/jobs",
+            json!({ "kind": "import", "game": "barotrauma", "root": mdir.to_string_lossy() }),
+        )
+        .await;
+    assert_eq!(code, 200, "{job}");
+    let done = t.wait_job(job["id"].as_u64().unwrap()).await;
+    assert_eq!(done["state"], "done", "{done}");
+
+    let (_, ov) = t.get("/api/overview").await;
+    let mod_id = ov["mods"][0]["id"].as_i64().unwrap();
+
+    // 1) lint-summary 检出零宽字符与尾部空格缺失
+    let (code, sum) = t.get(&format!("/api/mods/{mod_id}/lint-summary")).await;
+    assert_eq!(code, 200, "{sum}");
+    assert_eq!(sum["total"], 1, "{sum}");
+
+    // 2) autofix 一键修整 + 撤销验证
+    let (code, fix) = t
+        .send(
+            reqwest::Method::POST,
+            &format!("/api/mods/{mod_id}/bulk"),
+            json!({ "action": "autofix", "query": { "lint": true } }),
+        )
+        .await;
+    assert_eq!((code, fix["done"].as_u64()), (200, Some(1)), "{fix}");
+    let (_, sum2) = t.get(&format!("/api/mods/{mod_id}/lint-summary")).await;
+    assert_eq!(sum2["total"], 0, "自动修整后告警应清零: {sum2}");
+
+    // 3) 语料库反查
+    let (code, conc) = t
+        .get(&format!("/api/concordance?q=Power&mod_id={mod_id}"))
+        .await;
+    assert_eq!(code, 200, "{conc}");
+    assert_eq!(conc["items"][0]["target"], "能源核心");
+    assert_eq!(conc["items"][0]["origin"], "current_mod");
+
+    // 4) 术语表多格式导入 + 导出
+    let (code, imp) = t
+        .send(
+            reqwest::Method::POST,
+            "/api/terms/import",
+            json!({
+                "scope": "global",
+                "text": "原文\t译文\nHusk\t画皮\n"
+            }),
+        )
+        .await;
+    assert_eq!((code, imp["imported"].as_u64()), (200, Some(1)), "{imp}");
+    let (code, exp) = t.get("/api/terms/export?scope=global").await;
+    assert_eq!((code, exp["count"].as_u64()), (200, Some(1)), "{exp}");
+    assert!(exp["csv"].as_str().unwrap().contains("画皮"));
+
+    // 5) 设置页非法保护正则会被拒绝并返回 400
+    let (code, bad_cfg) = t
+        .send(
+            reqwest::Method::PUT,
+            "/api/settings",
+            json!({
+                "maintain_every_min": 30,
+                "remote": true,
+                "auto_play": [],
+                "protect_patterns": ["[unclosed"]
+            }),
+        )
+        .await;
+    assert_eq!(code, 400, "{bad_cfg}");
+    assert_eq!(bad_cfg["code"], "VALIDATION", "{bad_cfg}");
+    assert_eq!(bad_cfg["retryable"], false, "{bad_cfg}");
+
+    // 6) 系统诊断包（脱敏）与手动数据库快照备份
+    let (code, diag) = t.get("/api/system/diagnostics").await;
+    assert_eq!(code, 200, "{diag}");
+    assert!(diag["database"]["schema_version"].as_i64().unwrap() >= 1);
+    assert_eq!(diag["database"]["mods"].as_i64(), Some(1));
+
+    let (code, bak) = t
+        .send(reqwest::Method::POST, "/api/system/backup", json!({}))
+        .await;
+    assert_eq!(code, 200, "{bak}");
+    assert!(bak["name"].as_str().unwrap().starts_with("unilang-manual-"));
+    assert!(bak["size_bytes"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn auth_per_ip_ratelimit_and_per_device_sessions() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let hash = format!("sha256:{}", hex::encode(Sha256::digest(b"my-pass")));
+    let cfg = ServeConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        db: data.join("t.db"),
+        engines: data.join("engines.toml"),
+        data_dir: data,
+        profiles: None,
+        scheduler: false,
+        password: Some(hash),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move { serve(cfg, Some(tx)).await.unwrap() });
+    let (addr, _token) = rx.await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 未登录访问 /api/overview 必须 401
+    let r = http.get(format!("{base}/api/overview")).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+
+    // 攻击者 IP 连续错 10 次触发 429
+    for _ in 0..10 {
+        let r = http
+            .post(format!("{base}/api/auth/login"))
+            .header("x-forwarded-for", "198.51.100.9")
+            .json(&json!({ "password": "wrong" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 401);
+    }
+    let blocked = http
+        .post(format!("{base}/api/auth/login"))
+        .header("x-forwarded-for", "198.51.100.9")
+        .json(&json!({ "password": "my-pass" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status().as_u16(), 429);
+
+    // 正常用户 IP（不同 IP）不受影响，两台设备分别登录拿各自独立 Cookie
+    let login_dev = |ip: &'static str| {
+        let http = http.clone();
+        let base = base.clone();
+        async move {
+            let r = http
+                .post(format!("{base}/api/auth/login"))
+                .header("x-forwarded-for", ip)
+                .json(&json!({ "password": "my-pass" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 200);
+            let set_cookie = r
+                .headers()
+                .get("set-cookie")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned();
+            set_cookie
+        }
+    };
+    let c1 = login_dev("203.0.113.1").await;
+    let c2 = login_dev("203.0.113.2").await;
+    assert_ne!(c1, c2);
+
+    // 两台设备均可访问 /api/overview
+    assert_eq!(
+        http.get(format!("{base}/api/overview")).header("cookie", &c1).send().await.unwrap().status().as_u16(),
+        200
+    );
+    assert_eq!(
+        http.get(format!("{base}/api/overview")).header("cookie", &c2).send().await.unwrap().status().as_u16(),
+        200
+    );
+
+    // 设备 1 登出后，服务端立刻吊销 c1，但 c2 仍然有效
+    http.post(format!("{base}/api/auth/logout")).header("cookie", &c1).send().await.unwrap();
+    assert_eq!(
+        http.get(format!("{base}/api/overview")).header("cookie", &c1).send().await.unwrap().status().as_u16(),
+        401
+    );
+    assert_eq!(
+        http.get(format!("{base}/api/overview")).header("cookie", &c2).send().await.unwrap().status().as_u16(),
+        200
+    );
+
+    // logout-all 吊销剩余全部设备
+    let r = http.post(format!("{base}/api/auth/logout-all")).header("cookie", &c2).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(
+        http.get(format!("{base}/api/overview")).header("cookie", &c2).send().await.unwrap().status().as_u16(),
+        401
+    );
 }

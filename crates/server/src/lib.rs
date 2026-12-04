@@ -8,11 +8,14 @@
 //! - 定时维护：按 `settings.toml` 的间隔排一个维护任务，可选同时更新个人汉化包。
 
 mod api;
+mod api_ai;
+pub(crate) mod diag;
 pub mod jobs;
 mod ui;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -30,6 +33,18 @@ pub(crate) fn now() -> i64 {
 
 pub const DEFAULT_PORT: u16 = 47821;
 
+/// 译前 / 译后替换规则配置项（保存在 `settings.toml`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextRule {
+    pub pattern: String,
+    #[serde(default)]
+    pub replace: String,
+    #[serde(default)]
+    pub regex: bool,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
 /// `settings.toml`：后台服务的行为设置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +61,15 @@ pub struct Settings {
     /// 个人模式里不汉化的 mod：游戏 id → mod 目录。
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub play_exclude: std::collections::BTreeMap<String, Vec<String>>,
+    /// 自定义文本保护正则（禁翻标签/固定词，送翻前掩码、译后无损还原）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protect_patterns: Vec<String>,
+    /// 译前替换规则（送翻前作用于原文）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_replace: Vec<TextRule>,
+    /// 译后替换规则（还原占位符后、写库前作用于译文）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub post_replace: Vec<TextRule>,
 }
 
 fn default_every() -> u64 {
@@ -62,6 +86,9 @@ impl Default for Settings {
             remote: true,
             auto_play: Vec::new(),
             play_exclude: Default::default(),
+            protect_patterns: Vec::new(),
+            pre_replace: Vec::new(),
+            post_replace: Vec::new(),
         }
     }
 }
@@ -87,6 +114,8 @@ impl Settings {
 
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
+    /// 监听地址，默认 `127.0.0.1`（自部署填 `0.0.0.0` 或 `::`）。
+    pub host: String,
     pub port: u16,
     pub db: PathBuf,
     pub engines: PathBuf,
@@ -95,6 +124,8 @@ pub struct ServeConfig {
     pub profiles: Option<PathBuf>,
     /// 是否启动定时维护（测试里关掉）。
     pub scheduler: bool,
+    /// 可选访问密码（设置后需登录获取 HttpOnly Cookie 才能访问 API）。
+    pub password: Option<String>,
 }
 
 /// 写在数据目录里、给本机其他工具发现服务用。
@@ -111,24 +142,143 @@ pub fn info_path(data_dir: &std::path::Path) -> PathBuf {
 }
 
 pub(crate) struct AppState {
+    /// 写连接（单写者串行，配合 SQLite WAL 与只读连接池并发）。
     pub db: Mutex<Store>,
+    /// WAL 只读连接池：前台翻页、单条详情、反查、告警统计走只读池，不被批量写入阻塞。
+    pub read_pool: Vec<Mutex<Store>>,
+    pub read_rr: AtomicUsize,
     pub reg: Arc<Registry>,
     pub runner: jobs::Runner,
     pub token: String,
     pub port: u16,
+    /// 非本机监听或设置了访问密码时为 true（允许反向代理/域名访问，启用服务端 UI 适配）。
+    pub server_mode: bool,
+    pub password: Option<String>,
+    /// 服务端会话表（按设备独立签发、支持单端退出与全端吊销，持久化到 sessions.json）。
+    pub sessions: Mutex<SessionStore>,
+    /// 按客户端 IP 计数的登录失败时间戳（防爆破限流）。
+    pub login_fails: Mutex<std::collections::HashMap<String, Vec<i64>>>,
     pub settings_path: PathBuf,
     pub settings: Mutex<Settings>,
     pub engines_path: PathBuf,
+    pub data_dir: PathBuf,
     /// 慢的只读操作（打包预览要读很多游戏文件）用单独的连接，不占住主连接。
     pub db_path: PathBuf,
     /// 最近一次「试一句」失败的原因（引擎 id → 错误），列表里显示用；只在内存里。
     pub engine_tests: Mutex<std::collections::HashMap<String, serde_json::Value>>,
 }
 
-fn random_token() -> Result<String> {
+pub(crate) fn random_token() -> Result<String> {
     let mut b = [0u8; 32];
     getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("生成令牌失败：{e}"))?;
     Ok(hex::encode(b))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SessionEntry {
+    pub id: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    #[serde(default)]
+    pub ua: String,
+}
+
+pub(crate) struct SessionStore {
+    path: Option<PathBuf>,
+    entries: Vec<SessionEntry>,
+}
+
+impl SessionStore {
+    pub(crate) fn load(data_dir: &std::path::Path, persist: bool) -> Self {
+        let path = persist.then(|| data_dir.join("sessions.json"));
+        let mut entries: Vec<SessionEntry> = path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let t = now();
+        entries.retain(|e| e.expires_at > t);
+        Self { path, entries }
+    }
+
+    fn flush(&self) {
+        if let Some(p) = &self.path
+            && let Ok(json) = serde_json::to_string_pretty(&self.entries)
+        {
+            let _ = std::fs::write(p, json);
+        }
+    }
+
+    pub(crate) fn create(&mut self, ua: String) -> Result<String> {
+        let t = now();
+        self.entries.retain(|e| e.expires_at > t);
+        let id = random_token()?;
+        self.entries.push(SessionEntry {
+            id: id.clone(),
+            created_at: t,
+            expires_at: t + 30 * 24 * 3600,
+            ua: ua.chars().take(120).collect(),
+        });
+        if self.entries.len() > 64 {
+            let drain = self.entries.len() - 64;
+            self.entries.drain(0..drain);
+        }
+        self.flush();
+        Ok(id)
+    }
+
+    pub(crate) fn is_valid(&self, id: &str) -> bool {
+        let t = now();
+        self.entries.iter().any(|e| {
+            e.expires_at > t
+                && e.id.len() == id.len()
+                && e.id
+                    .bytes()
+                    .zip(id.bytes())
+                    .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+                    == 0
+        })
+    }
+
+    pub(crate) fn revoke(&mut self, id: &str) {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.id != id);
+        if self.entries.len() != before {
+            self.flush();
+        }
+    }
+
+    pub(crate) fn revoke_all(&mut self) -> usize {
+        let n = self.entries.len();
+        self.entries.clear();
+        self.flush();
+        n
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim();
+    h.is_empty() || h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 /// 已有服务在运行就返回它的信息。
@@ -154,20 +304,47 @@ pub async fn serve(
             i.pid
         );
     }
+    if cfg.port != 0 {
+        diag::init_logs(&cfg.data_dir);
+    }
     let mut reg = Registry::builtin()?;
     if let Some(p) = &cfg.profiles {
         reg.load_dir(p)?;
     }
     let reg = Arc::new(reg);
     let store = Store::open(&cfg.db).with_context(|| format!("打开数据库 {}", cfg.db.display()))?;
+    let mut read_pool = Vec::with_capacity(4);
+    for _ in 0..4 {
+        read_pool.push(Mutex::new(
+            Store::open_readonly(&cfg.db)
+                .with_context(|| format!("打开只读数据库 {}", cfg.db.display()))?,
+        ));
+    }
     let settings_path = cfg.data_dir.join("settings.toml");
     let settings = Settings::load(&settings_path)?;
 
-    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], cfg.port)))
+    let bind_host = if cfg.host.trim().is_empty() {
+        "127.0.0.1"
+    } else {
+        cfg.host.trim()
+    };
+    let ip: std::net::IpAddr = bind_host
+        .parse()
+        .with_context(|| format!("无效的监听地址：{bind_host}"))?;
+    let password = cfg
+        .password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let server_mode = !is_loopback_host(bind_host) || password.is_some();
+
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from((ip, cfg.port)))
         .await
-        .with_context(|| format!("端口 {} 被占用", cfg.port))?;
+        .with_context(|| format!("监听 {bind_host}:{} 失败（端口可能被占用）", cfg.port))?;
     let addr = listener.local_addr()?;
     let token = random_token()?;
+    let sessions = SessionStore::load(&cfg.data_dir, cfg.port != 0);
 
     let (events, _) = broadcast::channel(256);
     let runner = jobs::Runner::start(
@@ -182,13 +359,20 @@ pub async fn serve(
     );
     let state = Arc::new(AppState {
         db: Mutex::new(store),
+        read_pool,
+        read_rr: AtomicUsize::new(0),
         reg,
         runner,
         token: token.clone(),
         port: addr.port(),
+        server_mode,
+        password: password.clone(),
+        sessions: Mutex::new(sessions),
+        login_fails: Mutex::new(std::collections::HashMap::new()),
         settings_path,
         settings: Mutex::new(settings),
         engines_path: cfg.engines.clone(),
+        data_dir: cfg.data_dir.clone(),
         db_path: cfg.db.clone(),
         engine_tests: Default::default(),
     });
@@ -211,15 +395,25 @@ pub async fn serve(
         let _ = tx.send((addr, token));
     }
 
+    if cfg.port != 0 {
+        diag::log_info(&format!(
+            "Unilang 服务已启动：http://{addr}/ (v{}, mode={}, auth={})",
+            env!("CARGO_PKG_VERSION"),
+            if server_mode { "server" } else { "local" },
+            if password.is_some() { "password" } else { "none" },
+        ));
+    }
     let app = api::router(state.clone())
         .merge(ui::router())
-        .with_state(state);
+        .with_state(state.clone());
     let res = axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await;
+    if let Ok(store) = state.db.lock() {
+        store.optimize_and_checkpoint();
+    }
     if cfg.port != 0 {
+        diag::log_info("Unilang 服务已优雅退出");
         let _ = std::fs::remove_file(&info_file);
     }
     res.context("服务异常退出")

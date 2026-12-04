@@ -1,7 +1,8 @@
 <script lang="ts">
   // 版本面板：我的（当前，能改）+ 参考版本（只读）。导入、重新读取、改名、删除、设为当前。
-  import { api } from './api';
+  import { api, pickPath } from './api';
   import { toast } from './app.svelte';
+  import Icon from './Icon.svelte';
   import { when, type Version, type Versions } from './types';
 
   let {
@@ -121,22 +122,23 @@
 <div class="vp">
   <div class="row head">
     <b class="grow">版本</b>
-    {#if !adding}<button class="btn sm pri" onclick={() => (adding = true)}>＋ 导入版本</button>{/if}
-    <button class="link muted" aria-label="关闭" onclick={onClose}>✕</button>
+    {#if !adding}<button class="ib sm pri" onclick={() => (adding = true)} title="导入参考版本" aria-label="导入版本"><Icon name="plus" size={13} /></button>{/if}
+    <button class="ib sm" aria-label="关闭" title="关闭" onclick={onClose}><Icon name="x" size={13} /></button>
   </div>
 
   {#if adding}
     <div class="ver add">
       <div class="row">
-        <input class="input grow" bind:value={iPath} placeholder="文件或文件夹路径：译文 xml、ParaTranz json，或整个汉化 mod 文件夹" aria-label="导入路径" />
+        <input class="input grow" bind:value={iPath} placeholder="译文文件或文件夹路径" aria-label="导入路径" />
+        <button class="ib sm box" type="button" onclick={async () => { const p = await pickPath('file', { title: '选择译文文件', extensions: ['xml', 'json'] }); if (p) iPath = p; }} title="选择译文文件" aria-label="选文件"><Icon name="file" size={13} /></button>
+        <button class="ib sm box" type="button" onclick={async () => { const p = await pickPath('folder', { title: '选择汉化文件夹' }); if (p) iPath = p; }} title="选择汉化文件夹" aria-label="选目录"><Icon name="folder" size={13} /></button>
         <input class="input" style="width:140px" bind:value={iName} placeholder="名字" aria-label="版本名字" />
       </div>
       <div class="row small res">
         {#if iErr}<span class="bad">● {iErr}</span>
         {:else if pv}<span class="ok">●</span> 对上 <b>{pv.matched}</b> 条{#if pv.unknown} · {pv.unknown} 条 key 这个 mod 没有{/if} · 和我的不同 {pv.differs}
           <span class="muted tiny" title={pv.files.join('\n')}>（{pv.files.length} 个文件）</span>
-        {:else if clean(iPath)}<span class="muted">读取中…</span>
-        {:else}<span class="muted tiny">只读进来对照，不改我的译文</span>{/if}
+        {:else if clean(iPath)}<span class="muted">读取中…</span>{/if}
         <span class="grow"></span>
         <button class="btn sm" onclick={() => { adding = false; iPath = iName = ''; }}>取消</button>
         <button class="btn sm pri" disabled={!pv || !iName.trim() || busy} onclick={doImport}>导入</button>
@@ -149,19 +151,20 @@
     <div class="ver cur">
       <i class="dot" style="background:var(--accent)"></i>
       <div class="grow">
-        <div class="row"><b>我的</b><span class="pill cur">当前</span><span class="muted tiny">{versions?.mine.count ?? '…'} 条 · 校对 {versions?.mine.reviewed ?? 0} · 能改，导出用这个</span></div>
+        <div class="row"><b>我的</b><span class="pill cur">当前</span><span class="muted tiny">{versions?.mine.count ?? '…'} 条 · 校对 {versions?.mine.reviewed ?? 0}</span></div>
         {#each versions?.mine.resources ?? [] as r}
           {#if editPath === r.id}
             <div class="row">
-              <input class="input grow" bind:value={pathText} placeholder="工作副本完整路径，例如 D:\汉化\Baroverhaul\SimplifiedChinese.xml" aria-label="工作副本路径" />
-              <button class="btn sm pri" disabled={!clean(pathText)} onclick={() => { onWorking(r.id, clean(pathText)); editPath = null; }} title="文件不存在时会从 mod 自带的中文复制一份">设置</button>
-              {#if r.working_path}<button class="btn sm" onclick={() => { onWorking(r.id, null); editPath = null; }} title="改回直接读写 mod 目录里的中文">不用工作副本</button>{/if}
-              <button class="btn sm" onclick={() => (editPath = null)}>取消</button>
+              <input class="input grow" bind:value={pathText} placeholder="工作副本路径" aria-label="工作副本路径" />
+              <button class="ib sm box" type="button" onclick={async () => { const p = await pickPath('file', { title: '选择工作副本文件', extensions: ['xml', 'json'] }); if (p) pathText = p; }} title="选择工作副本文件" aria-label="浏览"><Icon name="folder" size={13} /></button>
+              <button class="ib sm pri" disabled={!clean(pathText)} onclick={() => { onWorking(r.id, clean(pathText)); editPath = null; }} title="保存工作副本路径（文件不存在时会从 mod 自带中文复制一份）" aria-label="设置"><Icon name="check" size={13} /></button>
+              {#if r.working_path}<button class="ib sm danger" onclick={() => { onWorking(r.id, null); editPath = null; }} title="清除工作副本，改回直接读写 mod 目录" aria-label="不用工作副本"><Icon name="trash" size={13} /></button>{/if}
+              <button class="ib sm" onclick={() => (editPath = null)} title="取消" aria-label="取消"><Icon name="x" size={13} /></button>
             </div>
           {:else}
             <div class="row tiny muted">
               <span class="path" title={r.working_path ?? r.target}>{r.working_path ? '文件：' + r.working_path : '直接用 mod 目录里的 ' + r.target}</span>
-              <button class="link tiny" onclick={() => { editPath = r.id; pathText = r.working_path ?? ''; }}>改路径</button>
+              <button class="ib sm" onclick={() => { editPath = r.id; pathText = r.working_path ?? ''; }} title="修改工作副本路径" aria-label="改路径"><Icon name="pencil" size={12} /></button>
             </div>
           {/if}
         {/each}
@@ -182,13 +185,13 @@
             {/if}
             <span class="grow"></span>
             <span class="acts">
-              {#if v.ref !== cmpRef}<button class="link" onclick={() => onCompare(v.ref)}>对照</button>{/if}
-              {#if v.ref !== cmpRef}<button class="link" class:muted={!cols.includes(v.ref)} onclick={() => onToggleCol(v.ref)} title="在列表里多显示一列">{cols.includes(v.ref) ? '隐藏列' : '显示列'}</button>{/if}
-              {#if v.kind === 'import'}<button class="link" onclick={() => reload(v)}>重新读取</button>{/if}
-              <button class="link" onclick={() => { activating = activating === v.ref ? null : v.ref; clearMissing = false; }}>设为当前</button>
+              {#if v.ref !== cmpRef}<button class="ib sm" onclick={() => onCompare(v.ref)} title="设为对照基准" aria-label="对照"><Icon name="compare" size={13} /></button>{/if}
+              {#if v.ref !== cmpRef}<button class="ib sm" class:on={cols.includes(v.ref)} onclick={() => onToggleCol(v.ref)} title={cols.includes(v.ref) ? '在列表中隐藏此版本列' : '在列表中显示此版本列'} aria-label="切换列显示"><Icon name={cols.includes(v.ref) ? 'eye' : 'eye-off'} size={13} /></button>{/if}
+              {#if v.kind === 'import'}<button class="ib sm" onclick={() => reload(v)} title="从磁盘重新读取该版本文件" aria-label="重新读取"><Icon name="refresh" size={13} /></button>{/if}
+              <button class="ib sm" onclick={() => { activating = activating === v.ref ? null : v.ref; clearMissing = false; }} title="将此版本设为我的当前译文" aria-label="设为当前"><Icon name="check" size={13} /></button>
               {#if v.ref.startsWith('v:')}
                 <span class="mwrap">
-                  <button class="link muted" aria-label="更多" onclick={() => (menu = menu === v.ref ? null : v.ref)}>⋯</button>
+                  <button class="ib sm" aria-label="更多" title="更多操作" onclick={() => (menu = menu === v.ref ? null : v.ref)}><Icon name="more" size={13} /></button>
                   {#if menu === v.ref}
                     <button class="scrim" aria-label="关闭" onclick={() => (menu = null)}></button>
                     <div class="menu">
@@ -208,7 +211,7 @@
 
           {#if activating === v.ref}
             <div class="act small">
-              <div>我现在的译文先存成版本「我的（换成「{v.name}」之前）」，再把「{v.name}」写进来。可以撤销。</div>
+              <div>将先自动备份当前译文（可撤销）</div>
               <div class="row">
                 <span class="muted">它没有的条目：</span>
                 <label class="row"><input type="radio" name="cm-{v.ref}" checked={!clearMissing} onchange={() => (clearMissing = false)} />保留我的</label>
@@ -222,7 +225,7 @@
         </div>
       </div>
     {:else}
-      {#if versions && !adding}<div class="muted tiny empty">还没有别的版本。导入别人的汉化或旧稿，就能并排对照、挑词。</div>{/if}
+      {#if versions && !adding}<div class="muted tiny empty">暂无其他版本</div>{/if}
     {/each}
   </div>
 </div>

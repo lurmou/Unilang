@@ -205,10 +205,16 @@ enum Cmd {
         format: String,
         file: PathBuf,
     },
-    /// 启动后台服务（网页界面 + 接口 + 定时维护），只监听本机。Ctrl+C 结束
+    /// 启动后台服务（网页界面 + 接口 + 定时维护）。Ctrl+C 结束
     Serve {
-        #[arg(long, default_value_t = unilang_server::DEFAULT_PORT)]
+        /// 监听地址（本机用 127.0.0.1，Linux 自部署/Docker 用 0.0.0.0）
+        #[arg(long, default_value = "127.0.0.1", env = "UNILANG_HOST")]
+        host: String,
+        #[arg(long, default_value_t = unilang_server::DEFAULT_PORT, env = "UNILANG_PORT")]
         port: u16,
+        /// 访问密码（设置后需登录才能使用；推荐公网/局域网自部署时设置）
+        #[arg(long, env = "UNILANG_PASSWORD")]
+        password: Option<String>,
         /// 启动后用浏览器打开界面
         #[arg(long)]
         open: bool,
@@ -413,7 +419,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if let Some(m) = &matcher {
                 println!("使用术语 {} 条", m.terms().len());
             }
-            let files = ops::check(profile, &root, matcher.as_ref(), QaOptions { strict })?;
+            let files = ops::check(profile, &root, matcher.as_deref(), QaOptions { strict })?;
             if files.is_empty() {
                 println!("没有找到可识别的原文文件。");
                 return Ok(ExitCode::from(2));
@@ -661,6 +667,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 dry_run,
                 only: None,
                 context: Default::default(),
+                ..Default::default()
             };
             return run_translate(
                 &mut store,
@@ -730,7 +737,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let mut store = open_store(cli.db)?;
             run_term(&mut store, &ops::terms::Langs::new(&src, &tgt), cmd)?;
         }
-        Cmd::Serve { port, open } => run_serve(cli.db, cli.engines, cli.profiles, port, open)?,
+        Cmd::Serve {
+            host,
+            port,
+            password,
+            open,
+        } => run_serve(cli.db, cli.engines, cli.profiles, host, port, password, open)?,
         Cmd::Roundtrip { format, file } => {
             let kind = unilang_formats::FormatKind::parse_name(&format).expect("clap 已校验");
             let text = std::fs::read_to_string(&file)
@@ -1033,17 +1045,23 @@ fn run_serve(
     db: Option<PathBuf>,
     engines: Option<PathBuf>,
     profiles: Option<PathBuf>,
+    host: String,
     port: u16,
+    password: Option<String>,
     open: bool,
 ) -> Result<()> {
     let data_dir = ops::env::data_dir()?;
+    let has_pwd = password.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let is_remote = host != "127.0.0.1" && host != "localhost" && host != "::1";
     let cfg = unilang_server::ServeConfig {
+        host: host.clone(),
         port,
         db: db_path(db)?,
         engines: engines_path(engines)?,
         data_dir,
         profiles,
         scheduler: true,
+        password,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1054,7 +1072,15 @@ fn run_serve(
         if let Ok((addr, _)) = rx.await {
             let url = format!("http://{addr}/");
             println!("Unilang 后台服务已启动：{url}");
-            println!("只接受本机访问。Ctrl+C 结束。");
+            if is_remote {
+                if has_pwd {
+                    println!("自部署模式：已启用密码登录保护。Ctrl+C 结束。");
+                } else {
+                    println!("警告：监听 {host} 但未设置 UNILANG_PASSWORD，建议配合密码或反向代理鉴权使用。");
+                }
+            } else {
+                println!("只接受本机访问。Ctrl+C 结束。");
+            }
             if open {
                 #[cfg(windows)]
                 let _ = std::process::Command::new("explorer").arg(&url).spawn();
