@@ -201,7 +201,7 @@ enum Cmd {
     },
     /// 自检：解析文件并原样写回，确认逐字节一致
     Roundtrip {
-        #[arg(long, short, value_parser = ["xml-keyed", "json"])]
+        #[arg(long, short, value_parser = ["xml-keyed", "json", "paradox-yaml", "ini"])]
         format: String,
         file: PathBuf,
     },

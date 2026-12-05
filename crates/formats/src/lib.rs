@@ -8,7 +8,9 @@
 //! 架构文档 §3 的 rowan 无损语法树面向「结构性编辑」（移动、删除、重排节点），
 //! 留到需要时再引入；本模块的公开接口（`parse` / `write`）不随之改变。
 
+mod ini;
 mod json;
+mod paradox_yaml;
 mod text;
 mod xml;
 
@@ -22,6 +24,11 @@ pub enum FormatKind {
     /// JSON / JSONC。字符串叶子是条目，嵌套路径用 `/` 连接（JSON Pointer 转义）。
     /// 覆盖 Minecraft lang、i18next / vue-i18n 等应用语言文件。
     Json,
+    /// Paradox Interactive 本地化 YAML（`l_english:` / `key:0 "value"`）。
+    /// 覆盖 Stellaris、HOI4、EU4、CK3、Victoria 3。
+    ParadoxYaml,
+    /// INI / Properties / Key=Value（支持 `[Section]` 分节与注释无损保留）。
+    Ini,
 }
 
 impl FormatKind {
@@ -29,6 +36,8 @@ impl FormatKind {
         match name {
             "xml-keyed" => Some(FormatKind::XmlKeyed),
             "json" => Some(FormatKind::Json),
+            "paradox-yaml" => Some(FormatKind::ParadoxYaml),
+            "ini" => Some(FormatKind::Ini),
             _ => None,
         }
     }
@@ -37,6 +46,8 @@ impl FormatKind {
         match self {
             FormatKind::XmlKeyed => "xml-keyed",
             FormatKind::Json => "json",
+            FormatKind::ParadoxYaml => "paradox-yaml",
+            FormatKind::Ini => "ini",
         }
     }
 }
@@ -96,6 +107,8 @@ pub fn parse(kind: FormatKind, text: &str) -> Result<Parsed, FormatError> {
     match kind {
         FormatKind::XmlKeyed => xml::parse(text).map(|d| d.parsed),
         FormatKind::Json => json::parse(text).map(|d| d.parsed),
+        FormatKind::ParadoxYaml => paradox_yaml::parse(text),
+        FormatKind::Ini => ini::parse(text),
     }
 }
 
@@ -108,6 +121,8 @@ pub fn write(
     match kind {
         FormatKind::XmlKeyed => xml::write(text, updates),
         FormatKind::Json => json::write(text, updates),
+        FormatKind::ParadoxYaml => paradox_yaml::write(text, updates),
+        FormatKind::Ini => ini::write(text, updates),
     }
 }
 

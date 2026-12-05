@@ -118,6 +118,8 @@ impl Rule {
         match (&self.target_template, self.format) {
             (Some(t), _) => Some(t.as_str()),
             (None, FormatKind::Json) => Some("{\n}\n"),
+            (None, FormatKind::ParadoxYaml) => Some("\u{feff}l_simp_chinese:\n"),
+            (None, FormatKind::Ini) => Some(""),
             (None, FormatKind::XmlKeyed) => None,
         }
     }
@@ -297,6 +299,10 @@ const BUILTIN: &[(&str, &str)] = &[
         include_str!("../../../profiles/minecraft.toml"),
     ),
     (
+        "stellaris.toml",
+        include_str!("../../../profiles/stellaris.toml"),
+    ),
+    (
         "app-json.toml",
         include_str!("../../../profiles/app-json.toml"),
     ),
@@ -363,7 +369,10 @@ mod tests {
     fn builtin_profiles_load() {
         let r = Registry::builtin().unwrap();
         let ids: Vec<_> = r.all().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, vec!["app-json", "barotrauma", "kenshi", "minecraft"]);
+        assert_eq!(
+            ids,
+            vec!["app-json", "barotrauma", "kenshi", "minecraft", "stellaris"]
+        );
         let kenshi = r.get("kenshi").unwrap();
         assert_eq!(kenshi.binary_adapter.as_deref(), Some("kenshi"));
         assert!(!kenshi.placeholders.is_empty());

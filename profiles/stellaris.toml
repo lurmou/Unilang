@@ -1,0 +1,23 @@
+# Stellaris / Paradox Interactive 系列（群星、HOI4、EU4、CK3、维多利亚 3 通用模板）
+# 文本位于 localisation/english/*_l_english.yml，采用 Paradox 专属 YAML（UTF-8 BOM）。
+id = "stellaris"
+name = "Stellaris (Paradox)"
+steam_appid = 281990
+
+[[resource]]
+format = "paradox-yaml"
+source = ["**/localisation/english/**/*_l_english.yml", "**/localisation/*_l_english.yml"]
+rename = { from = "english", to = "simp_chinese" }
+source_lang = "en"
+target_lang = "zh-Hans"
+target_template = "\ufeffl_simp_chinese:\n"
+
+[placeholders]
+# Paradox 变量 $VAR$、脚本插值 [Root.GetName]、图标 £energy£、颜色码 §Y / §!、换行 \n
+patterns = [
+  '\$[A-Za-z0-9_+|.-]+\$',
+  '\[[A-Za-z0-9_.]+\]',
+  '£[A-Za-z0-9_]+£',
+  '§[!A-Za-z]',
+  '\\n',
+]

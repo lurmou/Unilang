@@ -141,13 +141,16 @@ pub fn register_app_card(data_dir: &Path) {
         return;
     };
     let (headless_launch, ui_exe) = detect_launch_binaries();
+    let games: Vec<String> = unilang_profiles::Registry::builtin()
+        .map(|r| r.all().map(|p| p.id.clone()).collect())
+        .unwrap_or_else(|_| vec!["kenshi".into(), "barotrauma".into(), "minecraft".into()]);
     let card = AppCard {
         schema_version: APP_CARD_SCHEMA_VERSION,
         id: "unilang".into(),
         name: "Unilang".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         capabilities: vec!["mod.translate.v1".into(), "units.translate.v1".into()],
-        games: vec!["kenshi".into(), "barotrauma".into(), "minecraft".into()],
+        games,
         runtime_file: info_path(data_dir).to_string_lossy().into_owned(),
         headless_launch,
         ui_launch: UiLaunch {
