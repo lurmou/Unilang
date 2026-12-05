@@ -1265,5 +1265,5 @@
   .ok { color: var(--ok); } .bad { color: var(--danger); }
   .dim { color: var(--muted); opacity: .7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
   .builtin-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--ok) 45%, var(--border)); border-radius: 10px; background: color-mix(in srgb, var(--ok) 8%, var(--panel)); margin-bottom: 14px; }
-  .builtin-eng { cursor: default; border-style: dashed; opacity: .92; }
+  .builtin-eng { grid-template-columns: 24px 1fr auto; cursor: default; border-style: dashed; opacity: .92; }
 </style>
