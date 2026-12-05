@@ -1,8 +1,16 @@
 # Unilang
 
-多游戏 mod 汉化工具（开发中，M1）。Rust 编写。
+**Local-first, multi-game mod localization workbench & translation engine** written in Rust (Axum + SQLite + Svelte 5).
+面向多游戏的本地优先 Mod 本地化工作台与翻译引擎（Rust + Axum + SQLite + Svelte 5）。
 
-## 当前能做的
+## Highlights / 核心特性
+
+- **Bilingual Web UI (`中文` / `English`)**: Instant language toggle in the header & Settings (auto-detects browser language, persisted in `localStorage`), Kanban board with **per-game filter pills**, full translation editor, side-by-side baseline diff, terminology & TM management.
+- **Multi-Engine & LLM Pipeline**: Supports OpenAI-compatible LLMs (DeepSeek, Gemini, OpenAI, OpenRouter, Ollama, LM Studio, vLLM, etc.) and traditional MT engines; static English system prompt for maximum **Prompt Caching**, per-batch matched glossary injection, truncated JSON salvage, and multi-language post-translation QA with targeted retry.
+- **Local Ecosystem Integration (`units.translate.v1`)**: Game-agnostic HTTP capability API (`POST /api/v1/units/translate`, `POST /api/v1/terms/import`) with automatic app discovery (`%LOCALAPPDATA%\LurmouSuite\apps\unilang.json`) and `--idle-exit-min` headless mode — powers one-click 11-language mod translation in [BEEP Kenshi Mod Manager Plus](https://github.com/lurmou/BEEP-Kenshi-Mod-Manager-Plus).
+- **Built-in Game Profiles**: `barotrauma`, `kenshi`, `minecraft`, `app-json` (declarative TOML profiles).
+
+## CLI Quick Start / 命令行用法
 
 ```powershell
 cargo build --release
@@ -72,7 +80,9 @@ cargo run -p unilang-desktop          # 打开窗口；关窗口会缩到托盘�
 & $u serve --open             # 启动服务并打开网页界面（只接受本机访问）；Ctrl+C 结束
 ```
 
-服务会按 `%APPDATA%\Unilang\settings.toml` 定时维护（默认 30 分钟一次）。完整界面开发中，方案见 `docs/mockups/m4-ui.html`。
+服务会按 `%APPDATA%\Unilang\settings.toml` 定时维护（默认 30 分钟一次），支持 `--idle-exit-min 15` 无头空闲自动退出（供本地生态应用静默拉起）。
+
+内置配置：`barotrauma`、`kenshi`、`minecraft`、`app-json`（i18next 风格 `locales/en.json`）。
 
 ## 自动维护
 
