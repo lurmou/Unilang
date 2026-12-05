@@ -17,7 +17,75 @@
     { title: '已删除', hint: '创意工坊上找不到了', statuses: ['removed'] },
   ];
 
-  const mods = $derived(app.overview?.mods ?? []);
+  const allMods = $derived(app.overview?.mods ?? []);
+
+  function readInitialGameFilter(): string {
+    try {
+      const searchGame = new URLSearchParams(window.location.search).get('game');
+      if (searchGame) return searchGame.trim().toLowerCase();
+      const hash = window.location.hash || '';
+      const qIdx = hash.indexOf('?');
+      if (qIdx >= 0) {
+        const hashGame = new URLSearchParams(hash.slice(qIdx + 1)).get('game');
+        if (hashGame) return hashGame.trim().toLowerCase();
+      }
+      return localStorage.getItem('unilang.board.game') || 'all';
+    } catch {
+      return 'all';
+    }
+  }
+
+  let selectedGame = $state<string>(readInitialGameFilter());
+
+  function setGameFilter(gameId: string) {
+    selectedGame = gameId;
+    try {
+      localStorage.setItem('unilang.board.game', gameId);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  const gameNameMap = $derived.by(() => {
+    const map = new Map<string, string>();
+    for (const g of app.overview?.games ?? []) {
+      map.set(g.id.toLowerCase(), g.name);
+    }
+    return map;
+  });
+
+  const gameChoices = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const m of allMods) {
+      const id = (m.game_id || '').toLowerCase();
+      if (!id) continue;
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([id, count]) => ({
+        id,
+        label: gameNameMap.get(id) ?? id,
+        count,
+      }));
+  });
+
+  // If persisted game no longer has any mods, fall back to 'all'.
+  $effect(() => {
+    if (
+      selectedGame !== 'all' &&
+      allMods.length > 0 &&
+      !gameChoices.some((g) => g.id === selectedGame)
+    ) {
+      selectedGame = 'all';
+    }
+  });
+
+  const mods = $derived(
+    selectedGame === 'all'
+      ? allMods
+      : allMods.filter((m) => (m.game_id || '').toLowerCase() === selectedGame),
+  );
   const pending = $derived(mods.reduce((a, m) => a + m.counts.needs_review + m.counts.draft + m.doubt, 0));
 
   let engines = $state<EngineRow[] | null>(null);
@@ -120,6 +188,26 @@
       <button class="ib box" onclick={() => (showImport = !showImport)} title="从本机路径手动收录 Mod" aria-label="收录 mod"><Icon name="plus" size={15} /></button>
     {/if}
     <button class="ib box" onclick={() => submit({ kind: 'tm_rebuild' })} title="重建翻译记忆：把库里所有现成译文收进 TM" aria-label="重建翻译记忆"><Icon name="database" size={14} /></button>
+    {#if gameChoices.length > 1}
+      <div class="game-filter" role="tablist" aria-label="按游戏筛选">
+        <button
+          class="gf-pill"
+          class:active={selectedGame === 'all'}
+          role="tab"
+          aria-selected={selectedGame === 'all'}
+          onclick={() => setGameFilter('all')}
+        >全部 <span class="gf-cnt">{allMods.length}</span></button>
+        {#each gameChoices as g (g.id)}
+          <button
+            class="gf-pill"
+            class:active={selectedGame === g.id}
+            role="tab"
+            aria-selected={selectedGame === g.id}
+            onclick={() => setGameFilter(g.id)}
+          >{g.label} <span class="gf-cnt">{g.count}</span></button>
+        {/each}
+      </div>
+    {/if}
     <span class="grow"></span>
     {#if mods.length}
       <div class="legend" aria-hidden="true">
@@ -192,7 +280,12 @@
   .warn { color: var(--warn); }
   .ok { color: var(--ok); }
   .danger { color: var(--danger); }
-  .toolbar { padding: 10px 14px 0; }
+  .toolbar { padding: 10px 14px 0; gap: 8px; }
+  .game-filter { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-left: 4px; }
+  .gf-pill { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); color: var(--muted); font-size: 12px; cursor: pointer; transition: background 0.12s, color 0.12s, border-color 0.12s; }
+  .gf-pill:hover { color: var(--text); border-color: var(--accent); }
+  .gf-pill.active { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+  .gf-cnt { opacity: 0.78; font-size: 11px; }
   .legend { display: flex; gap: 10px; font-size: 12px; color: var(--muted); }
   .legend span::before { content: ''; display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; background: var(--c); border: 1px solid var(--border); }
   @media (max-width: 1300px) { .legend { display: none; } }
