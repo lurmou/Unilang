@@ -917,8 +917,21 @@ fn mask_proper_noun_terms(text: &str, matcher: &Matcher) -> (String, Vec<(String
     (out, slots)
 }
 
+fn is_zh_ja_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x303F // CJK symbols & punctuation
+            | 0x3040..=0x30FF // Hiragana & Katakana
+            | 0x3400..=0x4DBF // CJK Ext A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xFF00..=0xFFEF // Fullwidth forms
+    )
+}
+
 /// Strictly restore `XUT{i}X` tokens after free MT. Returns `None` if any token
 /// was dropped, duplicated, or corrupted so callers can safely fall back to plain MT.
+/// Also strips stray ASCII spaces that free MT inserts around `XUT{i}X` when both
+/// sides are Chinese/Japanese characters (preserving Korean/Latin word spacing).
 fn unmask_proper_noun_terms(translated: &str, slots: &[(String, String)]) -> Option<String> {
     if slots.is_empty() {
         return Some(translated.to_owned());
@@ -928,7 +941,33 @@ fn unmask_proper_noun_terms(translated: &str, slots: &[(String, String)]) -> Opt
         if !out.contains(token.as_str()) {
             return None;
         }
-        out = out.replace(token.as_str(), target);
+        let target_starts_cj = target.chars().next().is_some_and(is_zh_ja_char);
+        let target_ends_cj = target.chars().last().is_some_and(is_zh_ja_char);
+        let mut rebuilt = String::with_capacity(out.len() + target.len());
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].find(token.as_str()) {
+            let start = search_from + rel;
+            let end = start + token.len();
+            let before = &out[search_from..start];
+            rebuilt.push_str(before);
+            if target_starts_cj && rebuilt.ends_with(' ') {
+                let without_sp = &rebuilt[..rebuilt.len() - 1];
+                if without_sp.chars().last().is_some_and(is_zh_ja_char) {
+                    rebuilt.pop();
+                }
+            }
+            rebuilt.push_str(target);
+            let mut next_pos = end;
+            if target_ends_cj
+                && out[end..].starts_with(' ')
+                && out[end + 1..].chars().next().is_some_and(is_zh_ja_char)
+            {
+                next_pos = end + 1;
+            }
+            search_from = next_pos;
+        }
+        rebuilt.push_str(&out[search_from..]);
+        out = rebuilt;
     }
     // Reject if any stray/mangled XUT token remains.
     if out.contains("XUT") {
@@ -1894,11 +1933,11 @@ mod tests {
         assert!(masked.contains("HUD"));
         assert!(masked.contains("old sword"));
 
-        // Clean roundtrip
+        // Clean roundtrip (also trims stray ASCII spaces inserted by free MT around CJK terms)
         let fake_mt = "一名 XUT0X 带着轻甲界面和旧剑袭击了 XUT1X。";
         assert_eq!(
             unmask_proper_noun_terms(fake_mt, &slots).as_deref(),
-            Some("一名 沙尘盗贼 带着轻甲界面和旧剑袭击了 圣国。")
+            Some("一名沙尘盗贼带着轻甲界面和旧剑袭击了圣国。")
         );
 
         // Corrupted / dropped token -> returns None so caller falls back to unmasked MT
