@@ -169,7 +169,7 @@ export const MOD_STATUS: Record<ModStatus, { label: string; cls: string }> = {
 };
 
 export const ORIGIN: Record<string, string> = {
-  human: '人工', import: '导入', tm: '翻译记忆', mt: '机翻', llm: '大模型',
+  human: '人工', import: '导入', tm: '翻译记忆', glossary: '术语直出', mt: '机翻', llm: '大模型',
 };
 
 export function when(ts: number | null | undefined): string {

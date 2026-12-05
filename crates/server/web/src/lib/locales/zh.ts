@@ -71,6 +71,7 @@ export const zh = {
   'origin.human': '人工',
   'origin.import': '导入',
   'origin.tm': '翻译记忆',
+  'origin.glossary': '术语直出',
   'origin.mt': '机翻',
   'origin.llm': '大模型',
 

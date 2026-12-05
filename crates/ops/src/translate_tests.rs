@@ -204,6 +204,24 @@ fn lost_placeholder_is_failure_without_llm() {
 #[test]
 fn term_violation_marks_doubt_without_llm() {
     let (_d, mut s, p, id) = setup();
+    // Sub-term inside "Storage Bus online" (not an exact whole-unit match).
+    crate::terms::put(
+        &s,
+        &Scope::Game("barotrauma".into()),
+        &Langs::new("en", "zh-Hans"),
+        &unilang_termbase::Term::new("Storage Bus", "储物总线"),
+    )
+    .unwrap();
+    let (e, _) = fake("a", dict);
+    let rep = translate(&mut s, &p, id, &[e], &[], &Options::default()).unwrap();
+    assert_eq!(rep.doubtful, 1);
+    let t = texts(&s, id);
+    assert!(t[2].3, "a.three 没用规定译法：标有疑问");
+}
+
+#[test]
+fn glossary_exact_short_circuits_before_mt_and_llm() {
+    let (_d, mut s, p, id) = setup();
     crate::terms::put(
         &s,
         &Scope::Game("barotrauma".into()),
@@ -213,9 +231,12 @@ fn term_violation_marks_doubt_without_llm() {
     .unwrap();
     let (e, _) = fake("a", dict);
     let rep = translate(&mut s, &p, id, &[e], &[], &Options::default()).unwrap();
-    assert_eq!(rep.doubtful, 1);
+    assert_eq!(rep.glossary_filled, 1);
+    assert_eq!(rep.mt_filled, 2);
     let t = texts(&s, id);
-    assert!(t[0].3, "a.one 没用规定译法：标有疑问");
+    assert_eq!(t[0].1.as_deref(), Some("能源核心"));
+    assert_eq!(t[0].2, State::Translated);
+    assert!(!t[0].3);
 }
 
 #[test]
@@ -262,7 +283,7 @@ fn llm_refines_with_terms_and_retries_problems() {
         &s,
         &Scope::Game("barotrauma".into()),
         &Langs::new("en", "zh-Hans"),
-        &unilang_termbase::Term::new("Power Core", "能源核心"),
+        &unilang_termbase::Term::new("Storage Bus", "储物总线"),
     )
     .unwrap();
 
@@ -285,8 +306,8 @@ fn llm_refines_with_terms_and_retries_problems() {
                         let src = it["source"].as_str().unwrap();
                         let has_problem = it.get("problem").is_some();
                         let text = match (src, has_problem) {
-                            ("Power Core", false) => "动力核心".to_owned(),
-                            ("Power Core", true) => "能源核心".to_owned(),
+                            ("Storage Bus online", false) => "存储总线在线".to_owned(),
+                            ("Storage Bus online", true) => "储物总线在线".to_owned(),
                             ("Hello ⟦0⟧", false) => "你好".to_owned(),
                             ("Hello ⟦0⟧", true) => "你好，⟦0⟧".to_owned(),
                             (other, _) => format!("译 {other}"),
@@ -321,27 +342,30 @@ fn llm_refines_with_terms_and_retries_problems() {
         "{rep:?}"
     );
     let t = texts(&s, id);
-    assert_eq!(t[0].1.as_deref(), Some("能源核心"));
+    assert_eq!(t[2].1.as_deref(), Some("储物总线在线"));
     assert_eq!(t[1].1.as_deref(), Some("你好，[name]"));
 
     let reqs = calls.lock().unwrap();
     assert_eq!(reqs.len(), 2, "第一轮 + 针对问题条目的重试");
-    let sys = reqs[0]["messages"][0]["content"].as_str().unwrap();
-    assert!(
-        sys.contains("Power Core → 能源核心"),
-        "命中的术语注入提示词"
-    );
     let first: Value =
         serde_json::from_str(reqs[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert!(
+        first["terms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|pair| pair == &json!(["Storage Bus", "储物总线"])),
+        "命中的术语注入 user payload: {first}"
+    );
     assert_eq!(
         first["items"][0]["candidates"][0], "动力核心",
         "机翻结果作为候选"
     );
     assert!(
-        first["items"][0]["problem"]
+        first["items"][2]["problem"]
             .as_str()
             .unwrap()
-            .contains("能源核心"),
+            .contains("储物总线"),
         "机翻的术语问题一并告诉模型"
     );
     // 相邻条目：第一条只有后一条，第二条前后都有。

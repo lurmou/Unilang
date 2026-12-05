@@ -244,6 +244,7 @@ impl Default for Options {
 pub struct Report {
     pub considered: usize,
     pub chars: u64,
+    pub glossary_filled: usize,
     pub mt_filled: usize,
     pub llm_filled: usize,
     /// 写入了，但没通过术语检查，已标「有疑问」。
@@ -1003,7 +1004,58 @@ pub fn translate(
             continue;
         }
 
-        for chunk in pending.chunks(opts.batch.max(1)) {
+        // 第 3.5 层：已批准术语表整条精确直出短路（与 `v1_units_translate` 共用同一套规则与 `Matcher::exact`）。
+        let mut glossary_hits: Vec<(Pending, String)> = Vec::new();
+        let mut remaining: Vec<Pending> = Vec::with_capacity(pending.len());
+        for p in pending {
+            let has_ph = !masker.mask(&p.source, MaskStyle::Brackets).spans.is_empty();
+            if unilang_termbase::eligible_for_glossary_exact(&p.source, Some(&p.key), has_ph)
+                && let Some(term) = matcher.exact(&p.source)
+            {
+                glossary_hits.push((p, term.target.clone()));
+            } else {
+                remaining.push(p);
+            }
+        }
+        if !glossary_hits.is_empty() {
+            store.with_tx(|s| -> Result<()> {
+                for (p, tgt) in &glossary_hits {
+                    let replaced = apply_compiled_rules(tgt, &post_compiled);
+                    let final_text = if replaced.trim().is_empty() {
+                        tgt.clone()
+                    } else {
+                        replaced
+                    };
+                    s.put_translation(
+                        p.unit_id,
+                        &r.target_lang,
+                        Some(&final_text),
+                        Status {
+                            state: State::Translated,
+                            locked: false,
+                            doubt: false,
+                            has_text: true,
+                        },
+                        Some(Origin::Glossary),
+                    )?;
+                    s.log_event(EventRec {
+                        unit_id: Some(p.unit_id),
+                        lang: Some(&r.target_lang),
+                        kind: "glossary_fill",
+                        actor: "glossary",
+                        old_text: p.old.as_deref(),
+                        new_text: Some(&final_text),
+                    })?;
+                    rep.glossary_filled += 1;
+                }
+                Ok(())
+            })?;
+        }
+        if remaining.is_empty() {
+            continue;
+        }
+
+        for chunk in remaining.chunks(opts.batch.max(1)) {
             if opts.cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed)) {
                 rep.cancelled = true;
                 break;

@@ -960,3 +960,76 @@ async fn units_translate_v1_ssot_preserves_human_edits() {
     assert_eq!(res2["units"][0]["target"], "精工铁太刀");
     assert_eq!(res2["stats"]["fromStore"], 1);
 }
+
+#[tokio::test]
+async fn units_translate_v1_glossary_exact_short_circuit_and_no_tm_pollution() {
+    let t = start().await;
+
+    // 1) Seed global & game:kenshi approved terms (narrower scope must win).
+    for (scope, src, tgt) in [
+        ("global", "Katana", "全局武士刀"),
+        ("game:kenshi", "Katana", "武士刀"),
+        ("game:kenshi", "Holy Nation", "圣国"),
+        ("game:kenshi", "HUD", "界面"),
+    ] {
+        let (code, r) = t
+            .send(
+                reqwest::Method::POST,
+                "/api/terms",
+                json!({
+                    "scope": scope,
+                    "source": src,
+                    "target": tgt,
+                    "source_lang": "en",
+                    "target_lang": "zh-Hans"
+                }),
+            )
+            .await;
+        assert_eq!(code, 200, "{r}");
+    }
+
+    // 2) Call units.translate.v1 with useMt=false:
+    //    - weapon.name "Katana" -> exact hit from game:kenshi ("武士刀")
+    //    - faction.name "holy nation" -> case-insensitive hit ("圣国")
+    //    - dialogue.line "Katana" -> excluded by fieldType
+    //    - item.description "Katana" -> excluded by fieldType
+    //    - ui.label "HUD" -> excluded (all-caps acronym)
+    //    - item.name "Katana /YOURNAME/" -> excluded (placeholder)
+    let (code, res) = t
+        .send(
+            reqwest::Method::POST,
+            "/api/v1/units/translate",
+            json!({
+                "game": "kenshi",
+                "modKey": "GlossaryTest.mod",
+                "modName": "Glossary Test",
+                "targetLang": "zh-CN",
+                "units": [
+                    { "key": "W:1:name", "source": "Katana", "fieldType": "weapon.name" },
+                    { "key": "F:1:name", "source": "holy nation", "fieldType": "faction.name" },
+                    { "key": "D:1:line", "source": "Katana", "fieldType": "dialogue.line" },
+                    { "key": "I:1:desc", "source": "Katana", "fieldType": "item.description" },
+                    { "key": "U:1:hud",  "source": "HUD", "fieldType": "ui.label" },
+                    { "key": "I:2:ph",   "source": "Katana /YOURNAME/", "fieldType": "item.name" }
+                ],
+                "options": { "useMt": false }
+            }),
+        )
+        .await;
+    assert_eq!(code, 200, "{res}");
+    assert_eq!(res["stats"]["fromGlossary"], 2, "{res}");
+    assert_eq!(res["stats"]["untranslated"], 4, "{res}");
+    assert_eq!(res["units"][0]["target"], "武士刀");
+    assert_eq!(res["units"][0]["origin"], "glossary");
+    assert_eq!(res["units"][0]["state"], "translated");
+    assert_eq!(res["units"][1]["target"], "圣国");
+    assert_eq!(res["units"][1]["origin"], "glossary");
+    assert!(res["units"][2]["target"].is_null());
+    assert!(res["units"][3]["target"].is_null());
+    assert!(res["units"][4]["target"].is_null());
+    assert!(res["units"][5]["target"].is_null());
+
+    // 3) Verify glossary hits did NOT pollute tm_entry.
+    let (_, ov) = t.get("/api/overview").await;
+    assert_eq!(ov["tm_count"], 0, "glossary short-circuit must not write tm_entry");
+}

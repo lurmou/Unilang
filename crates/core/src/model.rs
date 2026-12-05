@@ -9,6 +9,7 @@ pub enum Origin {
     Human,
     Import,
     Tm,
+    Glossary,
     Mt,
     Llm,
 }
@@ -19,6 +20,7 @@ impl Origin {
             Origin::Human => "human",
             Origin::Import => "import",
             Origin::Tm => "tm",
+            Origin::Glossary => "glossary",
             Origin::Mt => "mt",
             Origin::Llm => "llm",
         }

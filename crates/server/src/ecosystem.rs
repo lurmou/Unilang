@@ -28,9 +28,12 @@ use unilang_games::kenshi::{
     patch_path, write_kenshi_patch_mod,
 };
 use unilang_mt::llm::{Context as LlmContext, Item as LlmItem, OpenAiCompat};
-use unilang_mt::{Batch, Built, Engine, EngineError, EnginesConfig, Masker, translate_with_retry};
+use unilang_mt::{
+    Batch, Built, Engine, EngineError, EnginesConfig, MaskStyle, Masker, translate_with_retry,
+};
+use unilang_ops::terms::{self, Langs};
 use unilang_store::{Store, TmNew};
-use unilang_termbase::Term;
+use unilang_termbase::{Matcher, Term, eligible_for_glossary_exact};
 use unilang_tm::{norm_hash, normalize};
 
 use crate::api::{ApiError, R, S};
@@ -865,6 +868,75 @@ pub struct UnitsTranslateReq {
     pub options: UnitsTranslateOptions,
 }
 
+fn is_cjk_target_lang(target_lang: &str) -> bool {
+    matches!(
+        unilang_core::lang::canonical(target_lang).as_str(),
+        "zh-Hans" | "zh-Hant" | "ja" | "ko"
+    )
+}
+
+/// Conservative proper-noun masker for built-in free web MT on CJK targets:
+/// only masks multi-word capitalized proper nouns (e.g. `Holy Nation`, `Dust Bandit`)
+/// with ASCII tokens `XUT{i}X` so free MT preserves official terminology.
+fn mask_proper_noun_terms(text: &str, matcher: &Matcher) -> (String, Vec<(String, String)>) {
+    if matcher.is_empty() || text.trim().is_empty() {
+        return (text.to_owned(), Vec::new());
+    }
+    let hits = matcher.find(text);
+    if hits.is_empty() {
+        return (text.to_owned(), Vec::new());
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut slots: Vec<(String, String)> = Vec::new();
+    let mut cursor = 0usize;
+    for h in hits {
+        if h.range.start < cursor {
+            continue;
+        }
+        let term = &matcher.terms()[h.term];
+        let src = term.source.trim();
+        let is_multi_word = src.contains(' ');
+        let starts_upper = src.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+        let is_all_caps = src
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .all(|c| c.is_ascii_uppercase());
+        if !is_multi_word || !starts_upper || is_all_caps || term.target.contains("XUT") {
+            continue;
+        }
+        let token = format!("XUT{}X", slots.len());
+        out.push_str(&text[cursor..h.range.start]);
+        out.push_str(&token);
+        slots.push((token, term.target.clone()));
+        cursor = h.range.end;
+    }
+    if slots.is_empty() {
+        return (text.to_owned(), Vec::new());
+    }
+    out.push_str(&text[cursor..]);
+    (out, slots)
+}
+
+/// Strictly restore `XUT{i}X` tokens after free MT. Returns `None` if any token
+/// was dropped, duplicated, or corrupted so callers can safely fall back to plain MT.
+fn unmask_proper_noun_terms(translated: &str, slots: &[(String, String)]) -> Option<String> {
+    if slots.is_empty() {
+        return Some(translated.to_owned());
+    }
+    let mut out = translated.to_owned();
+    for (token, target) in slots {
+        if !out.contains(token.as_str()) {
+            return None;
+        }
+        out = out.replace(token.as_str(), target);
+    }
+    // Reject if any stray/mangled XUT token remains.
+    if out.contains("XUT") {
+        return None;
+    }
+    Some(out)
+}
+
 /// `POST /api/v1/units/translate`: game-agnostic entry stream translation backed by Unilang's SSOT store.
 async fn translate_free_with_chunking(text: &str, target_lang: &str) -> Option<String> {
     let trimmed = text.trim();
@@ -926,11 +998,23 @@ pub(crate) async fn v1_units_translate(
             req.mod_name.clone()
         };
 
+        let extra_patterns = st_bg
+            .settings
+            .lock()
+            .map(|s| s.protect_patterns.clone())
+            .unwrap_or_default();
+        let base_patterns = st_bg
+            .reg
+            .get(&game_id)
+            .map(|p| p.placeholders.as_slice())
+            .unwrap_or(&[]);
+        let masker = Masker::with_extra(base_patterns, &extra_patterns);
+
         // Phase 1: briefly lock the single-writer DB connection to upsert units,
-        // load approved game/global glossary terms, and resolve existing
-        // translations / exact TM hits, then release the lock BEFORE making any
-        // external HTTP engine requests (prevents SQLITE_BUSY under concurrency).
-        let (mod_id, mut out_units, pending, from_store, from_tm, approved_terms) = {
+        // load cached approved glossary matcher (`global -> game -> mod`), and resolve
+        // existing translations / exact TM / exact glossary hits, then release the lock
+        // BEFORE making any external HTTP engine requests (prevents SQLITE_BUSY).
+        let (mod_id, mut out_units, pending, from_store, from_tm, from_glossary, matcher) = {
             let store = st_bg.db.lock().map_err(|_| {
                 ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into())
             })?;
@@ -953,6 +1037,10 @@ pub(crate) async fn v1_units_translate(
                 )
                 .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+            let langs = Langs::new("en", &target_lang);
+            let matcher = terms::matcher(&store, &game_id, Some(mod_id), &langs)
+                .unwrap_or_else(|_| Arc::new(Matcher::new(Vec::new())));
+
             let mut existing_units: HashMap<String, (i64, String, i64)> = store
                 .units(res_id)
                 .unwrap_or_default()
@@ -969,6 +1057,7 @@ pub(crate) async fn v1_units_translate(
             let mut pending: Vec<(usize, i64, StreamUnitIn)> = Vec::new();
             let mut from_store = 0usize;
             let mut from_tm = 0usize;
+            let mut from_glossary = 0usize;
 
             for u in req.units {
                 let shash = norm_hash(&u.source);
@@ -1050,6 +1139,32 @@ pub(crate) async fn v1_units_translate(
                     }));
                     continue;
                 }
+                // Layer 3.5: approved glossary exact-match short-circuit (never writes into tm_entry).
+                let has_placeholders = !masker.mask(&u.source, MaskStyle::Brackets).spans.is_empty();
+                if eligible_for_glossary_exact(&u.source, u.field_type.as_deref(), has_placeholders)
+                    && let Some(term) = matcher.exact(&u.source)
+                {
+                    let _ = store.put_translation(
+                        uid,
+                        &target_lang,
+                        Some(&term.target),
+                        Status {
+                            state: UState::Translated,
+                            locked: false,
+                            doubt: false,
+                            has_text: true,
+                        },
+                        Some(Origin::Glossary),
+                    );
+                    from_glossary += 1;
+                    out_units.push(json!({
+                        "key": u.key,
+                        "target": term.target,
+                        "origin": "glossary",
+                        "state": "translated",
+                    }));
+                    continue;
+                }
                 let idx = out_units.len();
                 out_units.push(json!({
                     "key": u.key,
@@ -1060,30 +1175,27 @@ pub(crate) async fn v1_units_translate(
                 pending.push((idx, uid, u));
             }
 
-            let mut approved_terms: Vec<(String, String)> = Vec::new();
-            if !pending.is_empty() {
-                let game_scope = format!("game:{game_id}");
-                for scope in [game_scope.as_str(), "global"] {
-                    if let Ok(rows) = store.terms(scope, "en", &target_lang) {
-                        for r in rows {
-                            if r.term.approved
-                                && !r.term.source.trim().is_empty()
-                                && !r.term.target.trim().is_empty()
-                            {
-                                approved_terms.push((r.term.source, r.term.target));
-                            }
-                        }
-                    }
-                }
-            }
-
-            (mod_id, out_units, pending, from_store, from_tm, approved_terms)
+            (
+                mod_id,
+                out_units,
+                pending,
+                from_store,
+                from_tm,
+                from_glossary,
+                matcher,
+            )
         };
+
+        let approved_terms: Vec<(String, String)> = matcher
+            .terms()
+            .iter()
+            .map(|t| (t.source.clone(), t.target.clone()))
+            .collect();
 
         let mut from_mt = 0usize;
         let mut untranslated = 0usize;
         let mut qa_retried = 0usize;
-        let mut to_persist: Vec<(usize, i64, String, String, String)> = Vec::new();
+        let mut to_persist: Vec<(usize, i64, String, String, String, bool)> = Vec::new();
         let mut saw_rate_limit = false;
 
         // Phase 2: translate pending entries without holding the DB lock,
@@ -1098,17 +1210,6 @@ pub(crate) async fn v1_units_translate(
                     .enable_all()
                     .build()
                     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                let extra_patterns = st_bg
-                    .settings
-                    .lock()
-                    .map(|s| s.protect_patterns.clone())
-                    .unwrap_or_default();
-                let base_patterns = st_bg
-                    .reg
-                    .get(&game_id)
-                    .map(|p| p.placeholders.as_slice())
-                    .unwrap_or(&[]);
-                let masker = Masker::with_extra(base_patterns, &extra_patterns);
                 let chunk_cap = engines
                     .first()
                     .map(|e| e.engine().max_batch())
@@ -1199,7 +1300,7 @@ pub(crate) async fn v1_units_translate(
                     }
                     for (local_i, (idx, uid, u)) in chunk.iter().enumerate() {
                         if let Some(zh) = chunk_results.remove(&local_i) {
-                            to_persist.push((*idx, *uid, u.key.clone(), u.source.clone(), zh));
+                            to_persist.push((*idx, *uid, u.key.clone(), u.source.clone(), zh, false));
                         } else {
                             untranslated += 1;
                         }
@@ -1207,36 +1308,54 @@ pub(crate) async fn v1_units_translate(
                 }
             } else {
                 // Zero-config out-of-the-box fallback: use built-in free web MT channel
-                // (Bing -> Google -> MyMemory) with placeholder masking & gentle throttle
-                // whenever the user has not configured a custom LLM/MT engine yet.
+                // (Bing -> Google -> MyMemory) with placeholder masking & gentle throttle.
+                // For CJK targets, apply conservative multi-word proper-noun masking with
+                // automatic unmasked fallback; for inflected targets, post-check with Matcher
+                // and flag violations as `doubt = true`.
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                let extra_patterns = st_bg
-                    .settings
-                    .lock()
-                    .map(|s| s.protect_patterns.clone())
-                    .unwrap_or_default();
-                let base_patterns = st_bg
-                    .reg
-                    .get(&game_id)
-                    .map(|p| p.placeholders.as_slice())
-                    .unwrap_or(&[]);
-                let masker = Masker::with_extra(base_patterns, &extra_patterns);
+                let cjk_target = is_cjk_target_lang(&target_lang);
                 for (i, (idx, uid, u)) in pending.iter().enumerate() {
-                    let masked = masker.mask(&u.source, unilang_mt::MaskStyle::Brackets);
+                    let masked = masker.mask(&u.source, MaskStyle::Brackets);
                     let translated = rt.block_on(async {
                         if i > 0 {
                             tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+                        }
+                        if cjk_target {
+                            let (term_masked, slots) =
+                                mask_proper_noun_terms(&masked.text, &matcher);
+                            if !slots.is_empty() {
+                                if let Some(res) =
+                                    translate_free_with_chunking(&term_masked, &target_lang).await
+                                    && let Some(restored) = unmask_proper_noun_terms(&res, &slots)
+                                {
+                                    return Some(restored);
+                                }
+                                // Integrity check failed or request errored: fall back to plain source.
+                                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                            }
                         }
                         translate_free_with_chunking(&masked.text, &target_lang).await
                     });
                     if let Some(zh_masked) = translated {
                         let unmasked =
-                            Masker::unmask(&zh_masked, &masked, unilang_mt::MaskStyle::Brackets)
+                            Masker::unmask(&zh_masked, &masked, MaskStyle::Brackets)
                                 .unwrap_or(zh_masked);
-                        to_persist.push((*idx, *uid, u.key.clone(), u.source.clone(), unmasked));
+                        let doubt = if !cjk_target {
+                            !unilang_termbase::check(&matcher, &u.source, &unmasked).is_empty()
+                        } else {
+                            false
+                        };
+                        to_persist.push((
+                            *idx,
+                            *uid,
+                            u.key.clone(),
+                            u.source.clone(),
+                            unmasked,
+                            doubt,
+                        ));
                     } else {
                         untranslated += 1;
                     }
@@ -1251,7 +1370,7 @@ pub(crate) async fn v1_units_translate(
             let store = st_bg.db.lock().map_err(|_| {
                 ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into())
             })?;
-            for (idx, uid, key, source, zh) in to_persist {
+            for (idx, uid, key, source, zh, doubt) in to_persist {
                 let norm = normalize(&source);
                 let hash = norm_hash(&source);
                 let _ = store.put_translation(
@@ -1261,7 +1380,7 @@ pub(crate) async fn v1_units_translate(
                     Status {
                         state: UState::Translated,
                         locked: false,
-                        doubt: false,
+                        doubt,
                         has_text: true,
                     },
                     Some(Origin::Mt),
@@ -1301,6 +1420,7 @@ pub(crate) async fn v1_units_translate(
                 "total": out_units.len(),
                 "fromStore": from_store,
                 "fromTm": from_tm,
+                "fromGlossary": from_glossary,
                 "fromMt": from_mt,
                 "qaRetried": qa_retried,
                 "untranslated": untranslated,
@@ -1754,5 +1874,44 @@ mod tests {
             ]
         );
         assert_eq!(filter_batch_terms(&terms, &texts, 1).len(), 1);
+    }
+
+    #[test]
+    fn proper_noun_term_masking_roundtrip_and_corruption_fallback() {
+        let matcher = Matcher::new(vec![
+            Term::new("Holy Nation", "圣国"),
+            Term::new("Dust Bandit", "沙尘盗贼"),
+            Term::new("Light", "轻甲"),      // single-word: must NOT be masked
+            Term::new("HUD", "界面"),        // all-caps: must NOT be masked
+            Term::new("old sword", "旧剑"),  // lowercase: must NOT be masked
+        ]);
+        let src = "A Dust Bandit raided the Holy Nation with Light HUD and old sword.";
+        let (masked, slots) = mask_proper_noun_terms(src, &matcher);
+        assert_eq!(slots.len(), 2);
+        assert!(masked.contains("XUT0X"));
+        assert!(masked.contains("XUT1X"));
+        assert!(masked.contains("Light"));
+        assert!(masked.contains("HUD"));
+        assert!(masked.contains("old sword"));
+
+        // Clean roundtrip
+        let fake_mt = "一名 XUT0X 带着轻甲界面和旧剑袭击了 XUT1X。";
+        assert_eq!(
+            unmask_proper_noun_terms(fake_mt, &slots).as_deref(),
+            Some("一名 沙尘盗贼 带着轻甲界面和旧剑袭击了 圣国。")
+        );
+
+        // Corrupted / dropped token -> returns None so caller falls back to unmasked MT
+        assert!(unmask_proper_noun_terms("一名 XUT0X 袭击了圣地。", &slots).is_none());
+        assert!(unmask_proper_noun_terms("一名 XUT0X 袭击了 XUT1X 和 XUT9X。", &slots).is_none());
+
+        // CJK vs inflected language detection
+        assert!(is_cjk_target_lang("zh-Hans"));
+        assert!(is_cjk_target_lang("zh"));
+        assert!(is_cjk_target_lang("ja"));
+        assert!(is_cjk_target_lang("ko"));
+        assert!(!is_cjk_target_lang("de"));
+        assert!(!is_cjk_target_lang("es"));
+        assert!(!is_cjk_target_lang("ru"));
     }
 }

@@ -66,16 +66,60 @@ pub struct Hit {
     pub range: Range<usize>,
 }
 
-/// 原文里的术语命中器。最长优先、整词匹配，自动带上英文复数（-s / -es）。
+/// 原文里的术语命中器。最长优先、整词匹配，自动带上英文复数（-s / -es）；
+/// 同时维护 O(1) 整条精确索引供术语直出短路使用。
 pub struct Matcher {
     terms: Vec<Term>,
     ac: Option<AhoCorasick>,
     /// 模式下标 → 术语下标。
     owner: Vec<usize>,
+    /// 原样大小写精确索引（`source.trim()` → `terms` 下标）。
+    exact_map: HashMap<String, usize>,
+    /// 大小写不敏感精确索引（仅收录 `!case_sensitive` 术语）。
+    lower_map: HashMap<String, usize>,
 }
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+fn is_all_caps_acronym(s: &str) -> bool {
+    !s.contains(char::is_whitespace)
+        && s.chars().any(|c| c.is_ascii_uppercase())
+        && s.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// 判断条目是否允许走「整条术语精确直出」短路（供 `unilang-ops` 与 `v1_units_translate` 共用）。
+pub fn eligible_for_glossary_exact(
+    source: &str,
+    field_type: Option<&str>,
+    has_placeholders: bool,
+) -> bool {
+    if has_placeholders {
+        return false;
+    }
+    if let Some(ft) = field_type {
+        let lower = ft.to_ascii_lowercase();
+        if lower.contains("dialogue")
+            || lower.contains("description")
+            || lower.contains("lore")
+            || lower.contains("book")
+        {
+            return false;
+        }
+    }
+    let trimmed = source.trim();
+    if trimmed.chars().count() < 3 || trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+    if matches!(
+        trimmed.chars().last(),
+        Some('.' | '!' | '?' | '。' | '！' | '？')
+    ) {
+        return false;
+    }
+    true
 }
 
 impl Matcher {
@@ -83,8 +127,14 @@ impl Matcher {
         let terms: Vec<Term> = terms.into_iter().filter(Term::active).collect();
         let mut pats = Vec::new();
         let mut owner = Vec::new();
+        let mut exact_map = HashMap::with_capacity(terms.len());
+        let mut lower_map = HashMap::with_capacity(terms.len());
         for (i, t) in terms.iter().enumerate() {
             let s = t.source.trim();
+            exact_map.insert(s.to_owned(), i);
+            if !t.case_sensitive {
+                lower_map.insert(s.to_lowercase(), i);
+            }
             pats.push(s.to_owned());
             owner.push(i);
             if s.chars().last().is_some_and(|c| c.is_ascii_alphabetic()) {
@@ -101,7 +151,27 @@ impl Matcher {
                 .build(&pats)
                 .expect("术语模式构建失败")
         });
-        Matcher { terms, ac, owner }
+        Matcher {
+            terms,
+            ac,
+            owner,
+            exact_map,
+            lower_map,
+        }
+    }
+
+    /// O(1) 整条精确查找：原样大小写优先，再回退到大小写不敏感；
+    /// 尊重 `case_sensitive`，不做复数/冠词剥离，且跳过长度 < 3 或全大写缩写。
+    pub fn exact(&self, source: &str) -> Option<&Term> {
+        let trimmed = source.trim();
+        if trimmed.chars().count() < 3 || is_all_caps_acronym(trimmed) {
+            return None;
+        }
+        if let Some(&idx) = self.exact_map.get(trimmed) {
+            return Some(&self.terms[idx]);
+        }
+        let lower = trimmed.to_lowercase();
+        self.lower_map.get(&lower).map(|&idx| &self.terms[idx])
     }
 
     pub fn terms(&self) -> &[Term] {
@@ -310,5 +380,53 @@ mod tests {
         assert!(names.contains(&"Logistics Terminal"), "{names:?}");
         assert!(names.contains(&"Storage Bus"), "{names:?}");
         assert!(!names.contains(&"The"));
+    }
+
+    #[test]
+    fn exact_lookup_respects_case_plurals_and_acronyms() {
+        let mut cs = Term::new("Mark", "马克");
+        cs.case_sensitive = true;
+        let mt = m(vec![
+            Term::new("Katana", "武士刀"),
+            Term::new("Holy Nation", "圣国"),
+            Term::new("HUD", "界面"),
+            Term::new("HP", "生命值"),
+            cs,
+        ]);
+
+        // Exact case hit & case-insensitive fallback
+        assert_eq!(mt.exact("Katana").map(|t| t.target.as_str()), Some("武士刀"));
+        assert_eq!(mt.exact("katana").map(|t| t.target.as_str()), Some("武士刀"));
+        assert_eq!(
+            mt.exact("  Holy Nation  ").map(|t| t.target.as_str()),
+            Some("圣国")
+        );
+
+        // Respects case_sensitive
+        assert_eq!(mt.exact("Mark").map(|t| t.target.as_str()), Some("马克"));
+        assert!(mt.exact("mark").is_none());
+
+        // No plural or article stripping
+        assert!(mt.exact("Katanas").is_none());
+        assert!(mt.exact("The Holy Nation").is_none());
+
+        // Rejects short (<3 chars) and all-caps acronyms
+        assert!(mt.exact("HP").is_none());
+        assert!(mt.exact("HUD").is_none());
+        assert!(mt.exact("AI").is_none());
+    }
+
+    #[test]
+    fn glossary_exact_eligibility_filters_dialogue_punctuation_and_placeholders() {
+        assert!(eligible_for_glossary_exact("Katana", Some("weapon.name"), false));
+        assert!(eligible_for_glossary_exact("Holy Nation", None, false));
+        assert!(!eligible_for_glossary_exact("Katana", Some("dialogue.line"), false));
+        assert!(!eligible_for_glossary_exact("Katana", Some("item.description"), false));
+        assert!(!eligible_for_glossary_exact("Katana", Some("lore.entry"), false));
+        assert!(!eligible_for_glossary_exact("Katana", Some("book.page"), false));
+        assert!(!eligible_for_glossary_exact("OK", None, false));
+        assert!(!eligible_for_glossary_exact("Hello.", None, false));
+        assert!(!eligible_for_glossary_exact("Wait!", None, false));
+        assert!(!eligible_for_glossary_exact("/YOURNAME/", None, true));
     }
 }

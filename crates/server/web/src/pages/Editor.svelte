@@ -1698,7 +1698,7 @@
   };
   const HIST: Record<string, string> = {
     unit_added: '新增条目', source_changed: '原文变化', source_removed: '原文删除', source_restored: '原文恢复',
-    import: '导入译文', import_external: '采用其他包的译文', tm_fill: '翻译记忆填充', mt_fill: '机翻',
+    import: '导入译文', import_external: '采用其他包的译文', tm_fill: '翻译记忆填充', glossary_fill: '术语直出', mt_fill: '机翻',
     llm_fill: '大模型', human_edit: '人工修改', review: '校对通过', finalize: '定稿', mark_doubt: '标疑问', clear_doubt: '取消疑问',
   };
 </script>

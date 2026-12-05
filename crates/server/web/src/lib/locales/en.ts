@@ -73,6 +73,7 @@ export const en: Record<MessageKey, string> = {
   'origin.human': 'Human',
   'origin.import': 'Import',
   'origin.tm': 'TM',
+  'origin.glossary': 'Glossary',
   'origin.mt': 'MT',
   'origin.llm': 'LLM',
 
