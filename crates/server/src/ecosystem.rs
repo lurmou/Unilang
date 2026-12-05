@@ -27,7 +27,7 @@ use unilang_games::kenshi::{
     KenshiModInput, PATCH_FILENAME, analyze_load_order, build_override_records, is_kenshi_running,
     patch_path, write_kenshi_patch_mod,
 };
-use unilang_mt::{Batch, EnginesConfig, Masker, translate_with_retry};
+use unilang_mt::{Batch, EngineError, EnginesConfig, Masker, translate_with_retry};
 use unilang_store::{Store, TmNew};
 use unilang_tm::{norm_hash, normalize};
 
@@ -868,8 +868,6 @@ pub(crate) async fn v1_units_translate(
     }
     let st_bg = st.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
-        let store = Store::open(&st_bg.db_path)
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let game_id = req.game.trim().to_ascii_lowercase();
         let game_name = st_bg
             .reg
@@ -883,129 +881,149 @@ pub(crate) async fn v1_units_translate(
             req.mod_name.clone()
         };
 
-        store
-            .upsert_game(&game_id, &game_name)
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let vroot = format!("external://{}/{}", game_id, req.mod_key);
-        let mod_id = store
-            .upsert_mod(&game_id, &mod_name, &vroot)
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let res_id = store
-            .upsert_resource(
-                mod_id,
-                0,
-                "external",
-                &req.mod_key,
-                &req.mod_key,
-                "en",
-                &target_lang,
-            )
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        // Phase 1: briefly lock the single-writer DB connection to upsert units
+        // and resolve existing translations / exact TM hits, then release the
+        // lock BEFORE making any external HTTP engine requests (prevents
+        // SQLITE_BUSY under high concurrency from BEEP Plus).
+        let (mod_id, mut out_units, pending, from_store, from_tm) = {
+            let store = st_bg.db.lock().map_err(|_| {
+                ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into())
+            })?;
+            store
+                .upsert_game(&game_id, &game_name)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let vroot = format!("external://{}/{}", game_id, req.mod_key);
+            let mod_id = store
+                .upsert_mod(&game_id, &mod_name, &vroot)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let res_id = store
+                .upsert_resource(
+                    mod_id,
+                    0,
+                    "external",
+                    &req.mod_key,
+                    &req.mod_key,
+                    "en",
+                    &target_lang,
+                )
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-        let mut existing_units: HashMap<String, (i64, String, i64)> = store
-            .units(res_id)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|u| (u.key, (u.id, u.source_hash, u.seq)))
-            .collect();
-        let mut next_seq: i64 = existing_units
-            .values()
-            .map(|(_, _, s)| *s + 1)
-            .max()
-            .unwrap_or(0);
+            let mut existing_units: HashMap<String, (i64, String, i64)> = store
+                .units(res_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|u| (u.key, (u.id, u.source_hash, u.seq)))
+                .collect();
+            let mut next_seq: i64 = existing_units
+                .values()
+                .map(|(_, _, s)| *s + 1)
+                .max()
+                .unwrap_or(0);
 
-        let mut out_units: Vec<Value> = Vec::with_capacity(req.units.len());
-        let mut pending: Vec<(usize, i64, StreamUnitIn)> = Vec::new();
-        let mut from_store = 0usize;
-        let mut from_tm = 0usize;
+            let mut out_units: Vec<Value> = Vec::with_capacity(req.units.len());
+            let mut pending: Vec<(usize, i64, StreamUnitIn)> = Vec::new();
+            let mut from_store = 0usize;
+            let mut from_tm = 0usize;
+
+            for u in req.units {
+                let shash = norm_hash(&u.source);
+                let uid = if let Some(&(eid, ref old_h, old_seq)) = existing_units.get(&u.key) {
+                    if old_h != &shash {
+                        let _ = store.update_unit(eid, old_seq, &u.source, &shash, false);
+                    }
+                    eid
+                } else {
+                    let seq = next_seq;
+                    next_seq += 1;
+                    let nid = store
+                        .insert_unit(res_id, seq, &u.key, &u.source, &shash)
+                        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                    existing_units.insert(u.key.clone(), (nid, shash.clone(), seq));
+                    nid
+                };
+
+                if let Ok(Some(tr)) = store.translation(uid, &target_lang)
+                    && let Some(txt) = tr.text.filter(|t| !t.trim().is_empty())
+                {
+                    from_store += 1;
+                    out_units.push(json!({
+                        "key": u.key,
+                        "target": txt,
+                        "origin": tr.origin.unwrap_or_else(|| "store".into()),
+                        "state": tr.status.state.as_str(),
+                    }));
+                    continue;
+                }
+                if let Some(ext_tgt) = u
+                    .existing_target
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = store.put_translation(
+                        uid,
+                        &target_lang,
+                        Some(ext_tgt),
+                        Status {
+                            state: UState::Translated,
+                            locked: false,
+                            doubt: false,
+                            has_text: true,
+                        },
+                        Some(Origin::Import),
+                    );
+                    from_store += 1;
+                    out_units.push(json!({
+                        "key": u.key,
+                        "target": ext_tgt,
+                        "origin": "import",
+                        "state": "translated",
+                    }));
+                    continue;
+                }
+                if let Ok(hits) = store.tm_exact(&shash, "en", &target_lang, &game_id)
+                    && let Some(hit) = hits.first()
+                {
+                    let _ = store.put_translation(
+                        uid,
+                        &target_lang,
+                        Some(&hit.target),
+                        Status {
+                            state: UState::Translated,
+                            locked: false,
+                            doubt: false,
+                            has_text: true,
+                        },
+                        Some(Origin::Tm),
+                    );
+                    from_tm += 1;
+                    out_units.push(json!({
+                        "key": u.key,
+                        "target": hit.target,
+                        "origin": "tm",
+                        "state": "translated",
+                    }));
+                    continue;
+                }
+                let idx = out_units.len();
+                out_units.push(json!({
+                    "key": u.key,
+                    "target": Value::Null,
+                    "origin": Value::Null,
+                    "state": "untranslated",
+                }));
+                pending.push((idx, uid, u));
+            }
+            (mod_id, out_units, pending, from_store, from_tm)
+        };
+
         let mut from_mt = 0usize;
         let mut untranslated = 0usize;
+        let mut to_persist: Vec<(usize, i64, String, String, String)> = Vec::new();
+        let mut saw_rate_limit = false;
 
-        for u in req.units {
-            let shash = norm_hash(&u.source);
-            let uid = if let Some(&(eid, ref old_h, old_seq)) = existing_units.get(&u.key) {
-                if old_h != &shash {
-                    let _ = store.update_unit(eid, old_seq, &u.source, &shash, false);
-                }
-                eid
-            } else {
-                let seq = next_seq;
-                next_seq += 1;
-                let nid = store
-                    .insert_unit(res_id, seq, &u.key, &u.source, &shash)
-                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                existing_units.insert(u.key.clone(), (nid, shash.clone(), seq));
-                nid
-            };
-
-            if let Ok(Some(tr)) = store.translation(uid, &target_lang)
-                && let Some(txt) = tr.text.filter(|t| !t.trim().is_empty())
-            {
-                from_store += 1;
-                out_units.push(json!({
-                    "key": u.key,
-                    "target": txt,
-                    "origin": tr.origin.unwrap_or_else(|| "store".into()),
-                    "state": tr.status.state.as_str(),
-                }));
-                continue;
-            }
-            if let Some(ext_tgt) = u.existing_target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let _ = store.put_translation(
-                    uid,
-                    &target_lang,
-                    Some(ext_tgt),
-                    Status {
-                        state: UState::Translated,
-                        locked: false,
-                        doubt: false,
-                        has_text: true,
-                    },
-                    Some(Origin::Import),
-                );
-                from_store += 1;
-                out_units.push(json!({
-                    "key": u.key,
-                    "target": ext_tgt,
-                    "origin": "import",
-                    "state": "translated",
-                }));
-                continue;
-            }
-            if let Ok(hits) = store.tm_exact(&shash, "en", &target_lang, &game_id)
-                && let Some(hit) = hits.first()
-            {
-                let _ = store.put_translation(
-                    uid,
-                    &target_lang,
-                    Some(&hit.target),
-                    Status {
-                        state: UState::Translated,
-                        locked: false,
-                        doubt: false,
-                        has_text: true,
-                    },
-                    Some(Origin::Tm),
-                );
-                from_tm += 1;
-                out_units.push(json!({
-                    "key": u.key,
-                    "target": hit.target,
-                    "origin": "tm",
-                    "state": "translated",
-                }));
-                continue;
-            }
-            let idx = out_units.len();
-            out_units.push(json!({
-                "key": u.key,
-                "target": Value::Null,
-                "origin": Value::Null,
-                "state": "untranslated",
-            }));
-            pending.push((idx, uid, u));
-        }
-
+        // Phase 2: translate pending entries without holding the DB lock,
+        // honoring the engine's `max_batch()` (25 for LLM) to avoid 20+5 splits.
         if req.options.use_mt && !pending.is_empty() {
             let engines = build_enabled_engines(&st_bg.engines_path);
             if !engines.is_empty() {
@@ -1024,9 +1042,10 @@ pub(crate) async fn v1_units_translate(
                     .map(|p| p.placeholders.as_slice())
                     .unwrap_or(&[]);
                 let masker = Masker::with_extra(base_patterns, &extra_patterns);
+                let chunk_cap = engines.first().map(|e| e.max_batch()).unwrap_or(25).max(1);
 
                 let mut engine_idx = 0usize;
-                for chunk in pending.chunks(20) {
+                for chunk in pending.chunks(chunk_cap) {
                     let mut translated_batch: Option<Vec<String>> = None;
                     while engine_idx < engines.len() {
                         let eng = engines[engine_idx].as_ref();
@@ -1040,7 +1059,7 @@ pub(crate) async fn v1_units_translate(
                             source_lang: "en".into(),
                             target_lang: target_lang.clone(),
                         };
-                        match rt.block_on(translate_with_retry(eng, &batch, 3)) {
+                        match rt.block_on(translate_with_retry(eng, &batch, 2)) {
                             Ok(out) if out.len() == chunk.len() => {
                                 translated_batch = Some(
                                     out.into_iter()
@@ -1050,46 +1069,22 @@ pub(crate) async fn v1_units_translate(
                                 );
                                 break;
                             }
+                            Err(EngineError::RateLimited { .. }) => {
+                                saw_rate_limit = true;
+                                engine_idx += 1;
+                            }
                             _ => engine_idx += 1,
                         }
                     }
                     if let Some(outputs) = translated_batch {
                         for ((idx, uid, u), zh) in chunk.iter().zip(outputs) {
-                            let norm = normalize(&u.source);
-                            let hash = norm_hash(&u.source);
-                            let _ = store.put_translation(
-                                *uid,
-                                &target_lang,
-                                Some(&zh),
-                                Status {
-                                    state: UState::Translated,
-                                    locked: false,
-                                    doubt: false,
-                                    has_text: true,
-                                },
-                                Some(Origin::Mt),
-                            );
-                            let _ = store.tm_upsert(&TmNew {
-                                source_lang: "en",
-                                target_lang: &target_lang,
-                                source: &u.source,
-                                norm: &norm,
-                                norm_hash: &hash,
-                                target: &zh,
-                                game_id: &game_id,
-                                mod_name: Some(&mod_name),
-                                key: Some(&u.key),
-                                quality: "translated",
-                                origin: "units-stream",
-                            });
-                            out_units[*idx] = json!({
-                                "key": u.key,
-                                "target": zh,
-                                "origin": "mt",
-                                "state": "translated",
-                            });
-                            from_mt += 1;
+                            to_persist.push((*idx, *uid, u.key.clone(), u.source.clone(), zh));
                         }
+                    } else if saw_rate_limit {
+                        return Err(ApiError(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "翻译引擎触发限流（429），请稍后重试或降低并发".into(),
+                        ));
                     } else {
                         untranslated += chunk.len();
                     }
@@ -1099,6 +1094,49 @@ pub(crate) async fn v1_units_translate(
             }
         } else {
             untranslated = pending.len();
+        }
+
+        // Phase 3: briefly lock DB to persist all newly translated units + TM.
+        if !to_persist.is_empty() {
+            let store = st_bg.db.lock().map_err(|_| {
+                ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into())
+            })?;
+            for (idx, uid, key, source, zh) in to_persist {
+                let norm = normalize(&source);
+                let hash = norm_hash(&source);
+                let _ = store.put_translation(
+                    uid,
+                    &target_lang,
+                    Some(&zh),
+                    Status {
+                        state: UState::Translated,
+                        locked: false,
+                        doubt: false,
+                        has_text: true,
+                    },
+                    Some(Origin::Mt),
+                );
+                let _ = store.tm_upsert(&TmNew {
+                    source_lang: "en",
+                    target_lang: &target_lang,
+                    source: &source,
+                    norm: &norm,
+                    norm_hash: &hash,
+                    target: &zh,
+                    game_id: &game_id,
+                    mod_name: Some(&mod_name),
+                    key: Some(&key),
+                    quality: "translated",
+                    origin: "units-stream",
+                });
+                out_units[idx] = json!({
+                    "key": key,
+                    "target": zh,
+                    "origin": "mt",
+                    "state": "translated",
+                });
+                from_mt += 1;
+            }
         }
 
         st_bg.runner.notify_changed(Some(mod_id));
