@@ -27,7 +27,8 @@ use unilang_games::kenshi::{
     KenshiModInput, PATCH_FILENAME, analyze_load_order, build_override_records, is_kenshi_running,
     patch_path, write_kenshi_patch_mod,
 };
-use unilang_mt::{Batch, EngineError, EnginesConfig, Masker, translate_with_retry};
+use unilang_mt::llm::{Context as LlmContext, Item as LlmItem, OpenAiCompat};
+use unilang_mt::{Batch, Built, Engine, EngineError, EnginesConfig, Masker, translate_with_retry};
 use unilang_store::{Store, TmNew};
 use unilang_tm::{norm_hash, normalize};
 
@@ -832,6 +833,9 @@ pub struct StreamUnitIn {
     pub source: String,
     #[serde(default)]
     pub existing_target: Option<String>,
+    /// Optional concise semantic hint for the LLM (e.g. `"weapon.name"`, `"item.description"`).
+    #[serde(default)]
+    pub field_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -881,11 +885,11 @@ pub(crate) async fn v1_units_translate(
             req.mod_name.clone()
         };
 
-        // Phase 1: briefly lock the single-writer DB connection to upsert units
-        // and resolve existing translations / exact TM hits, then release the
-        // lock BEFORE making any external HTTP engine requests (prevents
-        // SQLITE_BUSY under high concurrency from BEEP Plus).
-        let (mod_id, mut out_units, pending, from_store, from_tm) = {
+        // Phase 1: briefly lock the single-writer DB connection to upsert units,
+        // load approved game/global glossary terms, and resolve existing
+        // translations / exact TM hits, then release the lock BEFORE making any
+        // external HTTP engine requests (prevents SQLITE_BUSY under concurrency).
+        let (mod_id, mut out_units, pending, from_store, from_tm, approved_terms) = {
             let store = st_bg.db.lock().map_err(|_| {
                 ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into())
             })?;
@@ -1014,18 +1018,40 @@ pub(crate) async fn v1_units_translate(
                 }));
                 pending.push((idx, uid, u));
             }
-            (mod_id, out_units, pending, from_store, from_tm)
+
+            let mut approved_terms: Vec<(String, String)> = Vec::new();
+            if !pending.is_empty() {
+                let game_scope = format!("game:{game_id}");
+                for scope in [game_scope.as_str(), "global"] {
+                    if let Ok(rows) = store.terms(scope, "en", &target_lang) {
+                        for r in rows {
+                            if r.term.approved
+                                && !r.term.source.trim().is_empty()
+                                && !r.term.target.trim().is_empty()
+                            {
+                                approved_terms.push((r.term.source, r.term.target));
+                            }
+                        }
+                    }
+                }
+            }
+
+            (mod_id, out_units, pending, from_store, from_tm, approved_terms)
         };
 
         let mut from_mt = 0usize;
         let mut untranslated = 0usize;
+        let mut qa_retried = 0usize;
         let mut to_persist: Vec<(usize, i64, String, String, String)> = Vec::new();
         let mut saw_rate_limit = false;
 
         // Phase 2: translate pending entries without holding the DB lock,
-        // honoring the engine's `max_batch()` (25 for LLM) to avoid 20+5 splits.
+        // honoring the engine's `max_batch()` (25 for LLM). For LLM engines,
+        // use `OpenAiCompat::refine_with_usage` with fieldType hints, batch-
+        // matched glossary terms, truncated-JSON salvage, and post-translation
+        // QA targeted retry.
         if req.options.use_mt && !pending.is_empty() {
-            let engines = build_enabled_engines(&st_bg.engines_path);
+            let engines = build_enabled_built_engines(&st_bg.engines_path);
             if !engines.is_empty() {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -1042,51 +1068,100 @@ pub(crate) async fn v1_units_translate(
                     .map(|p| p.placeholders.as_slice())
                     .unwrap_or(&[]);
                 let masker = Masker::with_extra(base_patterns, &extra_patterns);
-                let chunk_cap = engines.first().map(|e| e.max_batch()).unwrap_or(25).max(1);
+                let chunk_cap = engines
+                    .first()
+                    .map(|e| e.engine().max_batch())
+                    .unwrap_or(25)
+                    .max(1);
 
                 let mut engine_idx = 0usize;
                 for chunk in pending.chunks(chunk_cap) {
-                    let mut translated_batch: Option<Vec<String>> = None;
+                    let mut chunk_results: HashMap<usize, String> = HashMap::new();
                     while engine_idx < engines.len() {
-                        let eng = engines[engine_idx].as_ref();
-                        let style = eng.mask_style();
-                        let masked: Vec<_> = chunk
-                            .iter()
-                            .map(|(_, _, u)| masker.mask(&u.source, style))
-                            .collect();
-                        let batch = Batch {
-                            texts: masked.iter().map(|m| m.text.clone()).collect(),
-                            source_lang: "en".into(),
-                            target_lang: target_lang.clone(),
-                        };
-                        match rt.block_on(translate_with_retry(eng, &batch, 2)) {
-                            Ok(out) if out.len() == chunk.len() => {
-                                translated_batch = Some(
-                                    out.into_iter()
-                                        .zip(masked.iter())
-                                        .map(|(zh, m)| Masker::unmask(&zh, m, style).unwrap_or(zh))
-                                        .collect(),
-                                );
-                                break;
+                        match &engines[engine_idx] {
+                            Built::Llm(llm) => {
+                                let style = llm.mask_style();
+                                let masked: Vec<_> = chunk
+                                    .iter()
+                                    .map(|(_, _, u)| masker.mask(&u.source, style))
+                                    .collect();
+                                let src_refs: Vec<&str> =
+                                    chunk.iter().map(|(_, _, u)| u.source.as_str()).collect();
+                                let batch_terms =
+                                    filter_batch_terms(&approved_terms, &src_refs, 24);
+                                let ctx = LlmContext {
+                                    game: Some(game_name.clone()),
+                                    mod_name: Some(mod_name.clone()),
+                                    terms: batch_terms,
+                                    ..LlmContext::default()
+                                };
+                                match rt.block_on(refine_chunk_with_qa_and_salvage(
+                                    llm,
+                                    chunk,
+                                    &masked,
+                                    &target_lang,
+                                    &ctx,
+                                )) {
+                                    Ok((accepted, retried)) => {
+                                        qa_retried += retried;
+                                        for (local_i, zh_masked) in accepted {
+                                            let unmasked =
+                                                Masker::unmask(&zh_masked, &masked[local_i], style)
+                                                    .unwrap_or(zh_masked);
+                                            chunk_results.insert(local_i, unmasked);
+                                        }
+                                        break;
+                                    }
+                                    Err(EngineError::RateLimited { .. }) => {
+                                        saw_rate_limit = true;
+                                        engine_idx += 1;
+                                    }
+                                    Err(_) => engine_idx += 1,
+                                }
                             }
-                            Err(EngineError::RateLimited { .. }) => {
-                                saw_rate_limit = true;
-                                engine_idx += 1;
+                            Built::Mt(eng) => {
+                                let style = eng.mask_style();
+                                let masked: Vec<_> = chunk
+                                    .iter()
+                                    .map(|(_, _, u)| masker.mask(&u.source, style))
+                                    .collect();
+                                let batch = Batch {
+                                    texts: masked.iter().map(|m| m.text.clone()).collect(),
+                                    source_lang: "en".into(),
+                                    target_lang: target_lang.clone(),
+                                };
+                                match rt.block_on(translate_with_retry(eng.as_ref(), &batch, 2)) {
+                                    Ok(out) if out.len() == chunk.len() => {
+                                        for (local_i, (zh, m)) in
+                                            out.into_iter().zip(masked.iter()).enumerate()
+                                        {
+                                            let unmasked =
+                                                Masker::unmask(&zh, m, style).unwrap_or(zh);
+                                            chunk_results.insert(local_i, unmasked);
+                                        }
+                                        break;
+                                    }
+                                    Err(EngineError::RateLimited { .. }) => {
+                                        saw_rate_limit = true;
+                                        engine_idx += 1;
+                                    }
+                                    _ => engine_idx += 1,
+                                }
                             }
-                            _ => engine_idx += 1,
                         }
                     }
-                    if let Some(outputs) = translated_batch {
-                        for ((idx, uid, u), zh) in chunk.iter().zip(outputs) {
-                            to_persist.push((*idx, *uid, u.key.clone(), u.source.clone(), zh));
-                        }
-                    } else if saw_rate_limit {
+                    if chunk_results.is_empty() && saw_rate_limit {
                         return Err(ApiError(
                             StatusCode::TOO_MANY_REQUESTS,
                             "翻译引擎触发限流（429），请稍后重试或降低并发".into(),
                         ));
-                    } else {
-                        untranslated += chunk.len();
+                    }
+                    for (local_i, (idx, uid, u)) in chunk.iter().enumerate() {
+                        if let Some(zh) = chunk_results.remove(&local_i) {
+                            to_persist.push((*idx, *uid, u.key.clone(), u.source.clone(), zh));
+                        } else {
+                            untranslated += 1;
+                        }
                     }
                 }
             } else {
@@ -1152,6 +1227,7 @@ pub(crate) async fn v1_units_translate(
                 "fromStore": from_store,
                 "fromTm": from_tm,
                 "fromMt": from_mt,
+                "qaRetried": qa_retried,
                 "untranslated": untranslated,
             }
         }))
@@ -1162,7 +1238,7 @@ pub(crate) async fn v1_units_translate(
     Ok(Json(result))
 }
 
-fn build_enabled_engines(engines_path: &Path) -> Vec<std::rc::Rc<dyn unilang_mt::Engine>> {
+fn build_enabled_built_engines(engines_path: &Path) -> Vec<Built> {
     let Ok(text) = std::fs::read_to_string(engines_path) else {
         return Vec::new();
     };
@@ -1172,8 +1248,200 @@ fn build_enabled_engines(engines_path: &Path) -> Vec<std::rc::Rc<dyn unilang_mt:
     cfg.engines
         .iter()
         .filter(|e| e.enabled)
-        .filter_map(|e| e.build().ok().map(|b| b.engine()))
+        .filter_map(|e| e.build().ok())
         .collect()
+}
+
+fn build_enabled_engines(engines_path: &Path) -> Vec<std::rc::Rc<dyn unilang_mt::Engine>> {
+    build_enabled_built_engines(engines_path)
+        .into_iter()
+        .map(|b| b.engine())
+        .collect()
+}
+
+fn extract_mask_tokens(s: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('⟦') {
+        let after = &rest[start + '⟦'.len_utf8()..];
+        if let Some(end) = after.find('⟧') {
+            let inner = &after[..end];
+            if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()) {
+                tokens.push(&rest[start..start + '⟦'.len_utf8() + end + '⟧'.len_utf8()]);
+            }
+            rest = &after[end + '⟧'.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    tokens.sort_unstable();
+    tokens
+}
+
+fn has_cjk(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2A6DF
+        )
+    })
+}
+
+/// Zero-cost post-translation QA check inspired by GalTransl `problemAnalyze`.
+/// Returns `Some(reason)` when the output should be retried with feedback.
+fn qa_check_translation(
+    source_masked: &str,
+    target_masked: &str,
+    target_lang: &str,
+) -> Option<String> {
+    let tgt = target_masked.trim();
+    if tgt.is_empty() {
+        return Some("译文为空，请重新翻译".into());
+    }
+    if extract_mask_tokens(source_masked) != extract_mask_tokens(tgt) {
+        return Some("占位符 ⟦n⟧ 缺失或数量不一致，必须原样保留所有占位符".into());
+    }
+    let src_chars = source_masked.chars().count();
+    let tgt_chars = tgt.chars().count();
+    if tgt_chars > src_chars.saturating_mul(4).saturating_add(80) {
+        return Some("译文异常过长，疑似幻觉或复读，请简洁准确翻译".into());
+    }
+    if target_lang.starts_with("zh") && !has_cjk(tgt) {
+        let alpha_chars = source_masked
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .count();
+        let alpha_words = source_masked
+            .split_whitespace()
+            .filter(|w| w.chars().any(|c| c.is_ascii_alphabetic()))
+            .count();
+        if alpha_words >= 4 && alpha_chars >= 20 {
+            return Some("译文未翻译成中文（残留英文整句），请翻译为简体中文".into());
+        }
+    }
+    None
+}
+
+fn filter_batch_terms(
+    all_terms: &[(String, String)],
+    texts: &[&str],
+    max_terms: usize,
+) -> Vec<(String, String)> {
+    if all_terms.is_empty() || texts.is_empty() || max_terms == 0 {
+        return Vec::new();
+    }
+    let lowered: Vec<String> = texts.iter().map(|t| t.to_ascii_lowercase()).collect();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (src, tgt) in all_terms {
+        let key = src.to_ascii_lowercase();
+        if key.is_empty() || !seen.insert(key.clone()) {
+            continue;
+        }
+        if lowered.iter().any(|t| t.contains(&key)) {
+            out.push((src.clone(), tgt.clone()));
+            if out.len() >= max_terms {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Refine a chunk with `OpenAiCompat`, salvaging complete entries from partial
+/// or truncated JSON and running a targeted small-batch retry for missing or
+/// QA-flagged items with explicit `problem` feedback.
+async fn refine_chunk_with_qa_and_salvage(
+    llm: &OpenAiCompat,
+    chunk: &[(usize, i64, StreamUnitIn)],
+    masked: &[unilang_mt::Masked],
+    target_lang: &str,
+    ctx: &LlmContext,
+) -> Result<(HashMap<usize, String>, usize), EngineError> {
+    let items: Vec<LlmItem> = chunk
+        .iter()
+        .enumerate()
+        .map(|(i, (_, _, u))| {
+            let hint = u
+                .field_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&u.key);
+            LlmItem {
+                id: i.to_string(),
+                source: masked[i].text.clone(),
+                key: Some(hint.to_string()),
+                ..LlmItem::default()
+            }
+        })
+        .collect();
+
+    let (first_map, _) = llm
+        .refine_with_usage(&items, "en", target_lang, ctx)
+        .await?;
+
+    let mut accepted: HashMap<usize, String> = HashMap::new();
+    let mut safe_fallback: HashMap<usize, String> = HashMap::new();
+    let mut retry_queue: Vec<(usize, LlmItem)> = Vec::new();
+
+    for (i, item) in items.iter().enumerate() {
+        let id_str = i.to_string();
+        if let Some(zh) = first_map.get(&id_str) {
+            if let Some(problem) = qa_check_translation(&masked[i].text, zh, target_lang) {
+                if extract_mask_tokens(&masked[i].text) == extract_mask_tokens(zh)
+                    && !zh.trim().is_empty()
+                {
+                    safe_fallback.insert(i, zh.clone());
+                }
+                let mut retry_item = item.clone();
+                retry_item.problem = Some(problem);
+                retry_queue.push((i, retry_item));
+            } else {
+                accepted.insert(i, zh.clone());
+            }
+        } else {
+            let mut retry_item = item.clone();
+            retry_item.problem = Some("上一轮响应中遗漏了该条，请补充翻译".into());
+            retry_queue.push((i, retry_item));
+        }
+    }
+
+    let retried_count = retry_queue.len();
+    if !retry_queue.is_empty() {
+        for sub in retry_queue.chunks(8) {
+            let sub_items: Vec<LlmItem> = sub.iter().map(|(_, it)| it.clone()).collect();
+            match llm
+                .refine_with_usage(&sub_items, "en", target_lang, ctx)
+                .await
+            {
+                Ok((rmap, _)) => {
+                    for (orig_i, _) in sub {
+                        if let Some(zh) = rmap.get(&orig_i.to_string()) {
+                            let ok_placeholders = extract_mask_tokens(&masked[*orig_i].text)
+                                == extract_mask_tokens(zh);
+                            if !zh.trim().is_empty() && ok_placeholders {
+                                accepted.insert(*orig_i, zh.clone());
+                            }
+                        }
+                    }
+                }
+                Err(EngineError::RateLimited { retry_after }) => {
+                    if accepted.is_empty() {
+                        return Err(EngineError::RateLimited { retry_after });
+                    }
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+        // Keep placeholder-safe fallback for any item whose retry still failed.
+        for (orig_i, fb) in safe_fallback {
+            accepted.entry(orig_i).or_insert(fb);
+        }
+    }
+
+    Ok((accepted, retried_count))
 }
 
 pub(crate) async fn v1_job_get(
@@ -1224,4 +1492,54 @@ pub(crate) async fn v1_job_events(
         });
 
     Ok(Sse::new(first.chain(updates)).keep_alive(KeepAlive::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qa_catches_dropped_placeholders_untranslated_sentences_and_runaway_output() {
+        assert!(qa_check_translation("Hit ⟦0⟧ for ⟦1⟧ damage", "造成伤害", "zh-Hans").is_some());
+        assert!(
+            qa_check_translation(
+                "Hit ⟦0⟧ for ⟦1⟧ damage",
+                "对 ⟦0⟧ 造成 ⟦1⟧ 点伤害",
+                "zh-Hans"
+            )
+            .is_none()
+        );
+        assert!(
+            qa_check_translation(
+                "A rusty old blade forged in the desert sands.",
+                "A rusty old blade forged in the desert sands.",
+                "zh-Hans"
+            )
+            .is_some()
+        );
+        // Short proper noun / code is allowed without CJK.
+        assert!(qa_check_translation("MK-II", "MK-II", "zh-Hans").is_none());
+        // Runaway hallucination length is flagged.
+        let runaway = "重复".repeat(120);
+        assert!(qa_check_translation("Short blade", &runaway, "zh-Hans").is_some());
+    }
+
+    #[test]
+    fn filter_batch_terms_matches_case_insensitively_and_caps_results() {
+        let terms = vec![
+            ("Holy Nation".into(), "圣国".into()),
+            ("Shek Kingdom".into(), "沙克王国".into()),
+            ("Catun".into(), "卡顿".into()),
+        ];
+        let texts = ["A guard from the holy nation", "forged in CATUN"];
+        let matched = filter_batch_terms(&terms, &texts, 24);
+        assert_eq!(
+            matched,
+            vec![
+                ("Holy Nation".into(), "圣国".into()),
+                ("Catun".into(), "卡顿".into())
+            ]
+        );
+        assert_eq!(filter_batch_terms(&terms, &texts, 1).len(), 1);
+    }
 }
