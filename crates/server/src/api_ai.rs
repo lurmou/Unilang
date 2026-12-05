@@ -197,8 +197,11 @@ pub(crate) async fn unit_prompt(
             &ctx,
             picked.as_ref().and_then(|e| e.system_prompt.as_deref()),
         );
-        let user = serde_json::to_string_pretty(&json!({ "items": [item] }))
-            .unwrap_or_else(|_| "{}".into());
+        let user = serde_json::to_string_pretty(&unilang_mt::llm::OpenAiCompat::build_user_payload(
+            &[item],
+            &ctx,
+        ))
+        .unwrap_or_else(|_| "{}".into());
         let est_tokens = estimate_tokens(&sys) + estimate_tokens(&user);
         Ok(json!({
             "engine_id": picked.as_ref().map(|e| e.id.as_str()),

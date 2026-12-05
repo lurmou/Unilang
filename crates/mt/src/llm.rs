@@ -811,6 +811,10 @@ impl OpenAiCompat {
     }
 
     /// 生成完整系统提示词（供真实请求与界面 Prompt 预览共用）。
+    ///
+    /// 仅包含跨批次稳定的静态部分（规则、自定义风格、游戏名与官方背景），
+    /// 让 OpenAI / DeepSeek / Gemini 等网关的前缀缓存（Prompt Caching）跨批次 100% 命中；
+    /// 随批次变化的 `mod_name`、`mod_brief`、`terms`、`examples` 放在 `build_user_payload`。
     pub fn default_system_prompt(
         source_lang: &str,
         target_lang: &str,
@@ -821,7 +825,7 @@ impl OpenAiCompat {
             "你是资深游戏本地化译者，把游戏 mod 文本从{}译成{}。\n\
              规则：\n\
              1. 形如 ⟦0⟧ 的记号是代码占位符，必须原样保留，个数一致，可按目标语言语序调整位置。\n\
-             2. 术语表里的词必须使用给定译法。\n\
+             2. 若 user JSON 中提供 terms（术语表），其中的词必须使用给定译法；若有 examples（已有译文参考），保持风格一致。\n\
              3. 有 candidates 时它们是机器译文，请修正错误、统一术语、让表达自然；没有时直接翻译。\n\
              4. 有 problem 时说明上一次的译文没通过检查，必须修正这个问题。\n\
              5. 界面短语简洁；物品名、技能名用名词短语，不加句号；保留原文的换行与首尾空格。\n\
@@ -839,25 +843,26 @@ impl OpenAiCompat {
         if let Some(gb) = ctx.game_brief.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             p.push_str(&format!("\n游戏官方背景：{gb}"));
         }
-        if let Some(m) = &ctx.mod_name {
-            p.push_str(&format!("\nmod：{m}"));
+        p
+    }
+
+    /// 构造 user JSON 载荷：携带每批动态上下文（mod 名、本批命中术语、相似译例）与待译条目。
+    pub fn build_user_payload(items: &[Item], ctx: &Context) -> Value {
+        let mut obj = serde_json::Map::new();
+        if let Some(m) = ctx.mod_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("mod".into(), json!(m));
         }
         if let Some(brief) = ctx.mod_brief.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            p.push_str(&format!("\nmod 背景与风格说明：{brief}"));
+            obj.insert("mod_brief".into(), json!(brief));
         }
         if !ctx.terms.is_empty() {
-            p.push_str("\n术语表：");
-            for (s, t) in &ctx.terms {
-                p.push_str(&format!("\n- {s} → {t}"));
-            }
+            obj.insert("terms".into(), json!(ctx.terms));
         }
         if !ctx.examples.is_empty() {
-            p.push_str("\n已有译文参考（保持风格一致）：");
-            for (s, t) in &ctx.examples {
-                p.push_str(&format!("\n- {s} → {t}"));
-            }
+            obj.insert("examples".into(), json!(ctx.examples));
         }
-        p
+        obj.insert("items".into(), json!(items));
+        Value::Object(obj)
     }
 
     /// 构造本次请求的 `(system_prompt, user_message)`，供调用和界面预览共用。
@@ -874,7 +879,8 @@ impl OpenAiCompat {
             ctx,
             self.custom_prompt.as_deref(),
         );
-        let user = serde_json::to_string(&json!({ "items": items })).expect("序列化不会失败");
+        let user = serde_json::to_string(&Self::build_user_payload(items, ctx))
+            .expect("序列化不会失败");
         (sys, user)
     }
 
@@ -1552,13 +1558,12 @@ mod tests {
             .and(|r: &Request| {
                 let v: Value = serde_json::from_slice(&r.body).unwrap();
                 let sys = v["messages"][0]["content"].as_str().unwrap();
+                let user = v["messages"][1]["content"].as_str().unwrap();
                 v["response_format"]["type"] == "json_object"
-                    && sys.contains("Storage Bus → 存储总线")
+                    && !sys.contains("Storage Bus")
                     && sys.contains("简体中文")
-                    && v["messages"][1]["content"]
-                        .as_str()
-                        .unwrap()
-                        .contains("\"candidates\":[\"存储巴士 ⟦0⟧\"]")
+                    && user.contains("\"terms\":[[\"Storage Bus\",\"存储总线\"]]")
+                    && user.contains("\"candidates\":[\"存储巴士 ⟦0⟧\"]")
             })
             .respond_with(reply(
                 "```json\n{\"translations\":[{\"id\":\"a\",\"text\":\"存储总线 ⟦0⟧\"}]}\n```",

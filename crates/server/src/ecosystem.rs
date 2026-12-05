@@ -30,6 +30,7 @@ use unilang_games::kenshi::{
 use unilang_mt::llm::{Context as LlmContext, Item as LlmItem, OpenAiCompat};
 use unilang_mt::{Batch, Built, Engine, EngineError, EnginesConfig, Masker, translate_with_retry};
 use unilang_store::{Store, TmNew};
+use unilang_termbase::Term;
 use unilang_tm::{norm_hash, normalize};
 
 use crate::api::{ApiError, R, S};
@@ -836,6 +837,9 @@ pub struct StreamUnitIn {
     /// Optional concise semantic hint for the LLM (e.g. `"weapon.name"`, `"item.description"`).
     #[serde(default)]
     pub field_type: Option<String>,
+    /// Optional read-only sibling snippets from the same game entity (e.g. item name/description).
+    #[serde(default)]
+    pub related: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1372,6 +1376,7 @@ async fn refine_chunk_with_qa_and_salvage(
                 id: i.to_string(),
                 source: masked[i].text.clone(),
                 key: Some(hint.to_string()),
+                related: u.related.clone(),
                 ..LlmItem::default()
             }
         })
@@ -1442,6 +1447,74 @@ async fn refine_chunk_with_qa_and_salvage(
     }
 
     Ok((accepted, retried_count))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TermsImportItem {
+    pub source: String,
+    pub target: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TermsImportReq {
+    pub game: String,
+    #[serde(default = "default_target_lang")]
+    pub target_lang: String,
+    #[serde(default)]
+    pub terms: Vec<TermsImportItem>,
+}
+
+/// `POST /api/v1/terms/import`: idempotently seed approved reference terms
+/// (e.g. from official game localization files) without overwriting user edits.
+pub(crate) async fn v1_terms_import(
+    State(st): S,
+    Json(req): Json<TermsImportReq>,
+) -> R<Value> {
+    if req.game.trim().is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "缺少 game 参数".into()));
+    }
+    let st_bg = st.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let game_id = req.game.trim().to_ascii_lowercase();
+        let target_lang = unilang_core::lang::canonical(&req.target_lang);
+        let scope = format!("game:{game_id}");
+        let store = st_bg.db.lock().map_err(|_| {
+            ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into())
+        })?;
+        let mut inserted = 0usize;
+        let mut skipped = 0usize;
+        for item in req.terms {
+            let src = item.source.trim();
+            let tgt = item.target.trim();
+            if src.is_empty() || tgt.is_empty() {
+                skipped += 1;
+                continue;
+            }
+            let mut term = Term::new(src, tgt);
+            term.note = item.note.filter(|n| !n.trim().is_empty());
+            match store.term_insert_if_absent(&scope, "en", &target_lang, &term) {
+                Ok(true) => inserted += 1,
+                Ok(false) => skipped += 1,
+                Err(_) => skipped += 1,
+            }
+        }
+        let total = store.term_count(&scope).unwrap_or(0);
+        Ok(json!({
+            "game": game_id,
+            "scope": scope,
+            "targetLang": target_lang,
+            "inserted": inserted,
+            "skipped": skipped,
+            "total": total,
+        }))
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(result))
 }
 
 pub(crate) async fn v1_job_get(
