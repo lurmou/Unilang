@@ -26,7 +26,7 @@ use unilang_games::kenshi::{
     KenshiModInput, PATCH_FILENAME, analyze_load_order, build_override_records, is_kenshi_running,
     patch_path, write_kenshi_patch_mod,
 };
-use unilang_mt::{Batch, EnginesConfig, translate_with_retry};
+use unilang_mt::{Batch, EnginesConfig, Masker, translate_with_retry};
 use unilang_store::{Store, TmNew};
 use unilang_tm::{norm_hash, normalize};
 
@@ -555,6 +555,21 @@ fn run_kenshi_sync_job(
                 }
             };
 
+            let extra_patterns = st
+                .settings
+                .lock()
+                .map(|s| s.protect_patterns.clone())
+                .unwrap_or_default();
+            // Single source of truth: pull built-in placeholders from the game's
+            // Profile in `Registry` (`profiles/<game>.toml`) so every new game
+            // automatically inherits placeholder protection without per-game patches.
+            let base_patterns = st
+                .reg
+                .get(&req.game)
+                .map(|p| p.placeholders.as_slice())
+                .unwrap_or(&[]);
+            let masker = Masker::with_extra(base_patterns, &extra_patterns);
+
             let mut engine_idx = 0usize;
             for chunk in pending_mt.chunks(20) {
                 if cancel.load(Ordering::Relaxed) {
@@ -576,19 +591,26 @@ fn run_kenshi_sync_job(
                     );
                 });
 
-                let batch = Batch {
-                    texts: chunk.iter().map(|e| e.text.clone()).collect(),
-                    source_lang: "en".into(),
-                    target_lang: "zh-Hans".into(),
-                };
-
                 let mut translated_batch: Option<Vec<String>> = None;
                 let mut last_err: Option<String> = None;
                 while engine_idx < engines.len() {
                     let eng = engines[engine_idx].as_ref();
+                    let style = eng.mask_style();
+                    let masked_items: Vec<_> =
+                        chunk.iter().map(|e| masker.mask(&e.text, style)).collect();
+                    let batch = Batch {
+                        texts: masked_items.iter().map(|m| m.text.clone()).collect(),
+                        source_lang: "en".into(),
+                        target_lang: "zh-Hans".into(),
+                    };
                     match rt.block_on(translate_with_retry(eng, &batch, 3)) {
                         Ok(out) if out.len() == chunk.len() => {
-                            translated_batch = Some(out);
+                            let restored: Vec<String> = out
+                                .into_iter()
+                                .zip(masked_items.iter())
+                                .map(|(zh, m)| Masker::unmask(&zh, m, style).unwrap_or(zh))
+                                .collect();
+                            translated_batch = Some(restored);
                             break;
                         }
                         Ok(_) => {

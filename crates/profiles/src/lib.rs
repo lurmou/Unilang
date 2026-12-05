@@ -42,8 +42,10 @@ struct RawProfile {
     name: String,
     steam_appid: Option<u32>,
     #[serde(default)]
+    binary_adapter: Option<String>,
+    #[serde(default)]
     skip_dirs: Vec<String>,
-    #[serde(rename = "resource")]
+    #[serde(default, rename = "resource")]
     resources: Vec<RawRule>,
     #[serde(default)]
     placeholders: RawPlaceholders,
@@ -85,6 +87,8 @@ pub struct Profile {
     pub id: String,
     pub name: String,
     pub steam_appid: Option<u32>,
+    /// 二进制格式适配器标识（如 `"kenshi"`）；为空表示基于文本文件 `rules` 发现。
+    pub binary_adapter: Option<String>,
     pub rules: Vec<Rule>,
     /// 占位符 / 标签正则：译文中必须与原文一一对应。
     pub placeholders: Vec<Regex>,
@@ -149,7 +153,7 @@ impl Profile {
             msg,
         };
         let raw: RawProfile = toml::from_str(text).map_err(|e| invalid(e.to_string()))?;
-        if raw.resources.is_empty() {
+        if raw.resources.is_empty() && raw.binary_adapter.is_none() {
             return Err(invalid("至少需要一个 [[resource]]".into()));
         }
         let mut rules = Vec::new();
@@ -188,6 +192,7 @@ impl Profile {
             id: raw.id,
             name: raw.name,
             steam_appid: raw.steam_appid,
+            binary_adapter: raw.binary_adapter,
             rules,
             placeholders,
             skip_dirs,
@@ -284,6 +289,10 @@ const BUILTIN: &[(&str, &str)] = &[
         include_str!("../../../profiles/barotrauma.toml"),
     ),
     (
+        "kenshi.toml",
+        include_str!("../../../profiles/kenshi.toml"),
+    ),
+    (
         "minecraft.toml",
         include_str!("../../../profiles/minecraft.toml"),
     ),
@@ -354,7 +363,10 @@ mod tests {
     fn builtin_profiles_load() {
         let r = Registry::builtin().unwrap();
         let ids: Vec<_> = r.all().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, vec!["app-json", "barotrauma", "minecraft"]);
+        assert_eq!(ids, vec!["app-json", "barotrauma", "kenshi", "minecraft"]);
+        let kenshi = r.get("kenshi").unwrap();
+        assert_eq!(kenshi.binary_adapter.as_deref(), Some("kenshi"));
+        assert!(!kenshi.placeholders.is_empty());
     }
 
     #[test]

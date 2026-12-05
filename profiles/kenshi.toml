@@ -1,0 +1,9 @@
+# Kenshi：二进制 .mod 文本提取与增量覆盖补丁（由 unilang-games::kenshi 适配器处理）。
+id = "kenshi"
+name = "Kenshi"
+steam_appid = 233860
+binary_adapter = "kenshi"
+
+[placeholders]
+# Kenshi 对话变量（/YOURNAME/、/FACTION/、/MYRACE/ 等）、转义换行与花括号占位符
+patterns = ['/[A-Z0-9_]+/', '\\[nrt]', '\{[^{}\r\n]+\}']

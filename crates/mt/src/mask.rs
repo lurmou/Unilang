@@ -104,6 +104,19 @@ impl Masker {
         Masker { patterns }
     }
 
+    /// 基于游戏 Profile 内置占位符正则，叠加用户自定义的额外保护正则（忽略无效正则）。
+    pub fn with_extra(base: &[Regex], extra: &[String]) -> Masker {
+        let mut patterns = base.to_vec();
+        for raw in extra {
+            if !raw.trim().is_empty()
+                && let Ok(re) = Regex::new(raw.trim())
+            {
+                patterns.push(re);
+            }
+        }
+        Masker { patterns }
+    }
+
     /// 找出全部受保护片段（多个正则命中重叠时取先出现、再取更长的）。
     fn protected(&self, text: &str) -> Vec<(usize, usize)> {
         let mut hits: Vec<(usize, usize)> = self
@@ -295,5 +308,18 @@ mod tests {
             html_unescape("a & b &foo; &#x4e2d;&#25991;"),
             "a & b &foo; 中文"
         );
+    }
+
+    #[test]
+    fn with_extra_merges_profile_and_custom_patterns() {
+        let base = vec![Regex::new(r"/[A-Z0-9_]+/").unwrap()];
+        let masker = Masker::with_extra(&base, &["@[a-z]+@".into(), "[invalid".into()]);
+        let src = "Hey /YOURNAME/, welcome to @city@!";
+        let masked = masker.mask(src, MaskStyle::Brackets);
+        assert_eq!(masked.spans, vec!["/YOURNAME/", "@city@"]);
+        let fake_zh = masked.text.replace("Hey", "喂").replace("welcome to", "欢迎来到");
+        let restored = Masker::unmask(&fake_zh, &masked, MaskStyle::Brackets).unwrap();
+        assert!(restored.contains("/YOURNAME/"));
+        assert!(restored.contains("@city@"));
     }
 }
