@@ -713,23 +713,6 @@
         </span>
       </div>
     </div>
-
-    {#if !form && !picking}
-      <div class="quick-strip">
-        <div class="quick-strip-head">
-          <span class="muted small">{tr('快速添加更多免费 / 本地引擎', 'Quick-add free or local engines')}</span>
-          <button type="button" class="link small" onclick={() => { form = null; picking = true; }}>{tr('查看全部 →', 'View all →')}</button>
-        </div>
-        <div class="quick-chips">
-          {#each LLM_PRESETS.slice(0, 5) as p (p.id)}
-            <button type="button" class="quick-chip" onclick={() => startNew(p)}>
-              <span>{p.name}</span>
-              <span class="pill tag {p.tagCls}">{p.tag}</span>
-            </button>
-          {/each}
-        </div>
-      </div>
-    {/if}
   {/if}
 </div>
 
@@ -1283,9 +1266,4 @@
   .dim { color: var(--muted); opacity: .7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
   .builtin-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--ok) 45%, var(--border)); border-radius: 10px; background: color-mix(in srgb, var(--ok) 8%, var(--panel)); margin-bottom: 14px; }
   .builtin-eng { cursor: default; border-style: dashed; opacity: .92; }
-  .quick-strip { margin-top: 16px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); display: flex; flex-direction: column; gap: 10px; }
-  .quick-strip-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .quick-chips { display: flex; flex-wrap: wrap; gap: 8px; }
-  .quick-chip { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel2); color: var(--text); font-size: 12px; cursor: pointer; }
-  .quick-chip:hover { border-color: var(--accent); background: var(--accent-bg); }
 </style>
