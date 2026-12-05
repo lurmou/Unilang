@@ -36,6 +36,7 @@ async fn start() -> T {
         profiles: None,
         scheduler: false,
         password: None,
+        idle_exit_min: None,
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move { serve(cfg, Some(tx)).await.unwrap() });
@@ -686,6 +687,7 @@ async fn auth_per_ip_ratelimit_and_per_device_sessions() {
         profiles: None,
         scheduler: false,
         password: Some(hash),
+        idle_exit_min: None,
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move { serve(cfg, Some(tx)).await.unwrap() });
@@ -730,8 +732,7 @@ async fn auth_per_ip_ratelimit_and_per_device_sessions() {
                 .await
                 .unwrap();
             assert_eq!(r.status().as_u16(), 200);
-            let set_cookie = r
-                .headers()
+            r.headers()
                 .get("set-cookie")
                 .unwrap()
                 .to_str()
@@ -739,8 +740,7 @@ async fn auth_per_ip_ratelimit_and_per_device_sessions() {
                 .split(';')
                 .next()
                 .unwrap()
-                .to_owned();
-            set_cookie
+                .to_owned()
         }
     };
     let c1 = login_dev("203.0.113.1").await;
@@ -792,6 +792,7 @@ async fn local_client_bidirectional_cloud_sync() {
         profiles: None,
         scheduler: false,
         password: Some("sync-secret".into()),
+        idle_exit_min: None,
     };
     let (rtx, rrx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move { serve(rcfg, Some(rtx)).await.unwrap() });
@@ -896,4 +897,66 @@ async fn local_client_bidirectional_cloud_sync() {
     assert_eq!(code, 200);
     let (_, st2) = local.get("/api/sync/status").await;
     assert_eq!(st2["logged_in"], false);
+}
+
+#[tokio::test]
+async fn units_translate_v1_ssot_preserves_human_edits() {
+    let t = start().await;
+
+    // 1) 外部管理器通过条目流模式提交 2 条 Kenshi 条目（含 1 条自带译文）
+    let (code, res) = t
+        .send(
+            reqwest::Method::POST,
+            "/api/v1/units/translate",
+            json!({
+                "game": "kenshi",
+                "modKey": "DemoMod.mod",
+                "modName": "Demo Mod",
+                "targetLang": "zh-CN",
+                "units": [
+                    { "key": "ITEM:1:name", "source": "Iron Katana", "existingTarget": "铁太刀" },
+                    { "key": "ITEM:2:desc", "source": "Forged by /FACTION/" }
+                ],
+                "options": { "useMt": false }
+            }),
+        )
+        .await;
+    assert_eq!(code, 200, "{res}");
+    let mod_id = res["modId"].as_i64().unwrap();
+    assert_eq!(res["units"][0]["target"], "铁太刀");
+    assert_eq!(res["stats"]["fromStore"], 1);
+    assert_eq!(res["stats"]["untranslated"], 1);
+
+    // 2) 用户在 Unilang 主编辑器里人工精修了第 1 条
+    let (_, units) = t.get(&format!("/api/mods/{mod_id}/units?limit=10")).await;
+    let uid = units["items"][0]["id"].as_i64().unwrap();
+    let (code, _) = t
+        .send(
+            reqwest::Method::PUT,
+            &format!("/api/units/{uid}"),
+            json!({ "text": "精工铁太刀" }),
+        )
+        .await;
+    assert_eq!(code, 200);
+
+    // 3) 外部管理器再次调用条目流同步，必须返回 Unilang 主库里的人工精修定稿（SSOT）
+    let (code, res2) = t
+        .send(
+            reqwest::Method::POST,
+            "/api/v1/units/translate",
+            json!({
+                "game": "kenshi",
+                "modKey": "DemoMod.mod",
+                "modName": "Demo Mod",
+                "targetLang": "zh-CN",
+                "units": [
+                    { "key": "ITEM:1:name", "source": "Iron Katana", "existingTarget": "铁太刀" }
+                ],
+                "options": { "useMt": false }
+            }),
+        )
+        .await;
+    assert_eq!(code, 200, "{res2}");
+    assert_eq!(res2["units"][0]["target"], "精工铁太刀");
+    assert_eq!(res2["stats"]["fromStore"], 1);
 }

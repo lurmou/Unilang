@@ -243,6 +243,12 @@ impl Jobs {
                 && std::mem::discriminant(&j.kind) == std::mem::discriminant(kind)
         })
     }
+
+    pub fn has_active(&self) -> bool {
+        self.list
+            .iter()
+            .any(|j| matches!(j.state, JobState::Queued | JobState::Running))
+    }
 }
 
 /// 推给界面的事件（SSE 的 data）。

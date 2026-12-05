@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
+use unilang_core::{Origin, State as UState, Status};
 use unilang_games::kenshi::{
     KenshiModInput, PATCH_FILENAME, analyze_load_order, build_override_records, is_kenshi_running,
     patch_path, write_kenshi_patch_mod,
@@ -128,7 +129,7 @@ fn detect_launch_binaries() -> (Option<HeadlessLaunch>, Option<String>) {
 
     let headless = cli_path.map(|p| HeadlessLaunch {
         exe: p.to_string_lossy().into_owned(),
-        args: vec!["serve".into()],
+        args: vec!["serve".into(), "--idle-exit-min".into(), "15".into()],
     });
     let ui = ui_path.map(|p| p.to_string_lossy().into_owned());
     (headless, ui)
@@ -145,7 +146,7 @@ pub fn register_app_card(data_dir: &Path) {
         id: "unilang".into(),
         name: "Unilang".into(),
         version: env!("CARGO_PKG_VERSION").into(),
-        capabilities: vec!["mod.translate.v1".into()],
+        capabilities: vec!["mod.translate.v1".into(), "units.translate.v1".into()],
         games: vec!["kenshi".into(), "barotrauma".into(), "minecraft".into()],
         runtime_file: info_path(data_dir).to_string_lossy().into_owned(),
         headless_launch,
@@ -283,6 +284,13 @@ impl EcoJobs {
         }
         entry.cancel.store(true, Ordering::Relaxed);
         Some(true)
+    }
+
+    pub(crate) fn has_active(&self) -> bool {
+        self.jobs
+            .lock()
+            .map(|g| g.values().any(|e| !e.snapshot.is_terminal()))
+            .unwrap_or(false)
     }
 
     fn update(&self, job_id: &str, mutator: impl FnOnce(&mut TranslateJobSnapshot)) {
@@ -505,18 +513,105 @@ fn run_kenshi_sync_job(
         }
     };
 
-    // Pass 1: resolve exact TM hits immediately (zero API cost).
+    // Pass 0 (SSOT): register Kenshi mods & units into Unilang's main SQLite store
+    // so users can proofread in Unilang Desktop / Mobile PWA, and human edits always win.
+    let mod_meta: HashMap<String, (String, String)> = req
+        .mods
+        .iter()
+        .map(|m| (m.id.clone(), (m.name.clone(), m.path.clone())))
+        .collect();
+    let _ = store.upsert_game("kenshi", "Kenshi");
+    type UnitIndex = HashMap<String, (i64, String)>;
+    let mut mod_res_cache: HashMap<String, (i64, UnitIndex)> = HashMap::new();
+    let mut entry_unit_ids: HashMap<String, i64> = HashMap::new();
+
+    // Pass 1: resolve existing main-store translations (human edits > reviewed > translated) then exact TM hits.
     let mut translated_pairs: Vec<(unilang_games::kenshi::KenshiStringEntry, String)> = Vec::new();
     let mut pending_mt: Vec<unilang_games::kenshi::KenshiStringEntry> = Vec::new();
     let mut done = 0usize;
+    let mut from_store = 0usize;
+    let mut from_tm = 0usize;
 
-    for entry in analysis.missing {
-        let hash = norm_hash(&entry.text);
-        if let Ok(hits) = store.tm_exact(&hash, "en", "zh-Hans", "kenshi")
+    for (seq, entry) in analysis.missing.into_iter().enumerate() {
+        let unit_key = format!("{}:{}:{:?}", entry.item_type, entry.string_id, entry.field);
+        let full_key = format!("{}::{}", entry.mod_id, unit_key);
+        let (res_id, existing_units) = mod_res_cache
+            .entry(entry.mod_id.clone())
+            .or_insert_with(|| {
+                let (mname, mpath) = mod_meta
+                    .get(&entry.mod_id)
+                    .cloned()
+                    .unwrap_or_else(|| (entry.mod_id.clone(), format!("sync://kenshi/{}", entry.mod_id)));
+                let mid = store.upsert_mod("kenshi", &mname, &mpath).unwrap_or(0);
+                let rid = if mid > 0 {
+                    store
+                        .upsert_resource(mid, 0, "external", &entry.mod_id, PATCH_FILENAME, "en", "zh-Hans")
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let map = if rid > 0 {
+                    store
+                        .units(rid)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|u| (u.key, (u.id, u.source_hash)))
+                        .collect()
+                } else {
+                    HashMap::new()
+                };
+                (rid, map)
+            });
+
+        let shash = norm_hash(&entry.text);
+        let uid = if *res_id > 0 {
+            if let Some(&(existing_id, ref old_hash)) = existing_units.get(&unit_key) {
+                if old_hash != &shash {
+                    let _ = store.update_unit(existing_id, seq as i64, &entry.text, &shash, false);
+                }
+                existing_id
+            } else if let Ok(new_id) = store.insert_unit(*res_id, seq as i64, &unit_key, &entry.text, &shash) {
+                existing_units.insert(unit_key.clone(), (new_id, shash.clone()));
+                new_id
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if uid > 0 {
+            entry_unit_ids.insert(full_key.clone(), uid);
+            // SSOT: if main store already has a non-empty translation (especially human reviewed/final/locked), use it!
+            if let Ok(Some(tr)) = store.translation(uid, "zh-Hans")
+                && let Some(txt) = tr.text.filter(|t| !t.trim().is_empty())
+            {
+                translated_pairs.push((entry, txt));
+                done += 1;
+                from_store += 1;
+                continue;
+            }
+        }
+
+        if let Ok(hits) = store.tm_exact(&shash, "en", "zh-Hans", "kenshi")
             && let Some(hit) = hits.first()
         {
+            if uid > 0 {
+                let _ = store.put_translation(
+                    uid,
+                    "zh-Hans",
+                    Some(&hit.target),
+                    Status {
+                        state: UState::Translated,
+                        locked: false,
+                        doubt: false,
+                        has_text: true,
+                    },
+                    Some(Origin::Tm),
+                );
+            }
             translated_pairs.push((entry, hit.target.clone()));
             done += 1;
+            from_tm += 1;
             continue;
         }
         pending_mt.push(entry);
@@ -524,7 +619,10 @@ fn run_kenshi_sync_job(
 
     st.eco_jobs.update(job_id, |s| {
         s.done = done;
-        s.message = format!("翻译记忆命中 {done}/{total} 条，准备翻译剩余 {} 条...", pending_mt.len());
+        s.message = format!(
+            "主库命中 {from_store} 条 / 记忆命中 {from_tm} 条，准备翻译剩余 {} 条...",
+            pending_mt.len()
+        );
     });
 
     // Pass 2: translate remaining strings via configured Unilang engine chain.
@@ -640,6 +738,24 @@ fn run_kenshi_sync_job(
                 for (entry, zh) in chunk.iter().cloned().zip(outputs) {
                     let norm = normalize(&entry.text);
                     let hash = norm_hash(&entry.text);
+                    let full_key = format!(
+                        "{}::{}:{}:{:?}",
+                        entry.mod_id, entry.item_type, entry.string_id, entry.field
+                    );
+                    if let Some(&uid) = entry_unit_ids.get(&full_key) {
+                        let _ = store.put_translation(
+                            uid,
+                            "zh-Hans",
+                            Some(&zh),
+                            Status {
+                                state: UState::Translated,
+                                locked: false,
+                                doubt: false,
+                                has_text: true,
+                            },
+                            Some(Origin::Mt),
+                        );
+                    }
                     let _ = store.tm_upsert(&TmNew {
                         source_lang: "en",
                         target_lang: "zh-Hans",
@@ -689,16 +805,313 @@ fn run_kenshi_sync_job(
         return;
     }
 
+    st.runner.notify_changed(None);
     st.eco_jobs.update(job_id, |s| {
         s.state = "succeeded".into();
         s.done = done;
         s.total = total;
         s.patch_path = Some(out_path.to_string_lossy().into_owned());
         s.message = format!(
-            "已生成 {PATCH_FILENAME}（{} 条记录覆盖，共 {done} 处文本）",
+            "已生成 {PATCH_FILENAME}（{} 条记录覆盖，共 {done} 处文本，已同步入主库）",
             overrides.len()
         );
     });
+}
+
+// ---------------------------------------------------------------------------
+// units.translate.v1 — Game-agnostic Entry Stream API (SSOT main-store backed)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamUnitIn {
+    pub key: String,
+    pub source: String,
+    #[serde(default)]
+    pub existing_target: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnitsTranslateOptions {
+    #[serde(default = "yes")]
+    pub use_mt: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnitsTranslateReq {
+    pub game: String,
+    pub mod_key: String,
+    pub mod_name: String,
+    #[serde(default = "default_target_lang")]
+    pub target_lang: String,
+    #[serde(default)]
+    pub units: Vec<StreamUnitIn>,
+    #[serde(default)]
+    pub options: UnitsTranslateOptions,
+}
+
+/// `POST /api/v1/units/translate`: game-agnostic entry stream translation backed by Unilang's SSOT store.
+pub(crate) async fn v1_units_translate(
+    State(st): S,
+    Json(req): Json<UnitsTranslateReq>,
+) -> R<Value> {
+    if req.game.trim().is_empty() || req.mod_key.trim().is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "缺少 game 或 modKey 参数".into(),
+        ));
+    }
+    let st_bg = st.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let store = Store::open(&st_bg.db_path)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let game_id = req.game.trim().to_ascii_lowercase();
+        let game_name = st_bg
+            .reg
+            .get(&game_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|_| req.game.clone());
+        let target_lang = unilang_core::lang::canonical(&req.target_lang);
+        let mod_name = if req.mod_name.trim().is_empty() {
+            req.mod_key.clone()
+        } else {
+            req.mod_name.clone()
+        };
+
+        store
+            .upsert_game(&game_id, &game_name)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let vroot = format!("external://{}/{}", game_id, req.mod_key);
+        let mod_id = store
+            .upsert_mod(&game_id, &mod_name, &vroot)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let res_id = store
+            .upsert_resource(
+                mod_id,
+                0,
+                "external",
+                &req.mod_key,
+                &req.mod_key,
+                "en",
+                &target_lang,
+            )
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+        let mut existing_units: HashMap<String, (i64, String)> = store
+            .units(res_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|u| (u.key, (u.id, u.source_hash)))
+            .collect();
+
+        let mut out_units: Vec<Value> = Vec::with_capacity(req.units.len());
+        let mut pending: Vec<(usize, i64, StreamUnitIn)> = Vec::new();
+        let mut from_store = 0usize;
+        let mut from_tm = 0usize;
+        let mut from_mt = 0usize;
+        let mut untranslated = 0usize;
+
+        for (seq, u) in req.units.into_iter().enumerate() {
+            let shash = norm_hash(&u.source);
+            let uid = if let Some(&(eid, ref old_h)) = existing_units.get(&u.key) {
+                if old_h != &shash {
+                    let _ = store.update_unit(eid, seq as i64, &u.source, &shash, false);
+                }
+                eid
+            } else {
+                let nid = store
+                    .insert_unit(res_id, seq as i64, &u.key, &u.source, &shash)
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                existing_units.insert(u.key.clone(), (nid, shash.clone()));
+                nid
+            };
+
+            if let Ok(Some(tr)) = store.translation(uid, &target_lang)
+                && let Some(txt) = tr.text.filter(|t| !t.trim().is_empty())
+            {
+                from_store += 1;
+                out_units.push(json!({
+                    "key": u.key,
+                    "target": txt,
+                    "origin": tr.origin.unwrap_or_else(|| "store".into()),
+                    "state": tr.status.state.as_str(),
+                }));
+                continue;
+            }
+            if let Some(ext_tgt) = u.existing_target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = store.put_translation(
+                    uid,
+                    &target_lang,
+                    Some(ext_tgt),
+                    Status {
+                        state: UState::Translated,
+                        locked: false,
+                        doubt: false,
+                        has_text: true,
+                    },
+                    Some(Origin::Import),
+                );
+                from_store += 1;
+                out_units.push(json!({
+                    "key": u.key,
+                    "target": ext_tgt,
+                    "origin": "import",
+                    "state": "translated",
+                }));
+                continue;
+            }
+            if let Ok(hits) = store.tm_exact(&shash, "en", &target_lang, &game_id)
+                && let Some(hit) = hits.first()
+            {
+                let _ = store.put_translation(
+                    uid,
+                    &target_lang,
+                    Some(&hit.target),
+                    Status {
+                        state: UState::Translated,
+                        locked: false,
+                        doubt: false,
+                        has_text: true,
+                    },
+                    Some(Origin::Tm),
+                );
+                from_tm += 1;
+                out_units.push(json!({
+                    "key": u.key,
+                    "target": hit.target,
+                    "origin": "tm",
+                    "state": "translated",
+                }));
+                continue;
+            }
+            let idx = out_units.len();
+            out_units.push(json!({
+                "key": u.key,
+                "target": Value::Null,
+                "origin": Value::Null,
+                "state": "untranslated",
+            }));
+            pending.push((idx, uid, u));
+        }
+
+        if req.options.use_mt && !pending.is_empty() {
+            let engines = build_enabled_engines(&st_bg.engines_path);
+            if !engines.is_empty() {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                let extra_patterns = st_bg
+                    .settings
+                    .lock()
+                    .map(|s| s.protect_patterns.clone())
+                    .unwrap_or_default();
+                let base_patterns = st_bg
+                    .reg
+                    .get(&game_id)
+                    .map(|p| p.placeholders.as_slice())
+                    .unwrap_or(&[]);
+                let masker = Masker::with_extra(base_patterns, &extra_patterns);
+
+                let mut engine_idx = 0usize;
+                for chunk in pending.chunks(20) {
+                    let mut translated_batch: Option<Vec<String>> = None;
+                    while engine_idx < engines.len() {
+                        let eng = engines[engine_idx].as_ref();
+                        let style = eng.mask_style();
+                        let masked: Vec<_> = chunk
+                            .iter()
+                            .map(|(_, _, u)| masker.mask(&u.source, style))
+                            .collect();
+                        let batch = Batch {
+                            texts: masked.iter().map(|m| m.text.clone()).collect(),
+                            source_lang: "en".into(),
+                            target_lang: target_lang.clone(),
+                        };
+                        match rt.block_on(translate_with_retry(eng, &batch, 3)) {
+                            Ok(out) if out.len() == chunk.len() => {
+                                translated_batch = Some(
+                                    out.into_iter()
+                                        .zip(masked.iter())
+                                        .map(|(zh, m)| Masker::unmask(&zh, m, style).unwrap_or(zh))
+                                        .collect(),
+                                );
+                                break;
+                            }
+                            _ => engine_idx += 1,
+                        }
+                    }
+                    if let Some(outputs) = translated_batch {
+                        for ((idx, uid, u), zh) in chunk.iter().zip(outputs) {
+                            let norm = normalize(&u.source);
+                            let hash = norm_hash(&u.source);
+                            let _ = store.put_translation(
+                                *uid,
+                                &target_lang,
+                                Some(&zh),
+                                Status {
+                                    state: UState::Translated,
+                                    locked: false,
+                                    doubt: false,
+                                    has_text: true,
+                                },
+                                Some(Origin::Mt),
+                            );
+                            let _ = store.tm_upsert(&TmNew {
+                                source_lang: "en",
+                                target_lang: &target_lang,
+                                source: &u.source,
+                                norm: &norm,
+                                norm_hash: &hash,
+                                target: &zh,
+                                game_id: &game_id,
+                                mod_name: Some(&mod_name),
+                                key: Some(&u.key),
+                                quality: "translated",
+                                origin: "units-stream",
+                            });
+                            out_units[*idx] = json!({
+                                "key": u.key,
+                                "target": zh,
+                                "origin": "mt",
+                                "state": "translated",
+                            });
+                            from_mt += 1;
+                        }
+                    } else {
+                        untranslated += chunk.len();
+                    }
+                }
+            } else {
+                untranslated = pending.len();
+            }
+        } else {
+            untranslated = pending.len();
+        }
+
+        st_bg.runner.notify_changed(Some(mod_id));
+        Ok(json!({
+            "game": game_id,
+            "modId": mod_id,
+            "modKey": req.mod_key,
+            "modName": mod_name,
+            "targetLang": target_lang,
+            "units": out_units,
+            "stats": {
+                "total": out_units.len(),
+                "fromStore": from_store,
+                "fromTm": from_tm,
+                "fromMt": from_mt,
+                "untranslated": untranslated,
+            }
+        }))
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+
+    Ok(Json(result))
 }
 
 fn build_enabled_engines(engines_path: &Path) -> Vec<std::rc::Rc<dyn unilang_mt::Engine>> {

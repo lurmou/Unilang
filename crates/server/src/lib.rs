@@ -17,7 +17,7 @@ mod ui;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -128,6 +128,8 @@ pub struct ServeConfig {
     pub scheduler: bool,
     /// 可选访问密码（设置后需登录获取 HttpOnly Cookie 才能访问 API）。
     pub password: Option<String>,
+    /// 空闲自动退出分钟数（无活跃任务且连续 N 分钟无请求时优雅退出；None 表示常驻）。
+    pub idle_exit_min: Option<u64>,
 }
 
 /// 写在数据目录里、给本机其他工具发现服务用。
@@ -170,6 +172,8 @@ pub(crate) struct AppState {
     pub engine_tests: Mutex<std::collections::HashMap<String, serde_json::Value>>,
     /// 生态契约（`mod.translate.v1`）异步任务表。
     pub eco_jobs: ecosystem::EcoJobs,
+    /// 最近一次收到请求的时间戳（Unix 秒），供 `--idle-exit-min` 判断空闲。
+    pub last_activity: AtomicI64,
 }
 
 pub(crate) fn random_token() -> Result<String> {
@@ -380,6 +384,7 @@ pub async fn serve(
         db_path: cfg.db.clone(),
         engine_tests: Default::default(),
         eco_jobs: ecosystem::EcoJobs::new(),
+        last_activity: AtomicI64::new(now()),
     });
 
     let info = ServerInfo {
@@ -409,11 +414,44 @@ pub async fn serve(
             if password.is_some() { "password" } else { "none" },
         ));
     }
+    let idle_notify = Arc::new(tokio::sync::Notify::new());
+    if let Some(mins) = cfg.idle_exit_min.filter(|&m| m > 0) {
+        let st_idle = state.clone();
+        let notify = idle_notify.clone();
+        tokio::spawn(async move {
+            let limit_secs = (mins * 60) as i64;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let idle_secs = now() - st_idle.last_activity.load(Ordering::Relaxed);
+                if idle_secs < limit_secs {
+                    continue;
+                }
+                let has_main_job = st_idle
+                    .runner
+                    .jobs
+                    .lock()
+                    .map(|j| j.has_active())
+                    .unwrap_or(false);
+                if !has_main_job && !st_idle.eco_jobs.has_active() {
+                    diag::log_info(&format!(
+                        "Unilang 无头服务连续 {mins} 分钟空闲，优雅退出"
+                    ));
+                    notify.notify_one();
+                    break;
+                }
+            }
+        });
+    }
     let app = api::router(state.clone())
         .merge(ui::router())
         .with_state(state.clone());
     let res = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = shutdown_signal() => {},
+                _ = idle_notify.notified() => {},
+            }
+        })
         .await;
     if let Ok(store) = state.db.lock() {
         store.optimize_and_checkpoint();

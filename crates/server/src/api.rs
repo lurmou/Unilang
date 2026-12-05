@@ -263,6 +263,8 @@ fn constant_eq(a: &str, b: &str) -> bool {
 }
 
 async fn guard(State(st): S, req: Request, next: Next) -> Response {
+    st.last_activity
+        .store(crate::now(), std::sync::atomic::Ordering::Relaxed);
     if !host_ok(req.headers(), st.port, st.server_mode) {
         return ApiError(
             StatusCode::FORBIDDEN,
@@ -395,6 +397,11 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/v1/translate/sync",
             post(crate::ecosystem::v1_translate_sync),
+        )
+        .route(
+            "/api/v1/units/translate",
+            post(crate::ecosystem::v1_units_translate)
+                .layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route("/api/v1/jobs/{jobId}", get(crate::ecosystem::v1_job_get))
         .route(
@@ -622,29 +629,34 @@ async fn import_mod_zip(State(st): S, mut mp: Multipart) -> R<Value> {
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("读取上传数据失败：{e}")))?
     {
         let fname = field.name().unwrap_or("").to_owned();
-        if fname == "file" {
-            if let Some(n) = field.file_name() {
-                file_name = n.to_owned();
+        match fname.as_str() {
+            "file" => {
+                if let Some(n) = field.file_name() {
+                    file_name = n.to_owned();
+                }
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("读取压缩包失败：{e}")))?;
+                zip_bytes = Some(bytes.to_vec());
             }
-            let bytes = field
-                .bytes()
-                .await
-                .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("读取压缩包失败：{e}")))?;
-            zip_bytes = Some(bytes.to_vec());
-        } else if fname == "game" {
-            if let Ok(s) = field.text().await {
-                let t = s.trim();
-                if !t.is_empty() {
-                    game_opt = Some(t.to_owned());
+            "game" => {
+                if let Ok(s) = field.text().await {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        game_opt = Some(t.to_owned());
+                    }
                 }
             }
-        } else if fname == "name" {
-            if let Ok(s) = field.text().await {
-                let t = s.trim();
-                if !t.is_empty() {
-                    name_opt = Some(t.to_owned());
+            "name" => {
+                if let Ok(s) = field.text().await {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        name_opt = Some(t.to_owned());
+                    }
                 }
             }
+            _ => {}
         }
     }
 

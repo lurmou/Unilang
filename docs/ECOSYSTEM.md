@@ -30,12 +30,12 @@ file.
   "id": "unilang",
   "name": "Unilang",
   "version": "0.1.0",
-  "capabilities": ["mod.translate.v1"],
+  "capabilities": ["mod.translate.v1", "units.translate.v1"],
   "games": ["kenshi", "barotrauma", "minecraft"],
   "runtimeFile": "C:\\Users\\<user>\\AppData\\Roaming\\Unilang\\server.json",
   "headlessLaunch": {
     "exe": "C:\\path\\to\\unilang.exe",
-    "args": ["serve"]
+    "args": ["serve", "--idle-exit-min", "15"]
   },
   "uiLaunch": {
     "exe": "C:\\path\\to\\unilang-desktop.exe",
@@ -238,3 +238,41 @@ entries to TM/store before exiting).
    refreshes mod discovery, backs up `mods.cfg` (existing atomic backup logic),
    ensures `Unilang_ZH_Patch.mod` is enabled, and places it at the very end of
    `mods.cfg` (moving it to the end if already present rather than duplicating).
+
+---
+
+## 4. Capability Contract: `units.translate.v1` (Entry Stream Mode & SSOT)
+
+To prevent binary format parsers from bloating Unilang core across dozens of
+games, external mod managers or game-specific unpackers can extract abstract
+`(key, source)` entries themselves and call Unilang's game-agnostic entry
+stream endpoint:
+
+### 4.1 `POST /api/v1/units/translate`
+
+**Request:**
+```json
+{
+  "game": "kenshi",
+  "modKey": "Reactive World.mod",
+  "modName": "Reactive World",
+  "targetLang": "zh-CN",
+  "units": [
+    { "key": "ITEM:100-rw:name", "source": "Dusty /FACTION/ Blade", "existingTarget": null }
+  ],
+  "options": { "useMt": true }
+}
+```
+
+**Behavior (Single Source of Truth):**
+1. Upserts the mod & units into Unilang's main SQLite store (`format = "external"`),
+   making them immediately visible in Unilang Desktop, Web, and Mobile PWA cloud sync.
+2. Resolution order per unit: **Unilang main-store translation (human edits / reviewed / final always win)** → `existingTarget` → exact TM → `Masker` (from `profiles/<game>.toml` + user custom rules) + enabled engine chain.
+3. Persists new TM/MT translations back to both the main `translation` table and TM.
+4. Returns `{ game, modId, modKey, modName, targetLang, units: [{ key, target, origin, state }], stats }`.
+
+### 4.2 Headless Idle Exit
+- `headlessLaunch` starts `unilang serve --idle-exit-min 15`. When there are no
+  active jobs and no HTTP requests for 15 consecutive minutes, the headless
+  process checkpoints SQLite WAL and exits cleanly. Manually launched desktop
+  or server instances do not set `--idle-exit-min` and remain resident.

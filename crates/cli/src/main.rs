@@ -215,6 +215,9 @@ enum Cmd {
         /// 访问密码（设置后需登录才能使用；推荐公网/局域网自部署时设置）
         #[arg(long, env = "UNILANG_PASSWORD")]
         password: Option<String>,
+        /// 空闲自动退出分钟数（供外部管理器静默拉起时释放内存，不传则常驻）
+        #[arg(long, env = "UNILANG_IDLE_EXIT_MIN")]
+        idle_exit_min: Option<u64>,
         /// 启动后用浏览器打开界面
         #[arg(long)]
         open: bool,
@@ -741,8 +744,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
             host,
             port,
             password,
+            idle_exit_min,
             open,
-        } => run_serve(cli.db, cli.engines, cli.profiles, host, port, password, open)?,
+        } => run_serve(
+            cli.db,
+            cli.engines,
+            cli.profiles,
+            host,
+            port,
+            password,
+            idle_exit_min,
+            open,
+        )?,
         Cmd::Roundtrip { format, file } => {
             let kind = unilang_formats::FormatKind::parse_name(&format).expect("clap 已校验");
             let text = std::fs::read_to_string(&file)
@@ -1041,6 +1054,7 @@ fn backup_dir() -> Result<PathBuf> {
     ops::env::backup_dir()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_serve(
     db: Option<PathBuf>,
     engines: Option<PathBuf>,
@@ -1048,6 +1062,7 @@ fn run_serve(
     host: String,
     port: u16,
     password: Option<String>,
+    idle_exit_min: Option<u64>,
     open: bool,
 ) -> Result<()> {
     let data_dir = ops::env::data_dir()?;
@@ -1062,6 +1077,7 @@ fn run_serve(
         profiles,
         scheduler: true,
         password,
+        idle_exit_min,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

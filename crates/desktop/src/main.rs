@@ -52,6 +52,7 @@ fn ensure_server(data_dir: &Path) -> anyhow::Result<(String, bool)> {
         profiles: None,
         scheduler: true,
         password: None,
+        idle_exit_min: None,
     };
     let (tx, rx) = std::sync::mpsc::channel::<anyhow::Result<u16>>();
     let dir = data_dir.to_path_buf();
