@@ -17,6 +17,15 @@ pub fn canonical(tag: &str) -> String {
         "ja" | "ja-jp" | "japanese" => "ja",
         "ko" | "ko-kr" | "koreana" | "korean" => "ko",
         "ru" | "ru-ru" | "russian" => "ru",
+        "es" | "es-es" | "es-mx" | "es-419" | "spanish" | "latam" => "es",
+        "fr" | "fr-fr" | "french" => "fr",
+        "de" | "de-de" | "german" => "de",
+        "pt-br" | "brazilian" | "portuguese-brazil" => "pt-BR",
+        "pt" | "pt-pt" | "portuguese" => "pt",
+        "pl" | "pl-pl" | "polish" => "pl",
+        "tr" | "tr-tr" | "turkish" => "tr",
+        "it" | "it-it" | "italian" => "it",
+        "uk" | "uk-ua" | "ukrainian" => "uk",
         _ => return t,
     };
     mapped.to_owned()
@@ -33,6 +42,11 @@ mod tests {
         }
         assert_eq!(canonical("en_us"), "en");
         assert_eq!(canonical("zh_tw"), "zh-Hant");
-        assert_eq!(canonical("pt_BR"), "pt-br");
+        assert_eq!(canonical("pt_BR"), "pt-BR");
+        assert_eq!(canonical("es_ES"), "es");
+        assert_eq!(canonical("fr_FR"), "fr");
+        assert_eq!(canonical("de_DE"), "de");
+        assert_eq!(canonical("pl_PL"), "pl");
+        assert_eq!(canonical("tr_TR"), "tr");
     }
 }

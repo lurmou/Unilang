@@ -1291,6 +1291,20 @@ fn has_cjk(s: &str) -> bool {
     })
 }
 
+fn has_kana(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c as u32, 0x3040..=0x309F | 0x30A0..=0x30FF | 0xFF66..=0xFF9F))
+}
+
+fn has_hangul(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c as u32, 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F))
+}
+
+fn has_cyrillic(s: &str) -> bool {
+    s.chars().any(|c| matches!(c as u32, 0x0400..=0x052F))
+}
+
 /// Zero-cost post-translation QA check inspired by GalTransl `problemAnalyze`.
 /// Returns `Some(reason)` when the output should be retried with feedback.
 fn qa_check_translation(
@@ -1300,28 +1314,50 @@ fn qa_check_translation(
 ) -> Option<String> {
     let tgt = target_masked.trim();
     if tgt.is_empty() {
-        return Some("译文为空，请重新翻译".into());
+        return Some("Translation is empty; please translate.".into());
     }
     if extract_mask_tokens(source_masked) != extract_mask_tokens(tgt) {
-        return Some("占位符 ⟦n⟧ 缺失或数量不一致，必须原样保留所有占位符".into());
+        return Some("Placeholders ⟦n⟧ are missing or mismatched; preserve all placeholders verbatim.".into());
     }
     let src_chars = source_masked.chars().count();
     let tgt_chars = tgt.chars().count();
     if tgt_chars > src_chars.saturating_mul(4).saturating_add(80) {
-        return Some("译文异常过长，疑似幻觉或复读，请简洁准确翻译".into());
+        return Some("Translation is abnormally long (possible hallucination/repetition); keep it concise and accurate.".into());
     }
-    if target_lang.starts_with("zh") && !has_cjk(tgt) {
-        let alpha_chars = source_masked
-            .chars()
-            .filter(|c| c.is_ascii_alphabetic())
-            .count();
-        let alpha_words = source_masked
-            .split_whitespace()
-            .filter(|w| w.chars().any(|c| c.is_ascii_alphabetic()))
-            .count();
-        if alpha_words >= 4 && alpha_chars >= 20 {
-            return Some("译文未翻译成中文（残留英文整句），请翻译为简体中文".into());
+    let alpha_chars = source_masked
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .count();
+    let alpha_words = source_masked
+        .split_whitespace()
+        .filter(|w| w.chars().any(|c| c.is_ascii_alphabetic()))
+        .count();
+    let tl = target_lang.to_ascii_lowercase();
+    if tl.starts_with("zh") {
+        if !has_cjk(tgt) && alpha_words >= 4 && alpha_chars >= 20 {
+            return Some("Untranslated English sentence detected; translate into Chinese.".into());
         }
+    } else if tl == "ja" || tl.starts_with("ja-") {
+        if !(has_kana(tgt) || has_cjk(tgt)) && alpha_words >= 4 && alpha_chars >= 20 {
+            return Some("Untranslated English sentence detected; translate into Japanese.".into());
+        }
+    } else if tl == "ko" || tl.starts_with("ko-") {
+        if !has_hangul(tgt) && alpha_words >= 4 && alpha_chars >= 20 {
+            return Some("Untranslated English sentence detected; translate into Korean.".into());
+        }
+    } else if tl == "ru" || tl.starts_with("ru-") || tl == "uk" || tl.starts_with("uk-") {
+        if !has_cyrillic(tgt) && alpha_words >= 4 && alpha_chars >= 20 {
+            return Some("Untranslated English sentence detected; translate into target Cyrillic language.".into());
+        }
+    } else if tl != "en"
+        && !tl.starts_with("en-")
+        && alpha_words >= 5
+        && alpha_chars >= 28
+        && tgt.eq_ignore_ascii_case(source_masked.trim())
+    {
+        return Some(format!(
+            "Output is identical to English source; translate into {target_lang}."
+        ));
     }
     None
 }
@@ -1595,6 +1631,39 @@ mod tests {
         // Runaway hallucination length is flagged.
         let runaway = "重复".repeat(120);
         assert!(qa_check_translation("Short blade", &runaway, "zh-Hans").is_some());
+        // Multi-language QA checks (Japanese, Korean, Russian, Spanish).
+        assert!(
+            qa_check_translation(
+                "A rusty old blade forged in the desert sands.",
+                "砂漠の砂で鍛えられた錆びた古い刃。",
+                "ja"
+            )
+            .is_none()
+        );
+        assert!(
+            qa_check_translation(
+                "A rusty old blade forged in the desert sands.",
+                "A rusty old blade forged in the desert sands.",
+                "ja"
+            )
+            .is_some()
+        );
+        assert!(
+            qa_check_translation(
+                "A rusty old blade forged in the desert sands.",
+                "Una vieja espada oxidada forjada en las arenas del desierto.",
+                "es"
+            )
+            .is_none()
+        );
+        assert!(
+            qa_check_translation(
+                "A rusty old blade forged in the desert sands.",
+                "A rusty old blade forged in the desert sands.",
+                "es"
+            )
+            .is_some()
+        );
     }
 
     #[test]

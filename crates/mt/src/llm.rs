@@ -632,12 +632,21 @@ pub struct OpenAiCompat {
 
 fn lang_name(tag: &str) -> &str {
     match tag {
-        "zh-Hans" => "简体中文",
-        "zh-Hant" => "繁體中文",
+        "zh-Hans" => "Simplified Chinese",
+        "zh-Hant" => "Traditional Chinese",
         "en" => "English",
-        "ja" => "日本語",
-        "ko" => "한국어",
-        "ru" => "Русский",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "ru" => "Russian",
+        "es" => "Spanish",
+        "fr" => "French",
+        "de" => "German",
+        "pt-BR" => "Brazilian Portuguese",
+        "pt" => "Portuguese",
+        "pl" => "Polish",
+        "tr" => "Turkish",
+        "it" => "Italian",
+        "uk" => "Ukrainian",
         t => t,
     }
 }
@@ -822,26 +831,26 @@ impl OpenAiCompat {
         custom_prompt: Option<&str>,
     ) -> String {
         let mut p = format!(
-            "你是资深游戏本地化译者，把游戏 mod 文本从{}译成{}。\n\
-             规则：\n\
-             1. 形如 ⟦0⟧ 的记号是代码占位符，必须原样保留，个数一致，可按目标语言语序调整位置。\n\
-             2. 若 user JSON 中提供 terms（术语表），其中的词必须使用给定译法；若有 examples（已有译文参考），保持风格一致。\n\
-             3. 有 candidates 时它们是机器译文，请修正错误、统一术语、让表达自然；没有时直接翻译。\n\
-             4. 有 problem 时说明上一次的译文没通过检查，必须修正这个问题。\n\
-             5. 界面短语简洁；物品名、技能名用名词短语，不加句号；保留原文的换行与首尾空格。\n\
-             6. nearby 是同文件相邻条目、related 是同实体关联条目（如物品描述/名称），均只作只读参考以消除歧义，严禁翻译它们或把描述内容混进名称译文。\n\
-             7. 只输出 JSON：{{\"translations\":[{{\"id\":\"...\",\"text\":\"...\"}}]}}，每个输入 id 恰好一条，不要解释。",
+            "You are an expert game localization translator. Translate game mod strings from {} to {}.\n\
+             Rules:\n\
+             1. Keep code placeholders like ⟦0⟧ verbatim with the exact same count; reorder only to fit target grammar.\n\
+             2. If user JSON includes `terms`, strictly follow those glossary translations; if `examples` are given, match their style.\n\
+             3. If `candidates` are provided, refine them for accuracy and naturalness; otherwise translate directly.\n\
+             4. If `problem` is provided, fix that issue from the previous attempt.\n\
+             5. Keep UI labels concise; use noun phrases without trailing periods for item/skill/faction names; preserve line breaks and leading/trailing spaces.\n\
+             6. `nearby` and `related` entries are read-only context for disambiguation; never translate them or merge descriptions into names.\n\
+             7. Return ONLY valid JSON: {{\"translations\":[{{\"id\":\"...\",\"text\":\"...\"}}]}} with exactly one entry per input id and no commentary.",
             lang_name(source_lang),
             lang_name(target_lang)
         );
         if let Some(custom) = custom_prompt.map(str::trim).filter(|s| !s.is_empty()) {
-            p.push_str(&format!("\n\n附加风格与要求：\n{custom}"));
+            p.push_str(&format!("\n\nStyle instructions:\n{custom}"));
         }
         if let Some(g) = &ctx.game {
-            p.push_str(&format!("\n游戏：{g}"));
+            p.push_str(&format!("\nGame: {g}"));
         }
         if let Some(gb) = ctx.game_brief.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            p.push_str(&format!("\n游戏官方背景：{gb}"));
+            p.push_str(&format!("\nGame overview: {gb}"));
         }
         p
     }
@@ -1561,7 +1570,7 @@ mod tests {
                 let user = v["messages"][1]["content"].as_str().unwrap();
                 v["response_format"]["type"] == "json_object"
                     && !sys.contains("Storage Bus")
-                    && sys.contains("简体中文")
+                    && sys.contains("Simplified Chinese")
                     && user.contains("\"terms\":[[\"Storage Bus\",\"存储总线\"]]")
                     && user.contains("\"candidates\":[\"存储巴士 ⟦0⟧\"]")
             })
