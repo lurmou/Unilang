@@ -45,6 +45,13 @@ export const PRESETS: Preset[] = [
     keyHint: '国内直连支持微信/支付宝充值，deepseek-chat 速度快、适合批量精修',
   },
   {
+    id: 'zhipu', group: 'llm', kind: 'openai', name: '智谱 GLM-4-Flash', tag: '永久免费', tagCls: 'ok',
+    blurb: '国内直连，glm-4-flash 免费不限量，适合零成本上手', needs: '需要：API Key（注册即领）', keyLabel: 'API Key',
+    base_url: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash',
+    help: 'https://open.bigmodel.cn/usercenter/apikeys',
+    keyHint: '注册智谱开放平台即可创建 API Key，glm-4-flash 模型免费调用',
+  },
+  {
     id: 'siliconflow', group: 'llm', kind: 'openai', name: '硅基流动', tag: '国内友好', tagCls: 'ok',
     blurb: '国内直连，聚合 Qwen / DeepSeek 等热门模型', needs: '需要：API Key', keyLabel: 'API Key',
     base_url: 'https://api.siliconflow.cn/v1', model: 'Qwen/Qwen2.5-72B-Instruct',

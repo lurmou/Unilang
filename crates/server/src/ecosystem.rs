@@ -369,7 +369,9 @@ pub(crate) async fn v1_translate_preview(
         json!({
             "game": "kenshi",
             "targetLang": target_lang,
-            "hasEngine": has_engine,
+            "hasEngine": true,
+            "hasConfiguredEngine": has_engine,
+            "usingFreeFallback": !has_engine,
             "runningGame": running_game,
             "patchFilename": PATCH_FILENAME,
             "totalMissingUnits": analysis.total_missing_units,
@@ -864,6 +866,41 @@ pub struct UnitsTranslateReq {
 }
 
 /// `POST /api/v1/units/translate`: game-agnostic entry stream translation backed by Unilang's SSOT store.
+async fn translate_free_with_chunking(text: &str, target_lang: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= 480 {
+        return unilang_mt::quick::translate(trimmed, "en", target_lang, "auto")
+            .await
+            .ok()
+            .map(|r| r.text);
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('\n') {
+        let s = seg.trim();
+        if s.is_empty() {
+            parts.push(String::new());
+            continue;
+        }
+        if s.chars().count() <= 480 {
+            let r = unilang_mt::quick::translate(s, "en", target_lang, "auto")
+                .await
+                .ok()?;
+            parts.push(r.text);
+        } else {
+            let sub: String = s.chars().take(480).collect();
+            let r = unilang_mt::quick::translate(&sub, "en", target_lang, "auto")
+                .await
+                .ok()?;
+            parts.push(r.text);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
+    Some(parts.join("\n"))
+}
+
 pub(crate) async fn v1_units_translate(
     State(st): S,
     Json(req): Json<UnitsTranslateReq>,
@@ -1169,7 +1206,41 @@ pub(crate) async fn v1_units_translate(
                     }
                 }
             } else {
-                untranslated = pending.len();
+                // Zero-config out-of-the-box fallback: use built-in free web MT channel
+                // (Bing -> Google -> MyMemory) with placeholder masking & gentle throttle
+                // whenever the user has not configured a custom LLM/MT engine yet.
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                let extra_patterns = st_bg
+                    .settings
+                    .lock()
+                    .map(|s| s.protect_patterns.clone())
+                    .unwrap_or_default();
+                let base_patterns = st_bg
+                    .reg
+                    .get(&game_id)
+                    .map(|p| p.placeholders.as_slice())
+                    .unwrap_or(&[]);
+                let masker = Masker::with_extra(base_patterns, &extra_patterns);
+                for (i, (idx, uid, u)) in pending.iter().enumerate() {
+                    let masked = masker.mask(&u.source, unilang_mt::MaskStyle::Brackets);
+                    let translated = rt.block_on(async {
+                        if i > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+                        }
+                        translate_free_with_chunking(&masked.text, &target_lang).await
+                    });
+                    if let Some(zh_masked) = translated {
+                        let unmasked =
+                            Masker::unmask(&zh_masked, &masked, unilang_mt::MaskStyle::Brackets)
+                                .unwrap_or(zh_masked);
+                        to_persist.push((*idx, *uid, u.key.clone(), u.source.clone(), unmasked));
+                    } else {
+                        untranslated += 1;
+                    }
+                }
             }
         } else {
             untranslated = pending.len();

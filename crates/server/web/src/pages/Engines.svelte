@@ -653,7 +653,10 @@
       <button class="ib box" disabled={checkingLocal} onclick={refreshLocal} title={checkingLocal ? t('engines.checking') : tr('重新检测本机 Ollama (11434) 与 LM Studio (1234)', 'Rescan local Ollama (11434) & LM Studio (1234)')} aria-label={t('engines.refreshLocal')}>
         <Icon name="refresh" size={14} />
       </button>
-      <button class="ib pri" onclick={() => { form = null; picking = true; }} title={t('engines.addEngineTitle')} aria-label={t('engines.addEngine')}><Icon name="plus" size={15} /></button>
+      <button class="btn sm pri" onclick={() => { form = null; picking = true; }} title={t('engines.addEngineTitle')}>
+        <Icon name="plus" size={14} />
+        <span>{tr('添加引擎', 'Add engine')}</span>
+      </button>
     {/if}
   </div>
 
@@ -662,7 +665,14 @@
   {:else if !data}
     <div class="muted">{t('common.loading')}</div>
   {:else if items.length === 0}
-    <!-- 第一次：空页面直接按 AI 大模型 / 传统机翻 分组引导 -->
+    <!-- 第一次：空页面说明开箱即用内置免费引擎，并引导按 AI 大模型 / 传统机翻 添加 -->
+    <div class="builtin-banner">
+      <div>
+        <b>{tr('内置免费机翻已就绪（开箱即用）', 'Built-in free MT is ready out of the box')}</b>
+        <div class="muted small">{tr('无需填写任何 API Key，现在就能直接翻译（Bing 国内直连 / Google / MyMemory）；添加下方免费大模型可获得术语库与上下文润色效果。', 'Works immediately with zero API keys (Bing / Google / MyMemory). Add a free LLM below for glossary & context-aware quality.')}</div>
+      </div>
+      <span class="pill ok">{tr('兜底生效中', 'Active fallback')}</span>
+    </div>
     <div class="empty-guide">
       <h3>{t('engines.addGuide')}</h3>
       {@render picker()}
@@ -673,13 +683,51 @@
       </div>
     </div>
   {:else}
-    {@render lane(t('engines.laneMt'), '', mtList, '↓')}
     {#if llmList.length}
-      {@render lane(t('engines.laneLlm'), '', llmList, '↓')}
+      {@render lane(t('engines.laneLlm'), tr('优先使用（支持术语库与语境润色）', 'Primary (glossary & context-aware)'), llmList, '↓')}
     {:else}
       <div class="lane">
         <div class="lane-h"><h3>{t('engines.laneLlm')}</h3></div>
-        <button class="btn sm" onclick={() => { form = null; picking = true; }}>{t('engines.addLlm')}</button>
+        <button class="btn sm pri" onclick={() => { form = null; picking = true; }}>{t('engines.addLlm')}</button>
+      </div>
+    {/if}
+
+    <div class="lane">
+      <div class="lane-h">
+        <h3>{t('engines.laneMt')}</h3>
+        <span class="muted tiny">{tr('无可用大模型时自动接管', 'Automatic fallback when no LLM is enabled')}</span>
+      </div>
+      {#if mtList.length}
+        {@render lane('', '', mtList, '↓')}
+      {/if}
+      <div class="eng builtin-eng">
+        <span class="ord">∞</span>
+        <div class="nm">
+          <b>{tr('内置免费通道', 'Built-in Free Channel')}</b>
+          <div class="muted tiny">{tr('Bing 网页版（国内直连）→ Google → MyMemory · 免 Key 开箱即用', 'Bing → Google → MyMemory · Zero-config fallback')}</div>
+        </div>
+        <span class="st">
+          <span class="pill {items.some((x) => x.enabled) ? 'info' : 'ok'}">
+            {items.some((x) => x.enabled) ? tr('备用兜底', 'Standby') : tr('兜底生效中', 'Active')}
+          </span>
+        </span>
+      </div>
+    </div>
+
+    {#if !form && !picking}
+      <div class="quick-strip">
+        <div class="quick-strip-head">
+          <span class="muted small">{tr('快速添加更多免费 / 本地引擎', 'Quick-add free or local engines')}</span>
+          <button type="button" class="link small" onclick={() => { form = null; picking = true; }}>{tr('查看全部 →', 'View all →')}</button>
+        </div>
+        <div class="quick-chips">
+          {#each LLM_PRESETS.slice(0, 5) as p (p.id)}
+            <button type="button" class="quick-chip" onclick={() => startNew(p)}>
+              <span>{p.name}</span>
+              <span class="pill tag {p.tagCls}">{p.tag}</span>
+            </button>
+          {/each}
+        </div>
       </div>
     {/if}
   {/if}
@@ -1233,4 +1281,11 @@
   .res { margin-top: 6px; }
   .ok { color: var(--ok); } .bad { color: var(--danger); }
   .dim { color: var(--muted); opacity: .7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+  .builtin-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--ok) 45%, var(--border)); border-radius: 10px; background: color-mix(in srgb, var(--ok) 8%, var(--panel)); margin-bottom: 14px; }
+  .builtin-eng { cursor: default; border-style: dashed; opacity: .92; }
+  .quick-strip { margin-top: 16px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); display: flex; flex-direction: column; gap: 10px; }
+  .quick-strip-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .quick-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .quick-chip { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel2); color: var(--text); font-size: 12px; cursor: pointer; }
+  .quick-chip:hover { border-color: var(--accent); background: var(--accent-bg); }
 </style>
