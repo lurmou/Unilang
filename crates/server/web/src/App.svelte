@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { api } from './lib/api';
   import { activeJobs, app, doLogin, doLogout, go, start, submit, toast } from './lib/app.svelte';
+  import { i18n, t, toggleLocale, type MessageKey } from './lib/i18n.svelte';
   import Icon, { type IconName } from './lib/Icon.svelte';
   import { when } from './lib/types';
   import Board from './pages/Board.svelte';
@@ -22,7 +23,7 @@
             '/api/mods/detect-folder',
             { path },
           );
-          toast(`已识别为 ${d.game_name}（${d.files} 个文本文件），开始导入…`);
+          toast(t('app.dropDetected', { game: d.game_name, files: d.files }));
           await submit({ kind: 'import', game: d.game_id, root: d.path }, { autoOpen: true });
         } catch (e) {
           toast((e as Error).message);
@@ -33,14 +34,14 @@
     return () => window.removeEventListener('unilang:drop-folders', onDropFolders);
   });
 
-  const nav: readonly { page: string; hash: string; icon: IconName; label: string; title: string }[] = [
-    { page: 'board', hash: '#/', icon: 'board', label: '看板', title: '看板：所有 Mod 状态' },
-    { page: 'mod', hash: '#/mod', icon: 'edit', label: '编辑', title: '编辑：逐条审校译文' },
-    { page: 'play', hash: '#/play', icon: 'play', label: '个人', title: '个人汉化包：只汉化当前启用的 Mod' },
-    { page: 'terms', hash: '#/terms', icon: 'terms', label: '术语', title: '术语库' },
-    { page: 'engines', hash: '#/engines', icon: 'engines', label: '引擎', title: '翻译引擎与用量' },
-    { page: 'jobs', hash: '#/jobs', icon: 'jobs', label: '任务', title: '后台任务记录' },
-    { page: 'settings', hash: '#/settings', icon: 'settings', label: '设置', title: '设置' },
+  const nav: readonly { page: string; hash: string; icon: IconName; labelKey: MessageKey; titleKey: MessageKey }[] = [
+    { page: 'board', hash: '#/', icon: 'board', labelKey: 'nav.board', titleKey: 'nav.boardTitle' },
+    { page: 'mod', hash: '#/mod', icon: 'edit', labelKey: 'nav.editor', titleKey: 'nav.editorTitle' },
+    { page: 'play', hash: '#/play', icon: 'play', labelKey: 'nav.play', titleKey: 'nav.playTitle' },
+    { page: 'terms', hash: '#/terms', icon: 'terms', labelKey: 'nav.terms', titleKey: 'nav.termsTitle' },
+    { page: 'engines', hash: '#/engines', icon: 'engines', labelKey: 'nav.engines', titleKey: 'nav.enginesTitle' },
+    { page: 'jobs', hash: '#/jobs', icon: 'jobs', labelKey: 'nav.jobs', titleKey: 'nav.jobsTitle' },
+    { page: 'settings', hash: '#/settings', icon: 'settings', labelKey: 'nav.settings', titleKey: 'nav.settingsTitle' },
   ];
 
   const visibleNav = $derived(app.serverMode ? nav.filter((n) => n.page !== 'play') : nav);
@@ -115,10 +116,10 @@
     try {
       const r = await api.post<{ summary: string }>('/api/sync/now');
       await loadSyncStatus();
-      toast('同步完成：' + r.summary);
+      toast(t('app.syncDone', { summary: r.summary }));
     } catch (err) {
       syncErr = (err as Error).message;
-      toast('同步失败：' + syncErr);
+      toast(t('app.syncFailed', { err: syncErr }));
     } finally {
       syncBusy = false;
     }
@@ -130,7 +131,7 @@
     try {
       await api.post('/api/sync/logout');
       await loadSyncStatus();
-      toast('已退出多端同步（本地数据不受影响）');
+      toast(t('app.syncLoggedOut'));
     } catch (err) {
       syncErr = (err as Error).message;
     } finally {
@@ -150,13 +151,13 @@
         class="input"
         type="password"
         bind:value={loginPwd}
-        placeholder="输入访问密码"
-        aria-label="访问密码"
+        placeholder={t('app.passwordPlaceholder')}
+        aria-label={t('app.passwordLabel')}
         autocomplete="current-password"
       />
       {#if loginErr}<div class="error" style="font-size:12px">{loginErr}</div>{/if}
       <button class="btn pri" type="submit" disabled={loggingIn || !loginPwd.trim()}>
-        {loggingIn ? '登录中…' : '登录'}
+        {loggingIn ? t('app.loggingIn') : t('app.login')}
       </button>
     </form>
   </div>
@@ -166,50 +167,53 @@
     <strong class="brand">Unilang</strong>
     {#if current}<span class="muted crumb">· {current.game_id} / {current.name}</span>{/if}
     <span class="grow"></span>
-    {#if !app.connected && app.sessionReady}<span class="pill off" title="正在重新连接后台服务">未连接</span>{/if}
+    {#if !app.connected && app.sessionReady}<span class="pill off" title={t('app.reconnecting')}>{t('app.disconnected')}</span>{/if}
     {#if updates > 0}
-      <button class="pill upd" onclick={() => go('#/')} title="创意工坊或本地原文有变化">{updates} 更新</button>
+      <button class="pill upd" onclick={() => go('#/')} title={t('app.updatesHint')}>{t('app.updatesCount', { n: updates })}</button>
     {/if}
     {#if running.length > 0}
       <button class="pill run" onclick={() => go('#/jobs')}>{running[0].label}{running.length > 1 ? ` +${running.length - 1}` : ''}…</button>
     {/if}
-    <button class="ib box" onclick={() => submit({ kind: 'sync' })} title="检查本地原文和创意工坊更新" aria-label="检查更新"><Icon name="refresh" size={14} /></button>
+    <button class="lang-btn" onclick={toggleLocale} title={t('app.switchLangTitle')} aria-label={t('app.switchLangTitle')}>
+      {i18n.locale === 'zh' ? 'EN' : '中'}
+    </button>
+    <button class="ib box" onclick={() => submit({ kind: 'sync' })} title={t('app.checkUpdatesHint')} aria-label={t('app.checkUpdates')}><Icon name="refresh" size={14} /></button>
     {#if !app.serverMode}
       <span class="sync-wrap">
         <button
           class="ib box"
           class:on={syncSt.logged_in}
           onclick={() => { syncOpen = !syncOpen; if (syncOpen) loadSyncStatus(); }}
-          title={syncSt.logged_in ? `多端同步已连接（${syncSt.server_url}）` : '多端同步：登录中转服务端（本地使用无需登录）'}
-          aria-label="多端同步"
+          title={syncSt.logged_in ? t('app.syncConnected', { url: syncSt.server_url }) : t('app.syncDisconnected')}
+          aria-label={t('app.sync')}
           aria-expanded={syncOpen}
         ><Icon name="cloud" size={15} /></button>
         {#if syncOpen}
-          <button class="sync-scrim" aria-label="关闭同步面板" onclick={() => (syncOpen = false)}></button>
-          <div class="box sync-pop" role="dialog" aria-label="多端同步">
+          <button class="sync-scrim" aria-label={t('app.syncClose')} onclick={() => (syncOpen = false)}></button>
+          <div class="box sync-pop" role="dialog" aria-label={t('app.sync')}>
             <div class="row" style="margin-bottom:8px">
-              <b class="grow" style="font-size:13px">多端同步<span class="q" title="仅用于多设备增量同步译文与术语；不登录也可完全离线使用本地工具">?</span></b>
-              <button class="ib sm" onclick={() => (syncOpen = false)} title="关闭" aria-label="关闭"><Icon name="x" size={13} /></button>
+              <b class="grow" style="font-size:13px">{t('app.sync')}<span class="q" title={t('app.syncHelp')}>?</span></b>
+              <button class="ib sm" onclick={() => (syncOpen = false)} title={t('common.close')} aria-label={t('common.close')}><Icon name="x" size={13} /></button>
             </div>
             {#if syncSt.logged_in}
               <div class="muted" style="font-size:12px;word-break:break-all;margin-bottom:6px">{syncSt.server_url}</div>
               {#if syncSt.last_sync_at}
-                <div class="muted" style="font-size:11px;margin-bottom:4px">上次同步：{when(syncSt.last_sync_at)}</div>
+                <div class="muted" style="font-size:11px;margin-bottom:4px">{t('app.syncLast', { time: when(syncSt.last_sync_at) })}</div>
               {/if}
               {#if syncSt.last_summary}
                 <div class="muted" style="font-size:11px;margin-bottom:8px">{syncSt.last_summary}</div>
               {/if}
               {#if syncErr}<div class="error" style="font-size:12px;margin-bottom:6px">{syncErr}</div>{/if}
               <div class="row">
-                <button class="btn sm pri grow" disabled={syncBusy} onclick={handleSyncNow}>{syncBusy ? '同步中…' : '立即同步'}</button>
-                <button class="ib sm box danger" disabled={syncBusy} onclick={handleSyncLogout} title="退出同步登录（本地数据不变）" aria-label="退出同步"><Icon name="logout" size={13} /></button>
+                <button class="btn sm pri grow" disabled={syncBusy} onclick={handleSyncNow}>{syncBusy ? t('app.syncing') : t('app.syncNow')}</button>
+                <button class="ib sm box danger" disabled={syncBusy} onclick={handleSyncLogout} title={t('app.syncLogoutTitle')} aria-label={t('app.syncLogout')}><Icon name="logout" size={13} /></button>
               </div>
             {:else}
               <form class="sync-form" onsubmit={handleSyncLogin}>
-                <input class="input" bind:value={syncUrl} placeholder="服务端地址，如 https://unilang.example.com" aria-label="服务端地址" />
-                <input class="input" type="password" bind:value={syncPwd} placeholder="访问密码（服务端未设密码可留空）" aria-label="访问密码" />
+                <input class="input" bind:value={syncUrl} placeholder={t('app.syncUrlPlaceholder')} aria-label={t('app.syncUrlLabel')} />
+                <input class="input" type="password" bind:value={syncPwd} placeholder={t('app.syncPwdPlaceholder')} aria-label={t('app.passwordLabel')} />
                 {#if syncErr}<div class="error" style="font-size:12px">{syncErr}</div>{/if}
-                <button class="btn sm pri" type="submit" disabled={syncBusy || !syncUrl.trim()}>{syncBusy ? '连接中…' : '登录并同步'}</button>
+                <button class="btn sm pri" type="submit" disabled={syncBusy || !syncUrl.trim()}>{syncBusy ? t('app.syncConnecting') : t('app.syncLoginBtn')}</button>
               </form>
             {/if}
           </div>
@@ -217,19 +221,19 @@
       </span>
     {/if}
     {#if app.authRequired}
-      <button class="ib box" onclick={() => doLogout()} title="退出登录" aria-label="退出登录"><Icon name="logout" size={14} /></button>
+      <button class="ib box" onclick={() => doLogout()} title={t('app.logout')} aria-label={t('app.logout')}><Icon name="logout" size={14} /></button>
     {/if}
   </header>
 
   <div class="body">
-    <nav class="rail" aria-label="主导航">
+    <nav class="rail" aria-label={t('nav.main')}>
       {#each visibleNav as n}
-        <a href={n.hash} title={n.title} aria-label={n.label} aria-current={app.route.page === n.page ? 'page' : undefined}><Icon name={n.icon} size={18} /></a>
+        <a href={n.hash} title={t(n.titleKey)} aria-label={t(n.labelKey)} aria-current={app.route.page === n.page ? 'page' : undefined}><Icon name={n.icon} size={18} /></a>
       {/each}
     </nav>
     <main class="main">
       {#if app.error && !app.overview}
-        <div class="empty error">{app.error}<br /><span class="muted">确认后台服务（unilang serve）在运行，然后刷新页面。</span></div>
+        <div class="empty error">{app.error}<br /><span class="muted">{t('app.serverDownHint')}</span></div>
       {:else if app.route.page === 'board'}
         <Board />
       {:else if app.route.page === 'mod'}
@@ -260,6 +264,8 @@
   .brand { font-size: 15px; }
   .crumb { max-width: 40vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .top .pill { border: 0; cursor: pointer; }
+  .lang-btn { height: 26px; min-width: 30px; padding: 0 7px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel2); color: var(--muted); font-size: 11px; font-weight: 600; cursor: pointer; }
+  .lang-btn:hover { color: var(--text); border-color: var(--accent); }
   .upd { background: var(--warn-bg); color: var(--warn); }
   .run { background: var(--accent-bg); color: var(--accent); max-width: 360px; overflow: hidden; text-overflow: ellipsis; }
   .off { background: var(--danger-bg); color: var(--danger); }

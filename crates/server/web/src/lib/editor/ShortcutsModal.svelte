@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t, tr } from '../i18n.svelte';
   let {
     meta,
     keys,
@@ -19,11 +20,11 @@
 </script>
 
 <div class="help-wrap" role="presentation" onclick={onClose}>
-  <div class="help key-dlg" role="dialog" aria-label="快捷键设置" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={() => {}}>
+  <div class="help key-dlg" role="dialog" aria-label={t('editor.shortcutsTitle')} tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={() => {}}>
     <div class="row" style="margin-bottom:8px">
-      <b class="grow">快捷键设置（点击按键即可自定义）</b>
-      <button class="link small" onclick={onReset}>恢复默认</button>
-      <button class="link small" onclick={onClose}>关闭</button>
+      <b class="grow">{t('editor.shortcutsTitle')}</b>
+      <button class="link small" onclick={onReset}>{t('common.resetDefault')}</button>
+      <button class="link small" onclick={onClose}>{t('common.close')}</button>
     </div>
     <table>
       <tbody>
@@ -35,15 +36,15 @@
                 class="kbd-btn"
                 class:rec={recordingKey === m.id}
                 onclick={() => onToggleRecord(m.id)}
-                title="点击后按下新快捷键（Esc 取消）"
-              >{recordingKey === m.id ? '请按下按键…' : formatCombo(keys[m.id])}</button>
+                title={t('editor.shortcutsRecordHint')}
+              >{recordingKey === m.id ? t('editor.pressKey') : formatCombo(keys[m.id])}</button>
             </td>
           </tr>
         {/each}
       </tbody>
     </table>
     <div class="muted small" style="margin-top:8px; border-top:1px solid var(--border); padding-top:6px">
-      固定快捷键：<span class="kbd">Ctrl+1~9</span> 采用候选 · <span class="kbd">Ctrl+Shift+1~9</span> 插入占位符 · <span class="kbd">↑ ↓</span> 切换条目（输入框内加 Alt） · <span class="kbd">Ctrl+F</span> 搜索 · <span class="kbd">Esc</span> 撤销修改
+      {tr('固定快捷键：', 'Fixed: ')}<span class="kbd">Ctrl+1~9</span> {tr('采用候选', 'Adopt suggestion')} · <span class="kbd">Ctrl+Shift+1~9</span> {tr('插入占位符', 'Insert placeholder')} · <span class="kbd">↑ ↓</span> {tr('切换条目（输入框内加 Alt）', 'Navigate (Alt in input)')} · <span class="kbd">Ctrl+F</span> {t('common.search')} · <span class="kbd">Esc</span> {tr('撤销修改', 'Revert')}
     </div>
   </div>
 </div>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t, tr } from '../i18n.svelte';
   import type { PromptPreview } from '../types';
 
   let {
@@ -15,27 +16,27 @@
 </script>
 
 <div class="help-wrap" role="presentation" onclick={onClose}>
-  <div class="help prompt-dlg" role="dialog" aria-label="Prompt 预览" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={() => {}}>
+  <div class="help prompt-dlg" role="dialog" aria-label={t('editor.promptTitle')} tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={() => {}}>
     <div class="row" style="margin-bottom:8px">
-      <b class="grow">Prompt 实时预览</b>
+      <b class="grow">{t('editor.promptTitle')}</b>
       <span class="muted small">
-        {prompt.engine_id ? `${prompt.engine_id} (${prompt.model ?? '—'})` : '默认模板（未启用大模型）'}
-        {#if prompt.thinking} · 思考: {prompt.thinking}{/if}
-        · 术语 {prompt.terms_count} · 参考 {prompt.examples_count}{#if prompt.related_count} · 同实体 {prompt.related_count}{/if} · 占位符 {prompt.placeholders_count} · 约 {prompt.est_tokens} tokens
+        {prompt.engine_id ? `${prompt.engine_id} (${prompt.model ?? '—'})` : tr('默认模板（未启用大模型）', 'Default template (no LLM enabled)')}
+        {#if prompt.thinking} · {tr('思考', 'Thinking')}: {prompt.thinking}{/if}
+        · {tr('术语', 'Terms')} {prompt.terms_count} · {tr('参考', 'Examples')} {prompt.examples_count}{#if prompt.related_count} · {tr('同实体', 'Related')} {prompt.related_count}{/if} · {tr('占位符', 'Placeholders')} {prompt.placeholders_count} · ~{prompt.est_tokens} tokens
       </span>
       {#if onEditBrief}
-        <button class="link" onclick={() => { onClose(); onEditBrief(); }}>编辑背景</button>
+        <button class="link" onclick={() => { onClose(); onEditBrief(); }}>{t('editor.editBrief')}</button>
       {/if}
-      <button class="link" onclick={onClose}>关闭</button>
+      <button class="link" onclick={onClose}>{t('common.close')}</button>
     </div>
     <div class="row small" style="margin-bottom:4px">
       <span class="muted grow">System Prompt</span>
-      <button class="link" onclick={() => onCopy(prompt.system_prompt, ' System Prompt')}>复制</button>
+      <button class="link" onclick={() => onCopy(prompt.system_prompt, ' System Prompt')}>{t('common.copy')}</button>
     </div>
     <textarea class="input prompt-ta" readonly value={prompt.system_prompt}></textarea>
     <div class="row small" style="margin:8px 0 4px">
       <span class="muted grow">User Message (JSON)</span>
-      <button class="link" onclick={() => onCopy(prompt.user_message, ' User Message')}>复制</button>
+      <button class="link" onclick={() => onCopy(prompt.user_message, ' User Message')}>{t('common.copy')}</button>
     </div>
     <textarea class="input prompt-ta small-ta" readonly value={prompt.user_message}></textarea>
   </div>

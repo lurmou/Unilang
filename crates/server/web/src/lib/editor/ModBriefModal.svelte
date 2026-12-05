@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from '../api';
   import { toast } from '../app.svelte';
+  import { t, tr } from '../i18n.svelte';
 
   let {
     modId,
@@ -115,46 +116,46 @@
 </script>
 
 <div class="help-wrap" role="presentation" onclick={onClose}>
-  <div class="help brief-dlg" role="dialog" aria-label="游戏与 Mod 背景设定" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={() => {}}>
+  <div class="help brief-dlg" role="dialog" aria-label={t('editor.briefTitle')} tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={() => {}}>
     <div class="row" style="margin-bottom:10px;gap:8px">
-      <b class="grow">背景与风格设定<span class="q" title="游戏官方背景（同游戏所有 Mod 共享）与当前 Mod 背景会自动注入批量大模型翻译、单条 AI 助手、AI 批量巡检与 Prompt 预览">?</span></b>
+      <b class="grow">{t('editor.briefTitle')}<span class="q" title={tr('游戏官方背景（同游戏所有 Mod 共享）与当前 Mod 背景会自动注入批量大模型翻译、单条 AI 助手、AI 批量巡检与 Prompt 预览', 'Game & Mod briefs are auto-injected into batch LLM translation, AI assistant, QA review, and Prompt preview')}>?</span></b>
       {#if appid.trim() || wid.trim()}
-        <button class="btn sm" disabled={fetchingGame || fetchingMod} onclick={fetchBoth}>{fetchingGame || fetchingMod ? '拉取中…' : '一键拉取官方 + 工坊'}</button>
+        <button class="btn sm" disabled={fetchingGame || fetchingMod} onclick={fetchBoth}>{fetchingGame || fetchingMod ? t('editor.briefFetching') : t('editor.briefFetchBoth')}</button>
       {/if}
-      <button class="link" onclick={onClose}>关闭</button>
+      <button class="link" onclick={onClose}>{t('common.close')}</button>
     </div>
 
     <div class="sec">
       <div class="row small" style="gap:6px;margin-bottom:6px">
-        <b>游戏官方背景 · {gameId}</b>
+        <b>{t('editor.briefGame', { game: gameId })}</b>
         <span class="grow"></span>
         <input class="input" style="width:120px" bind:value={appid} placeholder="Steam AppID" />
-        <button class="btn sm" disabled={fetchingGame} onclick={fetchGameSteam}>{fetchingGame ? '拉取中…' : '拉取官方简介'}</button>
+        <button class="btn sm" disabled={fetchingGame} onclick={fetchGameSteam}>{fetchingGame ? t('editor.briefFetching') : t('editor.briefFetchGame')}</button>
       </div>
       <textarea
         class="input brief-ta"
         bind:value={gameBrief}
-        placeholder="游戏官方简介 / 翻译风格"
+        placeholder={t('editor.briefGamePlaceholder')}
       ></textarea>
     </div>
 
     <div class="sec" style="margin-top:10px">
       <div class="row small" style="gap:6px;margin-bottom:6px">
-        <b>当前 Mod 背景 · {modName}</b>
+        <b>{t('editor.briefMod', { mod: modName })}</b>
         <span class="grow"></span>
-        <input class="input" style="width:140px" bind:value={wid} placeholder="创意工坊 ID" />
-        <button class="btn sm" disabled={fetchingMod} onclick={fetchModSteam}>{fetchingMod ? '拉取中…' : '拉取工坊简介'}</button>
+        <input class="input" style="width:140px" bind:value={wid} placeholder="Workshop ID" />
+        <button class="btn sm" disabled={fetchingMod} onclick={fetchModSteam}>{fetchingMod ? t('editor.briefFetching') : t('editor.briefFetchMod')}</button>
       </div>
       <textarea
         class="input brief-ta"
         bind:value={brief}
-        placeholder="Mod 简介 / 用词风格"
+        placeholder={t('editor.briefModPlaceholder')}
       ></textarea>
     </div>
 
     <div class="row" style="justify-content:flex-end;gap:8px;margin-top:10px">
-      <button class="btn sm" onclick={onClose}>取消</button>
-      <button class="btn sm pri" disabled={saving} onclick={save}>{saving ? '保存中…' : '保存'}</button>
+      <button class="btn sm" onclick={onClose}>{t('common.cancel')}</button>
+      <button class="btn sm pri" disabled={saving} onclick={save}>{saving ? t('common.saving') : t('common.save')}</button>
     </div>
   </div>
 </div>

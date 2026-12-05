@@ -1,10 +1,12 @@
 <script lang="ts">
   import { MOD_STATUS, type ModStatus } from './types';
+  import { modStatusLabel } from './i18n.svelte';
   let { status }: { status: ModStatus } = $props();
   const s = $derived(MOD_STATUS[status] ?? { label: status, cls: 'new' });
+  const label = $derived(modStatusLabel(status));
 </script>
 
-<span class="pill {s.cls}">{s.label}</span>
+<span class="pill {s.cls}">{label}</span>
 
 <style>
   .new { background: var(--panel2); color: var(--muted); }

@@ -2,6 +2,7 @@
   // 个人汉化包：自己玩游戏时，把启用的 mod 里缺中文的条目补上，打成一个包放在加载列表最后。
   import { api } from '../lib/api';
   import { app, submit, toast } from '../lib/app.svelte';
+  import { t, tr } from '../lib/i18n.svelte';
   import Icon from '../lib/Icon.svelte';
   import { when, wan, type Settings } from '../lib/types';
 
@@ -56,7 +57,7 @@
     if (!id) return;
     const g = games.find((x) => x.id === id);
     if (!g?.game_dir) {
-      mods = '在 Steam 库里没找到这个游戏';
+      mods = t('play.notFoundInSteam');
       return;
     }
     load(id, true);
@@ -85,8 +86,8 @@
   function fromText(q: Plan | undefined) {
     if (!q) return '';
     const parts: string[] = [];
-    if (q.covered) parts.push(q.from ?? '其他包');
-    if (q.packed) parts.push(`库里已译 ${q.packed} 条`);
+    if (q.covered) parts.push(q.from ?? t('play.otherPack'));
+    if (q.packed) parts.push(t('play.fromDb', { n: q.packed }));
     return parts.join(' + ') || '—';
   }
 
@@ -106,7 +107,7 @@
     submit({ kind: 'play_sync', game, no_engines: !useMt || noMt });
   }
   function uninstall() {
-    if (game && confirm('卸载个人汉化包，并从加载列表移除？\n\n加载列表会先备份。以后可以随时重新安装。')) submit({ kind: 'play_remove', game });
+    if (game && confirm(t('play.uninstallConfirm'))) submit({ kind: 'play_remove', game });
   }
   async function setAuto(on: boolean) {
     if (!settings || !game) return;
@@ -118,26 +119,26 @@
     }
   }
 
-  const btnText = $derived(installed ? '更新汉化包' : '安装汉化包');
+  const btnText = $derived(installed ? t('play.btnUpdate') : t('play.btnInstall'));
   const nothing = $derived(!!p && missing + packed === 0);
 </script>
 
 <div class="page play">
   <div class="row head">
-    <h2>个人汉化包</h2>
+    <h2>{t('play.title')}</h2>
     <span class="helpwrap">
-      <button class="q" aria-expanded={showHelp} aria-label="这是什么" onclick={() => (showHelp = !showHelp)}>?</button>
+      <button class="q" aria-expanded={showHelp} aria-label={t('play.whatIsThis')} onclick={() => (showHelp = !showHelp)}>?</button>
       {#if showHelp}
-        <button class="scrim" aria-label="关闭" onclick={() => (showHelp = false)}></button>
+        <button class="scrim" aria-label={t('common.close')} onclick={() => (showHelp = false)}></button>
         <div class="pop" role="dialog">
-          <b>给自己玩游戏用的。</b>把你启用的 mod 里还没中文的条目补上，打成一个「Unilang 自动汉化」包，放在加载列表最后。不改任何原 mod 文件，随时可卸载。
-          <br /><br />给作者交稿请用 <b>编辑 → 导出给作者</b>。
+          <b>{t('play.helpBold')}</b>{t('play.helpBody')}
+          <br /><br />{t('play.helpAuthor')} <b>{t('play.helpAuthorPath')}</b>.
         </div>
       {/if}
     </span>
     <span class="grow"></span>
     {#if games.length > 1}
-      <select class="input" style="width:170px" bind:value={game} aria-label="游戏">
+      <select class="input" style="width:170px" bind:value={game} aria-label={t('common.game')}>
         {#each games as g}<option value={g.id}>{gameName(g.id)}</option>{/each}
       </select>
     {:else if game}<span class="muted">{gameName(game)}</span>{/if}
@@ -146,93 +147,93 @@
   {#if typeof mods === 'string'}
     <div class="error">{mods}</div>
   {:else if !m}
-    <div class="muted">读取中…</div>
+    <div class="muted">{t('common.loading')}</div>
   {:else}
     <div class="status">
-      <div class="kv"><span>状态</span><span class="big" class:ok={installed}>{installed ? '已安装' : '未安装'}</span></div>
+      <div class="kv"><span>{t('play.status')}</span><span class="big" class:ok={installed}>{installed ? t('board.installed') : t('board.notInstalled')}</span></div>
       {#if installed && p?.pack}
-        <div class="kv"><span>包里</span><b>{p.pack.entries} 条</b></div>
-        <div class="kv"><span>上次更新</span><b>{when(p.pack.updated_at)}</b></div>
+        <div class="kv"><span>{t('play.inPack')}</span><b>{t('common.units', { n: p.pack.entries })}</b></div>
+        <div class="kv"><span>{t('play.lastUpdated')}</span><b>{when(p.pack.updated_at)}</b></div>
       {:else}
-        <div class="kv"><span>启用的 mod</span><b>{rows.length}</b></div>
+        <div class="kv"><span>{t('play.enabledMods')}</span><b>{rows.length}</b></div>
       {/if}
       {#if p}
-        <div class="kv"><span>已有中文</span><b>{coveredMods} 个</b></div>
-        <div class="kv"><span>需要补</span><b class:warn={missing > 0}>{needMods} 个{missing ? ` · ${missing} 条` : ''}</b></div>
+        <div class="kv"><span>{t('play.covered')}</span><b>{t('play.coveredCount', { n: coveredMods })}</b></div>
+        <div class="kv"><span>{t('play.needFill')}</span><b class:warn={missing > 0}>{t('play.coveredCount', { n: needMods })}{missing ? ` · ${t('common.units', { n: missing })}` : ''}</b></div>
       {:else if typeof pv !== 'string'}
-        <div class="kv"><span>需要补</span><b class="muted">计算中…</b></div>
+        <div class="kv"><span>{t('play.needFill')}</span><b class="muted">{t('common.calculating')}</b></div>
       {/if}
       <span class="grow"></span>
       <div class="side">
-        {#if running}<span class="pill warn">游戏运行中 · 退出后才能{installed ? '更新' : '安装'}</span>{/if}
-        <span class="muted tiny" title={m.game_dir}>游戏目录 {m.game_dir}</span>
-        <button class="ib sm box" onclick={() => game && submit({ kind: 'vanilla', game })} title="导入游戏本体官方中文到翻译记忆与术语库" aria-label="导入本体官译"><Icon name="download" size={13} /></button>
+        {#if running}<span class="pill warn">{t('play.runningWarn', { act: installed ? t('play.actUpdate') : t('play.actInstall') })}</span>{/if}
+        <span class="muted tiny" title={m.game_dir}>{t('play.gameDir', { dir: m.game_dir })}</span>
+        <button class="ib sm box" onclick={() => game && submit({ kind: 'vanilla', game })} title={t('play.importVanillaTitle')} aria-label={t('play.importVanillaLabel')}><Icon name="download" size={13} /></button>
       </div>
     </div>
 
     <table class="grid">
       <thead><tr>
-        <th style="width:34px" title="取消勾选：这个 mod 不进汉化包"></th>
-        <th>启用的 mod</th>
-        <th title="已经提供中文的包；Unilang 不会覆盖它">中文从哪来</th>
-        <th class="num" title="mod 的英文条目数">条目</th>
-        <th style="width:140px" title="绿：已有中文　蓝：库里已译，会进包　黄：还缺">覆盖</th>
-        <th class="num" title="安装时用翻译记忆和机翻补">还缺</th>
+        <th style="width:34px" title={tr('取消勾选：这个 mod 不进汉化包', 'Uncheck to exclude this mod')}></th>
+        <th>{t('play.colMod')}</th>
+        <th title={t('play.colFromHint')}>{t('play.colFrom')}</th>
+        <th class="num" title={t('play.colKeysHint')}>{t('play.colKeys')}</th>
+        <th style="width:140px" title={t('play.colCoverageHint')}>{t('play.colCoverage')}</th>
+        <th class="num" title={t('play.colMissingHint')}>{t('play.colMissing')}</th>
         <th></th>
       </tr></thead>
       <tbody>
         {#each tableRows as x (x.root)}
           {@const q = planOf(x)}
           <tr class:off={x.excluded}>
-            <td><input type="checkbox" checked={!x.excluded} onchange={(e) => setExcluded(x, !(e.currentTarget as HTMLInputElement).checked)} aria-label="汉化 {x.name}" /></td>
-            <td>{x.name}{#if q?.has_update}<span class="pill info">有更新</span>{/if}<div class="muted tiny">{x.workshop_id ? '创意工坊 ' + x.workshop_id : '本地'}</div></td>
+            <td><input type="checkbox" checked={!x.excluded} onchange={(e) => setExcluded(x, !(e.currentTarget as HTMLInputElement).checked)} aria-label={x.name} /></td>
+            <td>{x.name}{#if q?.has_update}<span class="pill info">{t('modStatus.has_update')}</span>{/if}<div class="muted tiny">{x.workshop_id ? `${t('common.workshop')} ${x.workshop_id}` : t('common.local')}</div></td>
             {#if x.excluded}
-              <td class="muted small" colspan="5">不汉化</td>
+              <td class="muted small" colspan="5">{t('play.excluded')}</td>
             {:else if q}
               <td class="small" class:muted={!q.packed}>{fromText(q)}</td>
               <td class="num">{q.keys}</td>
-              <td><div class="mini" title="已有中文 {q.covered} · 进包 {q.packed} · 还缺 {q.missing}">
+              <td><div class="mini" title={tr(`已有中文 ${q.covered} · 进包 ${q.packed} · 还缺 ${q.missing}`, `Covered ${q.covered} · Packed ${q.packed} · Missing ${q.missing}`)}>
                 <i style="width:{(q.covered * 100) / Math.max(q.keys, 1)}%;background:var(--ok)"></i>
                 <i style="width:{(q.packed * 100) / Math.max(q.keys, 1)}%;background:var(--accent)"></i>
                 <i style="width:{(q.missing * 100) / Math.max(q.keys, 1)}%;background:var(--warn)"></i>
               </div></td>
               <td class="num" class:warn={q.missing > 0} class:ok={q.missing === 0}>{q.missing}</td>
-              <td>{#if q.mod_id && q.missing > 0}<a class="ib sm" href={'#/mod/' + q.mod_id + '?f=untranslated'} title="查看未翻译条目" aria-label="查看条目"><Icon name="jump" size={13} /></a>{/if}</td>
+              <td>{#if q.mod_id && q.missing > 0}<a class="ib sm" href={'#/mod/' + q.mod_id + '?f=untranslated'} title={tr('查看未翻译条目', 'View untranslated units')} aria-label={tr('查看条目', 'View units')}><Icon name="jump" size={13} /></a>{/if}</td>
             {:else if p}
               <td class="muted small" colspan="5">{skipWhy(x) ?? ''}</td>
             {:else}
-              <td class="muted small" colspan="5">{typeof pv === 'string' ? '' : '计算中…'}</td>
+              <td class="muted small" colspan="5">{typeof pv === 'string' ? '' : t('common.calculating')}</td>
             {/if}
           </tr>
         {:else}
-          <tr><td colspan="7" class="muted">游戏里没有启用 mod。</td></tr>
+          <tr><td colspan="7" class="muted">{t('play.noMods')}</td></tr>
         {/each}
       </tbody>
     </table>
-    {#if pureZh.length}<div class="muted tiny note">另有 {pureZh.length} 个纯汉化包（{pureZh.map((x) => x.name).join('、')}）没有英文，不需要处理。</div>{/if}
-    {#if typeof pv === 'string'}<div class="error small note">预览失败：{pv}</div>{/if}
+    {#if pureZh.length}<div class="muted tiny note">{t('play.pureZhNote', { n: pureZh.length, names: pureZh.map((x) => x.name).join(', ') })}</div>{/if}
+    {#if typeof pv === 'string'}<div class="error small note">{t('play.previewFailed', { err: pv })}</div>{/if}
 
     <div class="foot">
       {#if !p}
-        <span class="small muted">正在计算要补多少…</span>
+        <span class="small muted">{t('play.calcMissing')}</span>
       {:else if nothing}
-        <span class="small">都有中文了{installed ? '，汉化包里没有要更新的' : '，不需要汉化包'}</span>
+        <span class="small">{installed ? t('play.allCoveredInstalled') : t('play.allCoveredNew')}</span>
       {:else if missing === 0}
-        <span class="small">把库里已译的 <b>{packed}</b> 条打进包，不用机翻</span>
+        <span class="small">{t('play.packOnly', { n: packed })}</span>
       {:else if noMt || !useMt}
-        <span class="small">补 <b>{missing}</b> 条：只用翻译记忆{#if noMt} · <a href="#/engines">添加机翻引擎</a>可以补得更全{/if}</span>
+        <span class="small">{t('play.tmOnly', { n: missing })}{#if noMt} · <a href="#/engines">{t('play.addEngines')}</a> {t('play.addEnginesSuffix')}{/if}</span>
       {:else}
-        <span class="small">补 <b>{missing}</b> 条：先用翻译记忆，剩下的机翻（最多约 {wan(missingChars)} 字 · <span class:warn={!budgetOk}>{budgetOk ? '本月额度够' : '本月额度可能不够'}</span>）</span>
+        <span class="small">{tr(`补 ${missing} 条：先用翻译记忆，剩下的机翻（最多约 ${wan(missingChars)} 字 · `, `Fill ${missing} units: TM first, then MT/LLM (~${missingChars} chars max · `)}<span class:warn={!budgetOk}>{budgetOk ? tr('本月额度够', 'Quota OK') : tr('本月额度可能不够', 'Quota may be low')}</span>)</span>
       {/if}
       <span class="grow"></span>
       {#if installed}
-        <label class="small row chk" title="后台定时检查 mod 更新后自动补；游戏运行时会跳过"><input type="checkbox" checked={auto} onchange={(e) => setAuto((e.currentTarget as HTMLInputElement).checked)} />自动更新</label>
+        <label class="small row chk" title={t('play.autoUpdateHint')}><input type="checkbox" checked={auto} onchange={(e) => setAuto((e.currentTarget as HTMLInputElement).checked)} />{t('play.autoUpdate')}</label>
       {/if}
       {#if p && missing > 0 && !noMt}
-        <label class="small row chk"><input type="checkbox" bind:checked={useMt} />用机翻</label>
+        <label class="small row chk"><input type="checkbox" bind:checked={useMt} />{t('play.useMt')}</label>
       {/if}
-      {#if installed}<button class="btn ghost" disabled={!!running} onclick={uninstall}>卸载</button>{/if}
-      <button class="btn pri" disabled={!!running || !p || (nothing && !installed)} title={running ? '先退出游戏' : undefined} onclick={install}>{btnText}</button>
+      {#if installed}<button class="btn ghost" disabled={!!running} onclick={uninstall}>{t('play.uninstall')}</button>{/if}
+      <button class="btn pri" disabled={!!running || !p || (nothing && !installed)} title={running ? t('play.exitGameFirst') : undefined} onclick={install}>{btnText}</button>
     </div>
   {/if}
 </div>

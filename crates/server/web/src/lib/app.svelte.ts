@@ -1,6 +1,7 @@
 // 全局状态：概况、任务、路由、连接状态、提示消息。
 
 import { api, initSession, loginApi, logoutApi, subscribe } from './api';
+import { t } from './i18n.svelte';
 import type { Job, Overview } from './types';
 
 export const app = $state({
@@ -85,11 +86,11 @@ export async function submit(kind: Record<string, unknown>, opts?: { autoOpen?: 
   try {
     const job = await api.post<Job>('/api/jobs', kind);
     if (opts?.autoOpen) autoOpenImportJobs.add(job.id);
-    toast('已加入任务：' + job.label);
+    toast(t('app.jobQueued', { label: job.label }));
     upsertJob(job);
     return job;
   } catch (e) {
-    toast('无法提交：' + (e as Error).message);
+    toast(t('app.jobSubmitFailed', { err: (e as Error).message }));
     return null;
   }
 }
@@ -113,7 +114,7 @@ async function connectAuthed() {
         const prev = app.jobs.find((j) => j.id === msg.job!.id);
         upsertJob(msg.job);
         if (prev && prev.state !== msg.job.state && (msg.job.state === 'done' || msg.job.state === 'failed') && !msg.job.scheduled) {
-          toast((msg.job.state === 'done' ? '完成：' : '失败：') + msg.job.label);
+          toast(msg.job.state === 'done' ? t('app.jobDone', { label: msg.job.label }) : t('app.jobFailed', { label: msg.job.label }));
         }
         if (msg.job.state === 'done' && autoOpenImportJobs.has(msg.job.id)) {
           autoOpenImportJobs.delete(msg.job.id);

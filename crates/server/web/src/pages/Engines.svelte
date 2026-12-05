@@ -2,6 +2,7 @@
   // 翻译引擎：分组选择、OpenAI 兼容厂商预设胶囊、/models 主动探测、单/批量测活与占位符试翻校验。
   import { api } from '../lib/api';
   import { app, go, toast } from '../lib/app.svelte';
+  import { t, tr } from '../lib/i18n.svelte';
   import Icon from '../lib/Icon.svelte';
   import {
     wan,
@@ -100,12 +101,12 @@
   // ── 行状态 ──
   type Pill = { cls: string; text: string; tip?: string; fix?: boolean };
   function pill(e: EngineRow): Pill {
-    if (!e.enabled) return { cls: '', text: '已关闭' };
-    if (e.exhausted) return { cls: 'warn', text: `本月用完 · ${nextReset()}恢复`, tip: e.exhausted_note ?? undefined };
+    if (!e.enabled) return { cls: '', text: t('common.disabled') };
+    if (e.exhausted) return { cls: 'warn', text: tr(`本月用完 · ${nextReset()}恢复`, `Exhausted · resets ${nextReset()}`), tip: e.exhausted_note ?? undefined };
     if (e.kind === 'openai' && isLocal(e.base_url)) {
       const svc = localServiceOf(e.base_url);
-      if (svc === 'ollama' && data && !data.ollama) return { cls: '', text: '未连接', tip: '本机 Ollama (11434) 未运行' };
-      if (svc === 'lmstudio' && data && !data.lmstudio) return { cls: '', text: '未连接', tip: '本机 LM Studio (1234) 未运行' };
+      if (svc === 'ollama' && data && !data.ollama) return { cls: '', text: t('engines.statusDisconnected'), tip: tr('本机 Ollama (11434) 未运行', 'Local Ollama (11434) is not running') };
+      if (svc === 'lmstudio' && data && !data.lmstudio) return { cls: '', text: t('engines.statusDisconnected'), tip: tr('本机 LM Studio (1234) 未运行', 'Local LM Studio (1234) is not running') };
     }
     if (e.error) {
       return {
@@ -116,14 +117,14 @@
       };
     }
     if (e.limit && e.used / e.limit > 0.9) {
-      return { cls: 'warn', text: '快用完', tip: `本月还剩 ${wan(Math.max(e.limit - e.used, 0))} 字` };
+      return { cls: 'warn', text: t('engines.statusNearLimit'), tip: tr(`本月还剩 ${wan(Math.max(e.limit - e.used, 0))} 字`, `${Math.max(e.limit - e.used, 0)} chars left this month`) };
     }
-    return { cls: 'ok', text: '可用' };
+    return { cls: 'ok', text: t('engines.statusAvailable') };
   }
 
   function sub(e: EngineRow) {
     if (e.kind === 'openai') {
-      return [e.model, isLocal(e.base_url) ? '本机' : hostOf(e.base_url)].filter(Boolean).join(' · ');
+      return [e.model, isLocal(e.base_url) ? t('common.local') : hostOf(e.base_url)].filter(Boolean).join(' · ');
     }
     return [KIND_NAME[e.kind], e.region].filter(Boolean).join(' · ');
   }
@@ -375,11 +376,11 @@
   const keyless = (f: Form) => f.kind === 'openai' && isLocal(f.base_url);
   const limitBad = (f: Form) => !!f.limit.trim() && !(Number(f.limit) >= 0);
   const missing = (f: Form) => {
-    if (!/^[A-Za-z0-9_-]{1,40}$/.test(f.id)) return '名称只能用字母、数字、- 和 _';
-    if (f.kind === 'openai' && (!f.base_url.trim() || !f.model.trim())) return '请填接口地址和模型名';
-    if (!keyless(f) && !f.key.trim() && !f.keyHint) return '请填 ' + (f.preset?.keyLabel ?? 'API Key');
-    if (needsSecret(f) && !f.secret.trim() && !f.secretHint) return '请填 ' + (f.preset?.secretLabel ?? '第二个密钥');
-    if (limitBad(f)) return '上限要填数字';
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(f.id)) return tr('名称只能用字母、数字、- 和 _', 'Name may only contain letters, digits, - and _');
+    if (f.kind === 'openai' && (!f.base_url.trim() || !f.model.trim())) return tr('请填接口地址和模型名', 'Base URL and Model are required');
+    if (!keyless(f) && !f.key.trim() && !f.keyHint) return tr('请填 ', 'Required: ') + (f.preset?.keyLabel ?? 'API Key');
+    if (needsSecret(f) && !f.secret.trim() && !f.secretHint) return tr('请填 ', 'Required: ') + (f.preset?.secretLabel ?? 'Secret');
+    if (limitBad(f)) return tr('上限要填数字', 'Limit must be a number');
     return '';
   };
 
@@ -603,7 +604,7 @@
     saving = true;
     try {
       await api.put(`/api/engines/${form.id}`, body(form));
-      toast(form.isNew ? `已添加 ${form.id}` : '已保存');
+      toast(form.isNew ? tr(`已添加 ${form.id}`, `Added ${form.id}`) : t('common.saved'));
       close();
       reload();
     } catch (e) {
@@ -615,7 +616,7 @@
 
   async function remove() {
     if (!form || form.isNew) return;
-    if (!confirm(`删除引擎「${form.id}」？\n\n钥匙串里的密钥会保留，以后加回同名引擎可以直接用。`)) return;
+    if (!confirm(tr(`删除引擎「${form.id}」？\n\n钥匙串里的密钥会保留，以后加回同名引擎可以直接用。`, `Delete engine "${form.id}"?\n\nSaved keychain credentials will be kept for reuse.`))) return;
     try {
       await api.del(`/api/engines/${form.id}`);
       close();
@@ -645,40 +646,40 @@
 
 <div class="page" class:withside={!!form || (picking && items.length > 0)}>
   <div class="row head">
-    <h2>翻译引擎</h2>
-    {#if items.length}<span class="muted small">{data?.month} 已用 {wan(usedTotal)} 字{#if tokensTotal > 0} · {fmtTok(tokensTotal)} tokens{/if}</span>{/if}
+    <h2>{t('engines.title')}</h2>
+    {#if items.length}<span class="muted small">{tr(`${data?.month} 已用 ${wan(usedTotal)} 字`, `${data?.month} used ${usedTotal} chars`)}{#if tokensTotal > 0} · {fmtTok(tokensTotal)} tokens{/if}</span>{/if}
     <span class="grow"></span>
     {#if items.length}
-      <button class="ib box" disabled={checkingLocal} onclick={refreshLocal} title={checkingLocal ? '检测中…' : '重新检测本机 Ollama (11434) 与 LM Studio (1234)'} aria-label="刷新本地检测">
+      <button class="ib box" disabled={checkingLocal} onclick={refreshLocal} title={checkingLocal ? t('engines.checking') : tr('重新检测本机 Ollama (11434) 与 LM Studio (1234)', 'Rescan local Ollama (11434) & LM Studio (1234)')} aria-label={t('engines.refreshLocal')}>
         <Icon name="refresh" size={14} />
       </button>
-      <button class="ib pri" onclick={() => { form = null; picking = true; }} title="添加翻译引擎" aria-label="添加引擎"><Icon name="plus" size={15} /></button>
+      <button class="ib pri" onclick={() => { form = null; picking = true; }} title={t('engines.addEngineTitle')} aria-label={t('engines.addEngine')}><Icon name="plus" size={15} /></button>
     {/if}
   </div>
 
   {#if loadErr}
     <div class="error">{loadErr}</div>
   {:else if !data}
-    <div class="muted">读取中…</div>
+    <div class="muted">{t('common.loading')}</div>
   {:else if items.length === 0}
     <!-- 第一次：空页面直接按 AI 大模型 / 传统机翻 分组引导 -->
     <div class="empty-guide">
-      <h3>添加一个翻译引擎</h3>
+      <h3>{t('engines.addGuide')}</h3>
       {@render picker()}
       <div class="skip-row">
         <button type="button" class="link muted small" onclick={() => go('#/board')}>
-          暂不添加 →
+          {t('engines.skipAdd')}
         </button>
       </div>
     </div>
   {:else}
-    {@render lane('机翻', '', mtList, '↓')}
+    {@render lane(t('engines.laneMt'), '', mtList, '↓')}
     {#if llmList.length}
-      {@render lane('大模型', '', llmList, '↓')}
+      {@render lane(t('engines.laneLlm'), '', llmList, '↓')}
     {:else}
       <div class="lane">
-        <div class="lane-h"><h3>大模型</h3></div>
-        <button class="btn sm" onclick={() => { form = null; picking = true; }}>＋ 添加大模型</button>
+        <div class="lane-h"><h3>{t('engines.laneLlm')}</h3></div>
+        <button class="btn sm" onclick={() => { form = null; picking = true; }}>{t('engines.addLlm')}</button>
       </div>
     {/if}
   {/if}
@@ -713,13 +714,13 @@
         </span>
         <div class="usage" title={e.llm ? `本月请求 ${e.requests ?? 0} 次 · 发送 ${e.used} 字${(e.prompt_tokens ?? 0) + (e.completion_tokens ?? 0) > 0 ? ` · 输入 ${e.prompt_tokens ?? 0} / 输出 ${e.completion_tokens ?? 0} tokens` : ''}` : '本月发送的字数（缓存命中的不算）'}>
           {#if e.kind === 'openai' && isLocal(e.base_url)}
-            <span>{(e.prompt_tokens ?? 0) + (e.completion_tokens ?? 0) > 0 ? `${fmtTok((e.prompt_tokens ?? 0) + (e.completion_tokens ?? 0))} tok · 本地` : '不计费'}</span>
+            <span>{(e.prompt_tokens ?? 0) + (e.completion_tokens ?? 0) > 0 ? `${fmtTok((e.prompt_tokens ?? 0) + (e.completion_tokens ?? 0))} tok · ${t('common.local')}` : t('engines.localFree')}</span>
           {:else if e.llm && (e.prompt_tokens ?? 0) + (e.completion_tokens ?? 0) > 0}
             <span>{fmtTok((e.prompt_tokens ?? 0) + (e.completion_tokens ?? 0))} tok</span>
-            <span class="tiny">入 {fmtTok(e.prompt_tokens ?? 0)} · 出 {fmtTok(e.completion_tokens ?? 0)}</span>
+            <span class="tiny">{tr(`入 ${fmtTok(e.prompt_tokens ?? 0)} · 出 ${fmtTok(e.completion_tokens ?? 0)}`, `in ${fmtTok(e.prompt_tokens ?? 0)} · out ${fmtTok(e.completion_tokens ?? 0)}`)}</span>
           {:else}
             <div class="bar" class:full={e.exhausted}><i style="width:{e.limit ? Math.min(100, (e.used * 100) / e.limit) : 0}%"></i></div>
-            <span>{wan(e.used)} / {e.limit ? wan(e.limit) : '不限'}</span>
+            <span>{wan(e.used)} / {e.limit ? wan(e.limit) : t('engines.unlimited')}</span>
           {/if}
         </div>
         <button class="sw" class:off={!e.enabled} role="switch" aria-checked={e.enabled} aria-label="启用 {e.id}" title={e.enabled ? '点一下关闭' : '点一下启用'} onclick={(ev) => { ev.stopPropagation(); toggle(e); }}></button>
@@ -742,7 +743,7 @@
       <span class="pill tag {p.tagCls}">{p.tag}</span>
       {#if p.localService}
         <span class="pill tiny-pill {running ? 'ok' : ''}">
-          {running ? (modelCount != null ? `● 在线 · ${modelCount} 个模型` : '● 在线') : '○ 未检测到'}
+          {running ? (modelCount != null ? tr(`● 在线 · ${modelCount} 个模型`, `● Online · ${modelCount} models`) : t('engines.online')) : t('engines.notDetected')}
         </span>
       {/if}
     </div>
@@ -757,14 +758,14 @@
             class="btn sm pri"
             disabled={quickEnabling === p.id}
             onclick={(ev) => { ev.stopPropagation(); quickEnableLocal(p); }}
-          >{quickEnabling === p.id ? '启用中…' : '⚡ 一键启用'}</button>
+          >{quickEnabling === p.id ? t('engines.enabling') : t('engines.quickEnable')}</button>
         {:else}
           <button
             type="button"
             class="link tiny"
             disabled={checkingLocal}
             onclick={(ev) => { ev.stopPropagation(); refreshLocal(); }}
-          >{checkingLocal ? '检测中…' : '重新检测'}</button>
+          >{checkingLocal ? t('engines.checking') : t('engines.refreshLocal')}</button>
         {/if}
       {/if}
     </div>
@@ -774,10 +775,10 @@
 {#snippet picker()}
   <div class="pick-group">
     <div class="row pick-head">
-      <span class="pick-title">AI 大模型</span>
+      <span class="pick-title">{t('engines.aiGroup')}</span>
       <span class="grow"></span>
       <button type="button" class="link tiny" disabled={checkingLocal} onclick={refreshLocal}>
-        {checkingLocal ? '检测中…' : '↻ 重新检测'}
+        {checkingLocal ? t('engines.checking') : `↻ ${t('engines.refreshLocal')}`}
       </button>
     </div>
     <div class="choose">
@@ -789,7 +790,7 @@
 
   <div class="pick-group">
     <div class="row pick-head">
-      <span class="pick-title">传统机翻</span>
+      <span class="pick-title">{t('engines.mtGroup')}</span>
     </div>
     <div class="choose">
       {#each MT_PRESETS as p (p.id)}
@@ -801,7 +802,7 @@
 
 {#if picking && items.length > 0 && !form}
   <aside class="drawer">
-    <div class="row"><h3 class="grow">添加引擎</h3><button class="link muted" aria-label="关闭" onclick={close}>✕</button></div>
+    <div class="row"><h3 class="grow">{t('engines.addEngine')}</h3><button class="link muted" aria-label={t('common.close')} onclick={close}>✕</button></div>
     {@render picker()}
   </aside>
 {/if}
@@ -812,19 +813,19 @@
   {@const currentPing = f.model.trim() ? pingMap[f.model.trim()] : undefined}
   <aside class="drawer">
     <div class="row">
-      <h3 class="grow">{f.isNew ? '添加 ' + (f.preset?.name ?? KIND_NAME[f.kind]) : f.id}</h3>
-      {#if f.isNew}<button class="link muted small" onclick={() => { form = null; picking = true; resetProbeState(); }}>← 换一个</button>{/if}
-      <button class="link muted" aria-label="关闭" onclick={close}>✕</button>
+      <h3 class="grow">{f.isNew ? `${t('common.add')} ${f.preset?.name ?? KIND_NAME[f.kind]}` : f.id}</h3>
+      {#if f.isNew}<button class="link muted small" onclick={() => { form = null; picking = true; resetProbeState(); }}>{t('engines.backToPick')}</button>{/if}
+      <button class="link muted" aria-label={t('common.close')} onclick={close}>✕</button>
     </div>
 
     <div class="field">
-      <label for="e-id">名称</label>
+      <label for="e-id">{t('engines.name')}</label>
       <input id="e-id" class="input" bind:value={form.id} disabled={!f.isNew} />
     </div>
 
     {#if f.kind === 'openai'}
       <div class="field">
-        <span class="flabel">厂商快捷预设</span>
+        <span class="flabel">{t('engines.providerPresets')}</span>
         <div class="chips">
           {#each LLM_SERVICES as s (s.id)}
             <button
@@ -839,14 +840,14 @@
             class="chip"
             aria-pressed={activeServiceId(f) === 'custom'}
             onclick={() => pickService('custom')}
-          >自定义</button>
+          >{t('engines.custom')}</button>
         </div>
       </div>
 
       <div class="field">
         <label for="e-url">
-          接口地址（Base URL）
-          <span class="q" title="支持自动剥离 /chat/completions，缺失 /v1 时探测会自动补齐">?</span>
+          {t('engines.baseUrl')}
+          <span class="q" title={tr('支持自动剥离 /chat/completions，缺失 /v1 时探测会自动补齐', 'Auto-strips /chat/completions and appends /v1 when probing')}>?</span>
         </label>
         <input
           id="e-url"
@@ -865,7 +866,7 @@
       <div class="field">
         <label for="e-key">
           {f.preset?.keyLabel ?? 'API Key'}
-          {#if keyless(f)}<span class="opt-badge">选填</span>{/if}
+          {#if keyless(f)}<span class="opt-badge">{t('engines.optional')}</span>{/if}
           {#if f.preset?.keyHint}<span class="q" title={f.preset.keyHint}>?</span>{/if}
         </label>
         <input
@@ -875,10 +876,10 @@
           autocomplete="off"
           bind:value={form.key}
           onblur={maybeAutoProbe}
-          placeholder={f.reuseFromId ? `复用「${f.reuseFromId}」的密钥，留空即可` : f.keyHint ? `已保存 ••••${f.keyHint}，留空不改` : keyless(f) ? '本机服务通常可留空' : '粘贴密钥'}
+          placeholder={f.reuseFromId ? tr(`复用「${f.reuseFromId}」的密钥，留空即可`, `Reusing key from "${f.reuseFromId}", leave blank`) : f.keyHint ? tr(`已保存 ••••${f.keyHint}，留空不改`, `Saved ••••${f.keyHint}, leave blank to keep`) : keyless(f) ? tr('本机服务通常可留空', 'Optional for local service') : tr('粘贴密钥', 'Paste API key')}
         />
         {#if helpOf(f)}
-          <div class="hint"><a href={helpOf(f)} target="_blank" rel="noreferrer">获取密钥 ↗</a></div>
+          <div class="hint"><a href={helpOf(f)} target="_blank" rel="noreferrer">{t('engines.getKey')}</a></div>
         {/if}
       </div>
     {/if}
@@ -886,8 +887,8 @@
     {#if f.kind === 'openai'}
       <div class="field">
         <label for="e-auth-hdr">
-          认证请求头
-          <span class="q" title="绝大多数服务使用标准 Authorization: Bearer；Dots / Azure 等平台需要改为 api-key">?</span>
+          {t('engines.authHeader')}
+          <span class="q" title={tr('绝大多数服务使用标准 Authorization: Bearer；Dots / Azure 等平台需要改为 api-key', 'Most providers use Authorization: Bearer; Azure / Dots require api-key')}>?</span>
         </label>
         <div class="row">
           <select
@@ -928,21 +929,21 @@
     {#if f.kind === 'openai'}
       <div class="field combo-wrap">
         <div class="row" style="margin-bottom:3px">
-          <label for="e-model" style="margin:0">模型</label>
+          <label for="e-model" style="margin:0">{t('engines.model')}</label>
           <span class="grow"></span>
           <button
             type="button"
             class="link tiny"
             disabled={probing || !f.base_url.trim()}
             onclick={() => probeModels(true)}
-          >{probing ? '拉取中…' : '↻ 拉取 /models'}</button>
+          >{probing ? t('engines.fetchingModels') : t('engines.fetchModels')}</button>
         </div>
         <div class="row">
           <input
             id="e-model"
             class="input mono grow"
             bind:value={form.model}
-            placeholder={activeService(f)?.modelPlaceholder ?? '输入或选择对话模型名'}
+            placeholder={activeService(f)?.modelPlaceholder ?? tr('输入或选择对话模型名', 'Enter or select chat model ID')}
             onfocus={() => { if (probedModels.length > 0) comboOpen = true; }}
             oninput={() => { if (probedModels.length > 0) comboOpen = true; }}
           />
@@ -951,8 +952,8 @@
             class="btn sm"
             disabled={!f.model.trim() || !f.base_url.trim() || !!pingingModels[f.model.trim()]}
             onclick={() => pingOne(f.model)}
-            title="发送极短请求验证该模型的真实权限与延迟"
-          >{pingingModels[f.model.trim()] ? '测活中…' : '测活'}</button>
+            title={tr('发送极短请求验证该模型的真实权限与延迟', 'Send a minimal request to verify access & latency')}
+          >{pingingModels[f.model.trim()] ? t('engines.pinging') : t('engines.ping')}</button>
         </div>
 
         {#if activeService(f)?.modelHint}
@@ -1044,7 +1045,7 @@
     {/if}
     {#if needsRegion(f)}
       <div class="field">
-        <label for="e-reg">地域<span class="q" title="要和你创建资源时选的地域一致">?</span></label>
+        <label for="e-reg">{t('engines.region')}<span class="q" title={tr('要和你创建资源时选的地域一致', 'Must match the region where you created the resource')}>?</span></label>
         {#if f.preset?.regions}
           <select id="e-reg" class="input" bind:value={form.region}>
             {#each f.preset.regions as r}<option value={r.value}>{r.label}</option>{/each}
@@ -1055,30 +1056,30 @@
     {/if}
     {#if !keyless(f)}
       <div class="field">
-        <label for="e-lim">每月上限<span class="q" title="到了就不再调用，交给下一个引擎。留空 = 不限">?</span></label>
+        <label for="e-lim">{t('engines.monthlyLimit')}<span class="q" title={tr('到了就不再调用，交给下一个引擎。留空 = 不限', 'Stops calling this engine when reached and falls back to the next. Blank = unlimited')}>?</span></label>
         <div class="row">
-          <input id="e-lim" class="input" style="width:140px" bind:value={form.limit} placeholder="不限" inputmode="numeric" />
-          <span class="muted small">字{#if f.limit && Number(f.limit) >= 10000} · {wan(Number(f.limit))}{/if}</span>
+          <input id="e-lim" class="input" style="width:140px" bind:value={form.limit} placeholder={t('engines.unlimited')} inputmode="numeric" />
+          <span class="muted small">{tr('字', 'chars')}{#if f.limit && Number(f.limit) >= 10000} · {wan(Number(f.limit))}{/if}</span>
         </div>
       </div>
     {/if}
     {#if f.kind === 'openai'}
       <div class="field">
         <label for="e-think">
-          推理模型思考控制
-          <span class="q" title="Dots / Qwen3 等默认开启思考的模型，批量翻译时选「关闭思考」可提速 3~5 倍；若上游不支持会自动降级重试">?</span>
+          {t('engines.thinking')}
+          <span class="q" title={tr('Dots / Qwen3 等默认开启思考的模型，批量翻译时选「关闭思考」可提速 3~5 倍；若上游不支持会自动降级重试', 'Turning off thinking on reasoning models (e.g. Qwen3/Dots) speeds up batch translation 3-5x')}>?</span>
         </label>
         <select id="e-think" class="input" bind:value={form.thinking}>
-          <option value="">默认（不额外传参）</option>
-          <option value="off">关闭思考（提速省费 · Dots / Qwen3）</option>
-          <option value="low">低强度思考 (reasoning_effort: low)</option>
-          <option value="medium">中强度思考 (reasoning_effort: medium)</option>
-          <option value="high">高强度思考 (reasoning_effort: high)</option>
+          <option value="">{tr('默认（不额外传参）', 'Default (no extra param)')}</option>
+          <option value="off">{tr('关闭思考（提速省费 · Dots / Qwen3）', 'Off (faster & cheaper · Dots / Qwen3)')}</option>
+          <option value="low">{tr('低强度思考 (reasoning_effort: low)', 'Low (reasoning_effort: low)')}</option>
+          <option value="medium">{tr('中强度思考 (reasoning_effort: medium)', 'Medium (reasoning_effort: medium)')}</option>
+          <option value="high">{tr('高强度思考 (reasoning_effort: high)', 'High (reasoning_effort: high)')}</option>
         </select>
       </div>
 
       <details class="field" open={!!f.system_prompt.trim()}>
-        <summary class="flabel" style="cursor:pointer">自定义风格提示词</summary>
+        <summary class="flabel" style="cursor:pointer">{t('engines.customPrompt')}</summary>
         <div class="chips" style="margin:4px 0 6px">
           {#each PROMPT_PRESETS as pp (pp.id)}
             <button
@@ -1093,40 +1094,40 @@
           class="input small"
           rows="3"
           bind:value={form.system_prompt}
-          placeholder="自定义提示词"
-          aria-label="自定义风格提示词"
+          placeholder={t('engines.customPrompt')}
+          aria-label={t('engines.customPrompt')}
         ></textarea>
       </details>
 
       <div class="row" style="gap:8px">
         <label class="field grow">
-          <span class="flabel">请求间隔 (ms)</span>
+          <span class="flabel">{t('engines.minInterval')}</span>
           <input class="input" type="number" min="0" step="100" bind:value={form.min_interval_ms} placeholder="0" />
         </label>
         <label class="field grow">
-          <span class="flabel">单批条数</span>
+          <span class="flabel">{t('engines.maxBatch')}</span>
           <input class="input" type="number" min="1" max="50" bind:value={form.max_batch} placeholder="25" />
         </label>
       </div>
 
       <label class="row small check">
         <input type="checkbox" bind:checked={form.json_mode} />
-        要求返回 JSON
-        <span class="q" title="部分本地模型或中转站不支持 response_format 时关掉">?</span>
+        {t('engines.jsonMode')}
+        <span class="q" title={tr('部分本地模型或中转站不支持 response_format 时关掉', 'Disable if your local model or relay does not support response_format')}>?</span>
       </label>
     {/if}
 
     <div class="test">
       <div class="row" style="margin-bottom:5px">
-        <span class="tiny muted">试翻校验</span>
+        <span class="tiny muted">{t('engines.testTranslate')}</span>
         <span class="grow"></span>
         {#if sample !== DEFAULT_TEST_SAMPLE}
-          <button type="button" class="link tiny" onclick={() => (sample = DEFAULT_TEST_SAMPLE)}>恢复默认词条</button>
+          <button type="button" class="link tiny" onclick={() => (sample = DEFAULT_TEST_SAMPLE)}>{t('engines.resetSample')}</button>
         {/if}
       </div>
       <div class="row">
-        <input class="input mono" bind:value={sample} aria-label="试译内容" />
-        <button type="button" class="btn sm" disabled={testing} onclick={test}>{testing ? '试翻中…' : '试翻校验'}</button>
+        <input class="input mono" bind:value={sample} aria-label={t('engines.testTranslate')} />
+        <button type="button" class="btn sm" disabled={testing} onclick={test}>{testing ? t('engines.testing') : t('engines.testTranslate')}</button>
       </div>
       {#if result}
         {#if result.ok}
@@ -1152,17 +1153,17 @@
 
     <span class="grow"></span>
     <div class="row">
-      {#if !f.isNew}<button class="link small danger" onclick={remove}>删除</button>{/if}
+      {#if !f.isNew}<button class="link small danger" onclick={remove}>{t('common.delete')}</button>{/if}
       {#if !f.isNew && f.kind === 'openai'}
         {@const orig = items.find((x) => x.id === f.id)}
         {#if orig}
-          <button type="button" class="link small" onclick={() => duplicateWithSameKey(orig)}>同接口加模型</button>
+          <button type="button" class="link small" onclick={() => duplicateWithSameKey(orig)}>{t('engines.dupModel')}</button>
         {/if}
       {/if}
       <span class="grow"></span>
       {#if need}<span class="muted tiny">{need}</span>{/if}
-      <button class="btn" onclick={close}>取消</button>
-      <button class="btn pri" disabled={!!need || saving} onclick={save}>{f.isNew ? '添加' : '保存'}</button>
+      <button class="btn" onclick={close}>{t('common.cancel')}</button>
+      <button class="btn pri" disabled={!!need || saving} onclick={save}>{f.isNew ? t('common.add') : t('common.save')}</button>
     </div>
   </aside>
 {/if}

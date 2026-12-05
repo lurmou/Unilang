@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t } from '../i18n.svelte';
   export interface ConcordanceItem {
     source: string;
     target: string;
@@ -27,30 +28,30 @@
 </script>
 
 <div class="help-wrap" role="presentation" onclick={onClose}>
-  <div class="help prompt-dlg" role="dialog" aria-label="语料库反查" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={() => {}}>
+  <div class="help prompt-dlg" role="dialog" aria-label={t('editor.concordanceTitle')} tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={() => {}}>
     <div class="row" style="margin-bottom:8px">
-      <b class="grow">语料库反查（Concordance）</b>
-      <button class="btn sm" onclick={onClose}>关闭</button>
+      <b class="grow">{t('editor.concordanceTitle')}</b>
+      <button class="btn sm" onclick={onClose}>{t('common.close')}</button>
     </div>
     <form class="row" style="gap:6px;margin-bottom:10px" onsubmit={(e) => { e.preventDefault(); onSearch(); }}>
-      <input class="input grow" bind:value={query} placeholder="输入英文或中文短语，检索当前项目与 TM 历史例句…" />
-      <button class="btn sm pri" type="submit" disabled={loading}>{loading ? '检索中…' : '搜索'}</button>
+      <input class="input grow" bind:value={query} placeholder={t('editor.concordancePlaceholder')} />
+      <button class="btn sm pri" type="submit" disabled={loading}>{loading ? t('common.searching') : t('common.search')}</button>
     </form>
     <div class="col" style="gap:6px;max-height:52vh;overflow:auto">
       {#if loading}
-        <div class="muted small">正在检索项目与翻译记忆…</div>
+        <div class="muted small">{t('editor.concordanceLoading')}</div>
       {:else if !items.length}
-        <div class="muted small">{query ? '无匹配结果' : '输入关键词搜索'}</div>
+        <div class="muted small">{query ? t('editor.concordanceEmpty') : t('editor.concordanceHint')}</div>
       {:else}
         {#each items as h}
           <div class="hit">
             <div class="row small" style="gap:6px;margin-bottom:4px">
-              <span class="pill">{h.origin === 'current_mod' ? '本 Mod' : h.origin === 'tm' ? 'TM' : '其他 Mod'}</span>
+              <span class="pill">{h.origin === 'current_mod' ? t('editor.concordanceCurrent') : h.origin === 'tm' ? 'TM' : t('editor.concordanceOther')}</span>
               {#if h.mod_name}<span class="muted">{h.mod_name}</span>{/if}
               {#if h.key}<span class="mono muted">{h.key}</span>{/if}
               <span class="grow"></span>
-              <button class="link small" onclick={() => onInsert(h.target)}>插入</button>
-              <button class="link small" onclick={() => onAdopt(h.target)}>采纳</button>
+              <button class="link small" onclick={() => onInsert(h.target)}>{t('common.insert')}</button>
+              <button class="link small" onclick={() => onAdopt(h.target)}>{t('common.adopt')}</button>
             </div>
             <div class="small muted pre">{h.source}</div>
             <div class="small pre" style="margin-top:3px">{h.target}</div>

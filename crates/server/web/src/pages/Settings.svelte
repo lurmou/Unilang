@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from '../lib/api';
   import { app, doLogout, toast } from '../lib/app.svelte';
+  import { i18n, setLocale, t } from '../lib/i18n.svelte';
   import Icon from '../lib/Icon.svelte';
   import type { Settings, TextRule } from '../lib/types';
 
@@ -72,7 +73,7 @@
         post_replace: saved.post_replace ?? [],
       };
       protectText = (saved.protect_patterns ?? []).join('\n');
-      toast('设置已保存');
+      toast(t('settings.savedToast'));
     } catch (e) {
       toast((e as Error).message);
     } finally {
@@ -85,7 +86,7 @@
     try {
       const r = await api.post<{ name: string; size_bytes: number }>('/api/system/backup');
       const kb = Math.max(1, Math.round(r.size_bytes / 1024));
-      toast(`已生成数据库快照：${r.name}（${kb} KB）`);
+      toast(t('settings.backupDone', { name: r.name, kb }));
     } catch (e) {
       toast((e as Error).message);
     } finally {
@@ -104,7 +105,7 @@
       a.download = `unilang-diagnostics-${new Date().toISOString().slice(0, 10)}.json`;
       a.click();
       URL.revokeObjectURL(url);
-      toast('已导出脱敏诊断包');
+      toast(t('settings.diagDone'));
     } catch (e) {
       toast((e as Error).message);
     } finally {
@@ -115,10 +116,10 @@
 
 <div class="page">
   <div class="page-head">
-    <h2>设置</h2>
+    <h2>{t('settings.title')}</h2>
     {#if s}
       <button class="btn pri" type="button" onclick={save} disabled={saving}>
-        <Icon name="save" size={14} /> {saving ? '保存中…' : '保存设置'}
+        <Icon name="save" size={14} /> {saving ? t('common.saving') : t('settings.saveBtn')}
       </button>
     {/if}
   </div>
@@ -126,17 +127,26 @@
     <form class="settings-grid" onsubmit={(e) => { e.preventDefault(); save(); }}>
       <div class="col">
         <section class="box card">
-          <h3>自动维护与个人模式</h3>
+          <h3>{t('settings.langCard')}</h3>
+          <p class="muted small hint">{t('settings.langHint')}</p>
+          <div class="row" style="gap:8px">
+            <button type="button" class="btn sm" class:pri={i18n.locale === 'zh'} onclick={() => setLocale('zh')}>简体中文</button>
+            <button type="button" class="btn sm" class:pri={i18n.locale === 'en'} onclick={() => setLocale('en')}>English</button>
+          </div>
+        </section>
+
+        <section class="box card">
+          <h3>{t('settings.maintCard')}</h3>
           <label class="field">
-            <span>自动维护间隔<span class="q" title="每隔设定分钟数检查所有 Mod 的原文与创意工坊更新；填 0 关闭，仅在后台服务运行时生效">?</span></span>
-            <span class="row"><input class="input num" type="number" min="0" max="1440" bind:value={s.maintain_every_min} /> 分钟</span>
+            <span>{t('settings.maintInterval')}<span class="q" title={t('settings.maintIntervalHelp')}>?</span></span>
+            <span class="row"><input class="input num" type="number" min="0" max="1440" bind:value={s.maintain_every_min} /> {t('settings.minutes')}</span>
           </label>
           <label class="row field-inline">
             <input type="checkbox" bind:checked={s.remote} />
-            <span>查询 Steam 创意工坊<span class="q" title="直接调用 Steam 公开接口检查工坊更新时间与简介，无需账号或 API 密钥">?</span></span>
+            <span>{t('settings.queryWorkshop')}<span class="q" title={t('settings.queryWorkshopHelp')}>?</span></span>
           </label>
           <div class="field">
-            <span>维护后自动更新个人汉化包<span class="q" title="每轮维护后自动更新对应游戏的个人汉化包；游戏运行时会自动跳过，下一轮再试">?</span></span>
+            <span>{t('settings.autoPlay')}<span class="q" title={t('settings.autoPlayHelp')}>?</span></span>
             <div class="row" style="gap:12px;flex-wrap:wrap">
               {#each games as g}
                 <label class="row field-inline"><input type="checkbox" checked={s.auto_play.includes(g)} onchange={(e) => toggleGame(g, (e.currentTarget as HTMLInputElement).checked)} /> {g}</label>
@@ -146,21 +156,21 @@
         </section>
 
         <section class="box card">
-          <h3>数据备份与诊断</h3>
-          <p class="muted small hint">数据库在版本升级前会自动留快照；也可随时手动备份，或导出不含密钥的诊断包用于排障。</p>
+          <h3>{t('settings.backupCard')}</h3>
+          <p class="muted small hint">{t('settings.backupHint')}</p>
           <div class="row" style="gap:8px;flex-wrap:wrap">
             <button type="button" class="btn" disabled={backingUp} onclick={runBackup}>
-              <Icon name="database" size={14} /> {backingUp ? '备份中…' : '立即备份数据库'}
+              <Icon name="database" size={14} /> {backingUp ? t('settings.backingUp') : t('settings.backupBtn')}
             </button>
             <button type="button" class="btn" disabled={exportingDiag} onclick={exportDiagnostics}>
-              <Icon name="bug" size={14} /> {exportingDiag ? '导出中…' : '导出诊断包'}
+              <Icon name="bug" size={14} /> {exportingDiag ? t('settings.exportingDiag') : t('settings.diagBtn')}
             </button>
             {#if app.authRequired}
               <button
                 type="button"
                 class="btn danger"
                 onclick={async () => {
-                  if (!confirm('将立即下线所有已登录设备（含当前设备），确认继续？')) return;
+                  if (!confirm(t('settings.logoutAllConfirm'))) return;
                   try {
                     await api.post('/api/auth/logout-all');
                     await doLogout();
@@ -169,7 +179,7 @@
                   }
                 }}
               >
-                <Icon name="logout" size={14} /> 强制下线所有设备
+                <Icon name="logout" size={14} /> {t('settings.logoutAll')}
               </button>
             {/if}
           </div>
@@ -180,56 +190,56 @@
         <section class="box card">
           <div class="row card-head">
             <div class="grow">
-              <h3>高级文本规则</h3>
-              <p class="muted small hint">内置游戏已自动保护官方占位符，正常使用无需填写；仅在遇到特殊 Mod 自定义标记或需要全局清洗时配置。</p>
+              <h3>{t('settings.advCard')}</h3>
+              <p class="muted small hint">{t('settings.advHint')}</p>
             </div>
             <button type="button" class="btn small" onclick={() => (showAdvanced = !showAdvanced)}>
-              {showAdvanced ? '收起' : `展开${advCount > 0 ? ` (${advCount})` : ''}`}
+              {showAdvanced ? t('settings.collapse') : `${t('settings.expand')}${advCount > 0 ? ` (${advCount})` : ''}`}
             </button>
           </div>
 
           {#if showAdvanced}
             <div class="field sep">
-              <span>自定义文本保护<span class="q" title="每行一条正则表达式。送翻前会与游戏内置占位符一起掩码保护，译后原样无损还原">?</span></span>
+              <span>{t('settings.protectTitle')}<span class="q" title={t('settings.protectHelp')}>?</span></span>
               <div class="row" style="gap:6px;flex-wrap:wrap">
                 <button type="button" class="chip" onclick={() => addProtectPreset('\\[/?[a-zA-Z0-9_=#-]+\\]')}>+ BBCode [b]</button>
-                <button type="button" class="chip" onclick={() => addProtectPreset('§[0-9a-fk-or]')}>+ 颜色码 §a</button>
-                <button type="button" class="chip" onclick={() => addProtectPreset('@[a-zA-Z0-9_]+@')}>+ 变量 @var@</button>
+                <button type="button" class="chip" onclick={() => addProtectPreset('§[0-9a-fk-or]')}>{t('settings.presetColor')}</button>
+                <button type="button" class="chip" onclick={() => addProtectPreset('@[a-zA-Z0-9_]+@')}>{t('settings.presetVar')}</button>
               </div>
-              <textarea class="input mono small" rows="3" bind:value={protectText} placeholder="每行一条正则，如 \[/?color[^\]]*\]"></textarea>
+              <textarea class="input mono small" rows="3" bind:value={protectText} placeholder={t('settings.protectPlaceholder')}></textarea>
             </div>
 
             <div class="field sep">
               <div class="row">
-                <span class="grow" style="font-weight:600">译前替换规则<span class="q" title="送翻前对原文执行查找替换，可用于清洗特殊符号或统一固定写法">?</span></span>
-                <button type="button" class="ib sm box" onclick={() => addRule('pre_replace')} title="添加译前替换规则" aria-label="添加规则"><Icon name="plus" size={13} /></button>
+                <span class="grow" style="font-weight:600">{t('settings.preReplace')}<span class="q" title={t('settings.preReplaceHelp')}>?</span></span>
+                <button type="button" class="ib sm box" onclick={() => addRule('pre_replace')} title={t('settings.addRule')} aria-label={t('settings.addRule')}><Icon name="plus" size={13} /></button>
               </div>
               {#each s.pre_replace ?? [] as r, idx}
                 <div class="row rule-row">
-                  <input type="checkbox" bind:checked={r.enabled} title="启用" />
-                  <input class="input grow small mono" bind:value={r.pattern} placeholder="查找" />
+                  <input type="checkbox" bind:checked={r.enabled} title={t('common.enabled')} />
+                  <input class="input grow small mono" bind:value={r.pattern} placeholder={t('settings.find')} />
                   <span class="muted">→</span>
-                  <input class="input grow small mono" bind:value={r.replace} placeholder="替换为" />
-                  <label class="row small"><input type="checkbox" bind:checked={r.regex} /> 正则</label>
-                  <button type="button" class="ib sm danger" onclick={() => delRule('pre_replace', idx)} title="删除规则" aria-label="删除"><Icon name="trash" size={13} /></button>
+                  <input class="input grow small mono" bind:value={r.replace} placeholder={t('settings.replaceWith')} />
+                  <label class="row small"><input type="checkbox" bind:checked={r.regex} /> {t('settings.regex')}</label>
+                  <button type="button" class="ib sm danger" onclick={() => delRule('pre_replace', idx)} title={t('settings.deleteRule')} aria-label={t('common.delete')}><Icon name="trash" size={13} /></button>
                 </div>
               {/each}
             </div>
 
             <div class="field sep">
               <div class="row">
-                <span class="grow" style="font-weight:600">译后替换规则<span class="q" title="还原占位符后、写库前对译文执行查找替换，可用于清洗全角空格或标点">?</span></span>
-                <button type="button" class="chip" onclick={() => addRule('post_replace', { pattern: '　', replace: ' ', regex: false, enabled: true })} title="快速添加全角空格转半角空格规则">+ 全角转半角</button>
-                <button type="button" class="ib sm box" onclick={() => addRule('post_replace')} title="添加译后替换规则" aria-label="添加规则"><Icon name="plus" size={13} /></button>
+                <span class="grow" style="font-weight:600">{t('settings.postReplace')}<span class="q" title={t('settings.postReplaceHelp')}>?</span></span>
+                <button type="button" class="chip" onclick={() => addRule('post_replace', { pattern: '　', replace: ' ', regex: false, enabled: true })} title={t('settings.fullToHalfTitle')}>{t('settings.fullToHalf')}</button>
+                <button type="button" class="ib sm box" onclick={() => addRule('post_replace')} title={t('settings.addRule')} aria-label={t('settings.addRule')}><Icon name="plus" size={13} /></button>
               </div>
               {#each s.post_replace ?? [] as r, idx}
                 <div class="row rule-row">
-                  <input type="checkbox" bind:checked={r.enabled} title="启用" />
-                  <input class="input grow small mono" bind:value={r.pattern} placeholder="查找" />
+                  <input type="checkbox" bind:checked={r.enabled} title={t('common.enabled')} />
+                  <input class="input grow small mono" bind:value={r.pattern} placeholder={t('settings.find')} />
                   <span class="muted">→</span>
-                  <input class="input grow small mono" bind:value={r.replace} placeholder="替换为" />
-                  <label class="row small"><input type="checkbox" bind:checked={r.regex} /> 正则</label>
-                  <button type="button" class="ib sm danger" onclick={() => delRule('post_replace', idx)} title="删除规则" aria-label="删除"><Icon name="trash" size={13} /></button>
+                  <input class="input grow small mono" bind:value={r.replace} placeholder={t('settings.replaceWith')} />
+                  <label class="row small"><input type="checkbox" bind:checked={r.regex} /> {t('settings.regex')}</label>
+                  <button type="button" class="ib sm danger" onclick={() => delRule('post_replace', idx)} title={t('settings.deleteRule')} aria-label={t('common.delete')}><Icon name="trash" size={13} /></button>
                 </div>
               {/each}
             </div>
@@ -238,7 +248,7 @@
       </div>
     </form>
   {:else}
-    <div class="muted">读取中…</div>
+    <div class="muted">{t('common.loading')}</div>
   {/if}
 </div>
 

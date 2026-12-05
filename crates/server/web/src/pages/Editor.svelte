@@ -2,6 +2,7 @@
   import { untrack } from 'svelte';
   import { api, downloadModZip, pickPath } from '../lib/api';
   import { app, go, submit, toast } from '../lib/app.svelte';
+  import { originLabel, t, tr, unitStateLabel } from '../lib/i18n.svelte';
   import Icon from '../lib/Icon.svelte';
   import StatusPill from '../lib/StatusPill.svelte';
   import WordDiff from '../lib/WordDiff.svelte';
@@ -176,17 +177,17 @@
     const all = c ? ACTIVE.reduce((a, s) => a + n(s), 0) : 0;
     const unrev = c ? UNREVIEWED.reduce((a, s) => a + n(s), 0) : 0;
     const list: { key: FilterKey; label: string; count: number }[] = [
-      { key: 'all', label: '全部', count: all },
-      { key: 'unreviewed', label: '未校对', count: unrev },
-      { key: 'needs_review', label: '需复核', count: n('needs_review') },
-      { key: 'untranslated', label: '未翻译', count: n('untranslated') },
-      { key: 'draft', label: '草稿', count: n('draft') },
-      { key: 'doubt', label: '有疑问', count: mod?.doubt ?? 0 },
-      { key: 'translated', label: '已翻译', count: n('translated') },
-      { key: 'reviewed', label: '已校对', count: n('reviewed') },
-      { key: 'final', label: '定稿', count: n('final') },
+      { key: 'all', label: t('common.all'), count: all },
+      { key: 'unreviewed', label: tr('未校对', 'Unreviewed'), count: unrev },
+      { key: 'needs_review', label: unitStateLabel('needs_review'), count: n('needs_review') },
+      { key: 'untranslated', label: unitStateLabel('untranslated'), count: n('untranslated') },
+      { key: 'draft', label: unitStateLabel('draft'), count: n('draft') },
+      { key: 'doubt', label: tr('有疑问', 'Doubt'), count: mod?.doubt ?? 0 },
+      { key: 'translated', label: unitStateLabel('translated'), count: n('translated') },
+      { key: 'reviewed', label: unitStateLabel('reviewed'), count: n('reviewed') },
+      { key: 'final', label: unitStateLabel('final'), count: n('final') },
     ];
-    if (c?.obsolete) list.push({ key: 'obsolete', label: '已废弃', count: c.obsolete });
+    if (c?.obsolete) list.push({ key: 'obsolete', label: unitStateLabel('obsolete'), count: c.obsolete });
     return list;
   });
 
@@ -1708,27 +1709,27 @@
   {#if modsOpen}
     <aside class="mods">
       <div class="pad row">
-        <input class="input grow" bind:value={modQuery} placeholder="搜索 mod…" aria-label="搜索 mod" />
-        <button class="ib sm box" onclick={() => (modsOpen = false)} title="收起左侧 Mod 列表" aria-label="收起 Mod 列表"><Icon name="panel-close" size={14} /></button>
+        <input class="input grow" bind:value={modQuery} placeholder={tr('搜索 mod…', 'Search mods…')} aria-label={tr('搜索 mod', 'Search mods')} />
+        <button class="ib sm box" onclick={() => (modsOpen = false)} title={tr('收起左侧 Mod 列表', 'Collapse mod list')} aria-label={tr('收起 Mod 列表', 'Collapse mod list')}><Icon name="panel-close" size={14} /></button>
       </div>
       {#each mods as m (m.id)}
         <a class="m" href={'#/mod/' + m.id} aria-current={m.id === modId ? 'true' : undefined}>
           <div class="row"><span class="grow name">{m.name}</span><StatusPill status={m.status} /></div>
           <div class="bar"><i style="width:{m.percent}%"></i></div>
           <div class="muted small">
-            {m.game_id}{m.counts.needs_review ? ` · 需复核 ${m.counts.needs_review}` : ''}{m.counts.draft ? ` · 草稿 ${m.counts.draft}` : ''}{m.doubt ? ` · 有疑问 ${m.doubt}` : ''}
+            {m.game_id}{m.counts.needs_review ? ` · ${t('board.needsReview', { n: m.counts.needs_review })}` : ''}{m.counts.draft ? ` · ${t('board.draft', { n: m.counts.draft })}` : ''}{m.doubt ? ` · ${t('board.doubt', { n: m.doubt })}` : ''}
           </div>
         </a>
       {:else}
-        <div class="empty small">没有 mod</div>
+        <div class="empty small">{tr('没有 mod', 'No mods')}</div>
       {/each}
     </aside>
   {/if}
 
   {#if !modId || !mod}
     <div class="empty grow">
-      {#if !modsOpen}<button class="btn sm" style="margin-bottom:8px" onclick={() => (modsOpen = true)}>展开 Mod 列表</button><br />{/if}
-      {app.overview ? '在左边选一个 mod 开始审校。' : '加载中…'}
+      {#if !modsOpen}<button class="btn sm" style="margin-bottom:8px" onclick={() => (modsOpen = true)}>{tr('展开 Mod 列表', 'Show Mod List')}</button><br />{/if}
+      {app.overview ? tr('在左边选一个 mod 开始审校。', 'Select a mod on the left to start reviewing.') : t('common.loading')}
     </div>
   {:else}
     <div class="main-wrap">
@@ -1747,83 +1748,83 @@
         {/each}
         {#if (filter === 'all' || filter === 'doubt') && (mod.counts.reviewed > 0 || mod.counts.final_ > 0)}
           {#if mod.counts.reviewed > 0}
-            <button class="chip excl" aria-pressed={hideReviewed} onclick={() => (hideReviewed = !hideReviewed)} title="在当前列表中排除已校对的条目">隐藏已校对</button>
+            <button class="chip excl" aria-pressed={hideReviewed} onclick={() => (hideReviewed = !hideReviewed)} title={tr('在当前列表中排除已校对的条目', 'Hide reviewed entries')}>{tr('隐藏已校对', 'Hide Reviewed')}</button>
           {/if}
           {#if mod.counts.final_ > 0}
-            <button class="chip excl" aria-pressed={hideFinal} onclick={() => (hideFinal = !hideFinal)} title="在当前列表中排除已定稿的条目">隐藏定稿</button>
+            <button class="chip excl" aria-pressed={hideFinal} onclick={() => (hideFinal = !hideFinal)} title={tr('在当前列表中排除已定稿的条目', 'Hide final entries')}>{tr('隐藏定稿', 'Hide Final')}</button>
           {/if}
         {/if}
-        <input class="input search" bind:this={searchEl} bind:value={query} placeholder="搜原文 / 译文 / key" aria-label="搜索条目" />
+        <input class="input search" bind:this={searchEl} bind:value={query} placeholder={tr('搜原文 / 译文 / key', 'Search source / target / key')} aria-label={tr('搜索条目', 'Search units')} />
         {#each views as v}
-          <span class="chip view"><button class="link plain" onclick={() => useView(v)} title="套用这个筛选">★ {v.name}</button><button class="link plain x" onclick={() => (views = views.filter((x) => x !== v))} title="删除" aria-label="删除视图">×</button></span>
+          <span class="chip view"><button class="link plain" onclick={() => useView(v)} title={tr('套用这个筛选', 'Apply saved view')}>★ {v.name}</button><button class="link plain x" onclick={() => (views = views.filter((x) => x !== v))} title={t('common.delete')} aria-label={t('common.delete')}>×</button></span>
         {/each}
-        <button class="ib sm" onclick={saveView} title="把当前筛选存成视图" aria-label="保存视图"><Icon name="star" size={13} /></button>
-        {#if lastUndo}<button class="ib sm accent" onclick={undoLast} title="撤销上一次批量修改：{lastUndo.label}" aria-label="撤销"><Icon name="undo" size={14} /></button>{/if}
+        <button class="ib sm" onclick={saveView} title={tr('把当前筛选存成视图', 'Save current filter as view')} aria-label={tr('保存视图', 'Save view')}><Icon name="star" size={13} /></button>
+        {#if lastUndo}<button class="ib sm accent" onclick={undoLast} title={tr(`撤销上一次批量修改：${lastUndo.label}`, `Undo last batch: ${lastUndo.label}`)} aria-label={tr('撤销', 'Undo')}><Icon name="undo" size={14} /></button>{/if}
         <span class="grow"></span>
         {#if mod.counts.untranslated + mod.counts.needs_review > 0}
-          <TranslateButton modId={mod.id} label="机翻剩余" {hasBrief} onEditBrief={openBriefModal} />
+          <TranslateButton modId={mod.id} label={tr('机翻剩余', 'Translate Remaining')} {hasBrief} onEditBrief={openBriefModal} />
         {/if}
-        <button class="ib sm box" aria-pressed={panel === 'replace'} onclick={() => (panel = panel === 'replace' ? null : 'replace')} title="查找替换 / 繁简互转（Ctrl+H）" aria-label="查找替换"><Icon name="replace" size={14} /></button>
+        <button class="ib sm box" aria-pressed={panel === 'replace'} onclick={() => (panel = panel === 'replace' ? null : 'replace')} title={tr('查找替换 / 繁简互转（Ctrl+H）', 'Find & Replace (Ctrl+H)')} aria-label={tr('查找替换', 'Find & Replace')}><Icon name="replace" size={14} /></button>
         <span class="more-wrap">
           <button
             class="ib sm box"
             aria-expanded={moreOpen}
             aria-pressed={panel === 'working' || panel === 'deliver' || panel === 'changelog'}
             onclick={() => (moreOpen = !moreOpen)}
-            title="版本管理、导出交稿、AI 巡检、改动说明与背景设定"
-            aria-label="更多"
+            title={tr('版本管理、导出交稿、AI 巡检、改动说明与背景设定', 'Versions, Export, AI Audit, Changelog & Brief')}
+            aria-label={tr('更多', 'More')}
           ><Icon name="more" size={14} /></button>
           {#if moreOpen}
-            <button class="more-scrim" aria-label="关闭菜单" onclick={() => (moreOpen = false)}></button>
+            <button class="more-scrim" aria-label={t('common.close')} onclick={() => (moreOpen = false)}></button>
             <div class="more-menu" role="menu">
               <button role="menuitem" onclick={() => { panel = panel === 'working' ? null : 'working'; moreOpen = false; }}>
-                <span>版本管理</span><span class="muted small">{verList.length ? (verList.length + 1) + ' 版' : ''}</span>
+                <span>{tr('版本管理', 'Versions')}</span><span class="muted small">{verList.length ? tr(`${verList.length + 1} 版`, `${verList.length + 1}`) : ''}</span>
               </button>
               <button role="menuitem" onclick={() => { panel = panel === 'deliver' ? null : 'deliver'; moreOpen = false; }}>
-                <span>导出给作者</span><span class="muted small">交稿</span>
+                <span>{tr('导出给作者', 'Export for Author')}</span><span class="muted small">{tr('交稿', 'Deliver')}</span>
               </button>
               <button role="menuitem" onclick={() => { panel = panel === 'changelog' ? null : 'changelog'; moreOpen = false; }}>
-                <span>改动说明</span><span class="muted small">日志</span>
+                <span>{tr('改动说明', 'Changelog')}</span><span class="muted small">{tr('日志', 'Log')}</span>
               </button>
               <button role="menuitem" onclick={() => { moreOpen = false; runAiAudit(); }}>
-                <span>AI 批量巡检</span><span class="muted small">{sel.size ? `${sel.size} 条` : '查疑点'}</span>
+                <span>{tr('AI 批量巡检', 'AI Batch Audit')}</span><span class="muted small">{sel.size ? t('common.units', { n: sel.size }) : tr('查疑点', 'QA')}</span>
               </button>
               <button role="menuitem" onclick={() => { moreOpen = false; openBriefModal(); }}>
-                <span>游戏与 Mod 背景</span><span class="muted small">{hasBrief ? '已设' : '未设'}</span>
+                <span>{tr('游戏与 Mod 背景', 'Game & Mod Brief')}</span><span class="muted small">{hasBrief ? tr('已设', 'Set') : tr('未设', 'None')}</span>
               </button>
               <button role="menuitem" onclick={() => { moreOpen = false; showHelp = true; }}>
-                <span>快捷键设置</span><span class="muted small">?</span>
+                <span>{tr('快捷键设置', 'Shortcuts')}</span><span class="muted small">?</span>
               </button>
             </div>
           {/if}
         </span>
-        <span class="seg" role="group" aria-label="编辑区布局">
-          <button class="ib sm box" aria-pressed={layout === 'bottom'} onclick={() => (layout = 'bottom')} title="上下分栏：编辑区居中在底部（推荐）" aria-label="底栏布局"><Icon name="layout-bottom" size={14} /></button>
-          <button class="ib sm box" aria-pressed={layout === 'right'} onclick={() => (layout = 'right')} title="左右三栏：编辑区在右侧" aria-label="右栏布局"><Icon name="layout-right" size={14} /></button>
-          <button class="ib sm box" aria-pressed={layout === 'compact'} onclick={() => (layout = 'compact')} title="紧凑模式：一行一条、就地编辑（Ctrl+K）" aria-label="紧凑布局"><Icon name="layout-compact" size={14} /></button>
+        <span class="seg" role="group" aria-label={tr('编辑区布局', 'Editor Layout')}>
+          <button class="ib sm box" aria-pressed={layout === 'bottom'} onclick={() => (layout = 'bottom')} title={tr('上下分栏：编辑区居中在底部（推荐）', 'Bottom Split Layout (Recommended)')} aria-label={tr('底栏布局', 'Bottom layout')}><Icon name="layout-bottom" size={14} /></button>
+          <button class="ib sm box" aria-pressed={layout === 'right'} onclick={() => (layout = 'right')} title={tr('左右三栏：编辑区在右侧', 'Right Split Layout')} aria-label={tr('右栏布局', 'Right layout')}><Icon name="layout-right" size={14} /></button>
+          <button class="ib sm box" aria-pressed={layout === 'compact'} onclick={() => (layout = 'compact')} title={tr('紧凑模式：一行一条、就地编辑（Ctrl+K）', 'Compact Inline Mode (Ctrl+K)')} aria-label={tr('紧凑布局', 'Compact layout')}><Icon name="layout-compact" size={14} /></button>
         </span>
       </div>
       {#if compare && (verList.length > 0 || compare.with_baseline > 0 || compare.lint > 0)}
         <div class="filters cmp">
-          <span class="muted small">对照</span>
+          <span class="muted small">{tr('对照', 'Compare')}</span>
           {#if verList.length > 1}
-            <select class="cmpsel" value={cmpRef} onchange={(e) => setCmp((e.currentTarget as HTMLSelectElement).value)} aria-label="和哪个版本对照" title="「不同」「我新增」「我缺」都是相对这个版本">
-              {#each verList as v}<option value={v.ref}>{v.name}（{v.count}）</option>{/each}
+            <select class="cmpsel" value={cmpRef} onchange={(e) => setCmp((e.currentTarget as HTMLSelectElement).value)} aria-label={tr('和哪个版本对照', 'Compare version')} title={tr('「不同」「我新增」「我缺」都是相对这个版本', 'Diff counts are relative to this version')}>
+              {#each verList as v}<option value={v.ref}>{v.name} ({v.count})</option>{/each}
             </select>
           {:else}<span class="small"><i class="vdot" style="background:{verColor(cmpRef)}"></i>{cmpName}</span>{/if}
-          {#each [{ k: 'modified', l: '不同', n: compare.modified }, { k: 'no_baseline', l: '我新增', n: compare.no_baseline }, { k: 'baseline_only', l: '我缺', n: compare.baseline_only }] as d}
+          {#each [{ k: 'modified', l: tr('不同', 'Diff'), n: compare.modified }, { k: 'no_baseline', l: tr('我新增', 'Added'), n: compare.no_baseline }, { k: 'baseline_only', l: tr('我缺', 'Missing'), n: compare.baseline_only }] as d}
             {#if d.n > 0}
               <button class="chip" aria-pressed={diffFilter === d.k} onclick={() => (diffFilter = diffFilter === d.k ? null : (d.k as Diff))}>{d.l} {d.n}</button>
             {/if}
           {/each}
-          <span class="muted small">一致 {compare.same}</span>
+          <span class="muted small">{tr('一致', 'Same')} {compare.same}</span>
           {#if compare.lint > 0}
-            <button class="chip warn" aria-pressed={lintOnly} onclick={() => (lintOnly = !lintOnly)}>有告警 {compare.lint}</button>
-            <button class="ib sm" disabled={busy} onclick={autofixLintUnits} title="自动修整：一键清理零宽字符、修复误加真换行并补齐首尾空格（可撤销）" aria-label="自动修整"><Icon name="wand" size={13} /></button>
-            <button class="ib sm" disabled={busy} onclick={retryLintUnits} title="重翻告警：按告警类型勾选并可选指定模型重新翻译" aria-label="重翻告警"><Icon name="refresh" size={13} /></button>
+            <button class="chip warn" aria-pressed={lintOnly} onclick={() => (lintOnly = !lintOnly)}>{tr('有告警', 'QA')} {compare.lint}</button>
+            <button class="ib sm" disabled={busy} onclick={autofixLintUnits} title={tr('自动修整：一键清理零宽字符、修复误加真换行并补齐首尾空格（可撤销）', 'Auto-fix whitespace, zero-width chars, and stray newlines (undoable)')} aria-label={tr('自动修整', 'Auto-fix')}><Icon name="wand" size={13} /></button>
+            <button class="ib sm" disabled={busy} onclick={retryLintUnits} title={tr('重翻告警：按告警类型勾选并可选指定模型重新翻译', 'Retranslate entries with QA findings')} aria-label={tr('重翻告警', 'Retranslate QA')}><Icon name="refresh" size={13} /></button>
           {/if}
-          <label class="row small"><input type="checkbox" checked={!strict} onchange={(e) => (strict = !(e.currentTarget as HTMLInputElement).checked)} /> 忽略标点和空白差异</label>
-          {#if compare.last_delivery}<span class="muted small grow right">上次交稿 {when(compare.last_delivery.at)}</span>{/if}
+          <label class="row small"><input type="checkbox" checked={!strict} onchange={(e) => (strict = !(e.currentTarget as HTMLInputElement).checked)} /> {tr('忽略标点和空白差异', 'Ignore punctuation & spaces')}</label>
+          {#if compare.last_delivery}<span class="muted small grow right">{tr('上次交稿', 'Last delivery')} {when(compare.last_delivery.at)}</span>{/if}
         </div>
       {/if}
       {#if panel === 'working' && modId}
@@ -1946,7 +1947,7 @@
             >
               <div class="line" class:big={open}>
                 <input class="pick" type="checkbox" checked={sel.has(u.id)} aria-label="选中" onclick={(e) => { e.stopPropagation(); toggleSel(i, e.shiftKey); }} />
-                <i class="st" style="background:{COLOR[u.state]}" title={UNIT_STATE[u.state]}></i>
+                <i class="st" style="background:{COLOR[u.state]}" title={unitStateLabel(u.state)}></i>
                 {#if cols.key}<span class="k mono" style={fx('key')} title={u.key}>{u.key}</span>{/if}
                 {#if srcCol}<span class="cell" style={fx('src')}>{#if open}<SourceText text={u.source} placeholders={detail?.placeholders ?? []} terms={detail?.terms ?? []} onInsert={insert} />{:else}{u.source}{/if}</span>{/if}
                 {#if baseCol}
@@ -1972,7 +1973,7 @@
                       </div>
                     </div>
                   {:else}
-                    <span class="cell" style={fx('tgt')} class:none={!u.text} title={u.text ?? undefined}>{u.text ?? '（未翻译）'}</span>
+                    <span class="cell" style={fx('tgt')} class:none={!u.text} title={u.text ?? undefined}>{u.text ?? tr('（未翻译）', '(Untranslated)')}</span>
                   {/if}
                 {/if}
                 <span class="flags">
@@ -1985,18 +1986,18 @@
             </div>
           {/each}
         </div>
-        {#if !loading && items.length === 0}<div class="empty">没有符合条件的条目。</div>{/if}
+        {#if !loading && items.length === 0}<div class="empty">{tr('没有符合条件的条目。', 'No matching entries.')}</div>{/if}
       </div>
       {#if sel.size}
-        <div class="float" role="toolbar" aria-label="批量操作">
-          <b>已选 {sel.size} 条</b>
-          {#if sel.size < total}<button class="link small" onclick={selectAll} title="Ctrl+A">全选当前筛选 {total}</button>{/if}
-          <button class="btn sm" disabled={busy} onclick={() => bulk('review', '校对通过')}>校对通过</button>
-          {#if compare && compare.with_baseline > 0}<button class="btn sm" disabled={busy} onclick={() => bulk('adopt_baseline', '采用自带版')}>采用自带版</button>{/if}
+        <div class="float" role="toolbar" aria-label={tr('批量操作', 'Bulk actions')}>
+          <b>{tr(`已选 ${sel.size} 条`, `${sel.size} selected`)}</b>
+          {#if sel.size < total}<button class="link small" onclick={selectAll} title="Ctrl+A">{tr(`全选当前筛选 ${total}`, `Select all ${total}`)}</button>{/if}
+          <button class="btn sm" disabled={busy} onclick={() => bulk('review', tr('校对通过', 'Approve'))}>{tr('校对通过', 'Approve')}</button>
+          {#if compare && compare.with_baseline > 0}<button class="btn sm" disabled={busy} onclick={() => bulk('adopt_baseline', tr('采用自带版', 'Adopt Baseline'))}>{tr('采用自带版', 'Adopt Baseline')}</button>{/if}
           {#if modId}<TranslateButton modId={modId} only={[...sel]} up done={() => (sel = new Set())} />{/if}
-          <button class="btn sm" disabled={busy} onclick={() => bulk('doubt', '标疑问')}>标疑问</button>
-          <button class="btn sm" disabled={busy} onclick={() => bulk('undoubt', '取消疑问')}>取消疑问</button>
-          <button class="link small" onclick={() => (sel = new Set())} title="Esc">取消选择</button>
+          <button class="btn sm" disabled={busy} onclick={() => bulk('doubt', tr('标疑问', 'Flag Doubt'))}>{tr('标疑问', 'Doubt')}</button>
+          <button class="btn sm" disabled={busy} onclick={() => bulk('undoubt', tr('取消疑问', 'Clear Doubt'))}>{tr('取消疑问', 'Clear Doubt')}</button>
+          <button class="link small" onclick={() => (sel = new Set())} title="Esc">{tr('取消选择', 'Clear')}</button>
         </div>
       {/if}
     </section>
@@ -2187,16 +2188,16 @@
 
           <div class="box wb-edit">
             <div class="row wb-meta small">
-              <b style="font-size:12px">我的译文</b>
-              <span class="pill st-{unit.state}">{UNIT_STATE[unit.state]}</span>
-              {#if unit.diff === 'modified'}<span class="pill c-base">已修订</span>{/if}
-              {#if unit.origin}<span class="muted">· {ORIGIN[unit.origin] ?? unit.origin}</span>{/if}
-              {#if filledBy}<span class="muted" title="{when(filledBy.at)} 由 {filledBy.actor} 生成{filledBy.new !== unit.text ? '，之后改过' : ''}">· {filledBy.actor}{filledBy.new !== unit.text ? '（已改）' : ''}</span>{/if}
-              {#if unit.locked}<span class="muted" title="已锁定：人工改过，机器不会覆盖"><Icon name="lock" size={12} /></span>{/if}
+              <b style="font-size:12px">{tr('我的译文', 'Translation')}</b>
+              <span class="pill st-{unit.state}">{unitStateLabel(unit.state)}</span>
+              {#if unit.diff === 'modified'}<span class="pill c-base">{tr('已修订', 'Modified')}</span>{/if}
+              {#if unit.origin}<span class="muted">· {originLabel(unit.origin)}</span>{/if}
+              {#if filledBy}<span class="muted" title="{when(filledBy.at)} {filledBy.actor}">· {filledBy.actor}{filledBy.new !== unit.text ? tr('（已改）', ' (edited)') : ''}</span>{/if}
+              {#if unit.locked}<span class="muted" title={tr('已锁定：人工改过，机器不会覆盖', 'Locked: human-edited, protected from MT overwrite')}><Icon name="lock" size={12} /></span>{/if}
               <span class="grow"></span>
               <span class="mono muted ellipsis" style="max-width:42%" title="{unit.key} ({unit.resource})">{unit.key}</span>
             </div>
-            <textarea class="input wb-ta" bind:this={textEl} bind:value={draft} placeholder="输入译文" aria-label="译文" disabled={unit.state === 'obsolete'}></textarea>
+            <textarea class="input wb-ta" bind:this={textEl} bind:value={draft} placeholder={tr('输入译文', 'Enter translation…')} aria-label={t('common.target')} disabled={unit.state === 'obsolete'}></textarea>
             {#if richPreview}
               <div class="rich-prev small" title="游戏内富文本与换行预览">
                 <span class="muted">预览：</span>{#each richPreview as seg}{#if seg.br}<br />{:else}<span style={seg.color ? `color:${seg.color}` : ''} class:rich-b={seg.bold} class:rich-i={seg.italic}>{seg.text}</span>{/if}{/each}
@@ -2310,14 +2311,14 @@
         </div>
         <div class="box">
           <h4>
-            我的译文
-            <span class="pill st-{unit.state}">{UNIT_STATE[unit.state]}</span>
-            {#if unit.diff === 'modified'}<span class="pill c-base">已修订</span>{/if}
-            {#if unit.origin}<span class="muted">· {ORIGIN[unit.origin] ?? unit.origin}</span>{/if}
-            {#if filledBy}<span class="muted" title="{when(filledBy.at)} 由 {filledBy.actor} 生成{filledBy.new !== unit.text ? '，之后改过' : ''}">· {filledBy.actor}{filledBy.new !== unit.text ? '（已改）' : ''}</span>{/if}
-            {#if unit.locked}<span class="muted" title="人工改过，机器不会覆盖">· 已锁定</span>{/if}
+            {tr('我的译文', 'Translation')}
+            <span class="pill st-{unit.state}">{unitStateLabel(unit.state)}</span>
+            {#if unit.diff === 'modified'}<span class="pill c-base">{tr('已修订', 'Modified')}</span>{/if}
+            {#if unit.origin}<span class="muted">· {originLabel(unit.origin)}</span>{/if}
+            {#if filledBy}<span class="muted" title="{when(filledBy.at)} {filledBy.actor}">· {filledBy.actor}{filledBy.new !== unit.text ? tr('（已改）', ' (edited)') : ''}</span>{/if}
+            {#if unit.locked}<span class="muted" title={tr('人工改过，机器不会覆盖', 'Locked: protected from MT overwrite')}>· {tr('已锁定', 'Locked')}</span>{/if}
           </h4>
-          <textarea class="input" bind:this={textEl} bind:value={draft} placeholder="输入译文" aria-label="译文" disabled={unit.state === 'obsolete'}></textarea>
+          <textarea class="input" bind:this={textEl} bind:value={draft} placeholder={tr('输入译文', 'Enter translation…')} aria-label={t('common.target')} disabled={unit.state === 'obsolete'}></textarea>
           {#if unit.baseline && unit.baseline !== draft && draft}
             <div class="chg small muted" title="和自带译文相比">改动：<WordDiff old={unit.baseline} now={draft} /></div>
           {/if}

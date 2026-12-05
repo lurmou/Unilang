@@ -2,6 +2,7 @@
   // 看板右上角的小标签「N 项建议」：点开才显示列表，每条可「不再提示」。
   import { api } from './api';
   import { app, go, submit } from './app.svelte';
+  import { t } from './i18n.svelte';
   import type { Advice } from './types';
 
   const KEY = 'unilang.dismissed';
@@ -38,16 +39,16 @@
 
 {#if items.length}
   <div class="wrap">
-    <button class="pill adv" aria-expanded={open} onclick={() => (open = !open)}>● {items.length} 项建议</button>
+    <button class="pill adv" aria-expanded={open} onclick={() => (open = !open)}>{t('advice.count', { n: items.length })}</button>
     {#if open}
-      <button class="scrim" aria-label="关闭" onclick={() => (open = false)}></button>
-      <div class="pop" role="dialog" aria-label="建议">
+      <button class="scrim" aria-label={t('common.close')} onclick={() => (open = false)}></button>
+      <div class="pop" role="dialog" aria-label={t('advice.title')}>
         {#each items as a (a.id)}
           <div class="it">
             <span class="dot" class:warn={a.level === 'warn'}>●</span>
             <span class="grow">{a.text}</span>
-            <button class="link" onclick={() => act(a)}>{a.job ? '导入' : '去处理'}</button>
-            <button class="link muted" title="数字变化前不再提示" onclick={() => dismiss(a)}>不再提示</button>
+            <button class="link" onclick={() => act(a)}>{a.job ? t('advice.import') : t('advice.handle')}</button>
+            <button class="link muted" title={t('advice.dismissHint')} onclick={() => dismiss(a)}>{t('advice.dismiss')}</button>
           </div>
         {/each}
       </div>

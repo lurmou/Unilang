@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t, tr } from '../i18n.svelte';
   export interface AssistResponse {
     engine_id: string;
     model: string;
@@ -28,35 +29,39 @@
     onClose: () => void;
   } = $props();
 
-  const PRESETS = ['压短精炼，适合 UI 显示', '更地道自然', '硬核军工/科幻口吻'];
+  const PRESETS = $derived([
+    tr('压短精炼，适合 UI 显示', 'Shorter & concise for UI'),
+    tr('更地道自然', 'More natural & idiomatic'),
+    tr('硬核军工/科幻口吻', 'Gritty sci-fi / tactical tone'),
+  ]);
 </script>
 
 <div class="help-wrap" role="presentation" onclick={onClose}>
-  <div class="help prompt-dlg" role="dialog" aria-label="单条校对 AI 微助手" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={() => {}}>
+  <div class="help prompt-dlg" role="dialog" aria-label={t('editor.assistTitle')} tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={() => {}}>
     <div class="row" style="margin-bottom:8px">
-      <b class="grow">单条校对 AI 微助手</b>
-      <button class="btn sm" onclick={onClose}>关闭</button>
+      <b class="grow">{t('editor.assistTitle')}</b>
+      <button class="btn sm" onclick={onClose}>{t('common.close')}</button>
     </div>
     <div class="row" style="gap:6px;margin-bottom:8px">
-      <button class="btn sm" aria-pressed={mode === 'polish'} disabled={loading} onclick={() => onRun('polish')}>润色更自然</button>
-      <button class="btn sm" aria-pressed={mode === 'alternatives'} disabled={loading} onclick={() => onRun('alternatives')}>换 3 种译法</button>
-      <button class="btn sm" aria-pressed={mode === 'explain'} disabled={loading} onclick={() => onRun('explain')}>解释原文语境</button>
+      <button class="btn sm" aria-pressed={mode === 'polish'} disabled={loading} onclick={() => onRun('polish')}>{t('editor.assistPolish')}</button>
+      <button class="btn sm" aria-pressed={mode === 'alternatives'} disabled={loading} onclick={() => onRun('alternatives')}>{t('editor.assistAlt')}</button>
+      <button class="btn sm" aria-pressed={mode === 'explain'} disabled={loading} onclick={() => onRun('explain')}>{t('editor.assistExplain')}</button>
     </div>
     <form class="row" style="gap:6px;margin-bottom:6px" onsubmit={(e) => { e.preventDefault(); onRun(mode); }}>
-      <input class="input grow" bind:value={instruction} placeholder="补充要求（可选），例如：压到 8 字以内 / 这是医疗器械而非武器…" />
-      <button class="btn sm pri" type="submit" disabled={loading}>按要求重出</button>
+      <input class="input grow" bind:value={instruction} placeholder={t('editor.assistPlaceholder')} />
+      <button class="btn sm pri" type="submit" disabled={loading}>{t('editor.assistRerun')}</button>
     </form>
     <div class="row small" style="gap:6px;margin-bottom:10px;flex-wrap:wrap">
-      <span class="muted">快捷要求：</span>
+      <span class="muted">{t('editor.assistQuick')}</span>
       {#each PRESETS as p}
         <button type="button" class="chip" disabled={loading} onclick={() => { instruction = p; onRun(mode); }}>{p}</button>
       {/each}
       {#if instruction.trim()}
-        <button type="button" class="link small" onclick={() => (instruction = '')}>清空</button>
+        <button type="button" class="link small" onclick={() => (instruction = '')}>{t('common.clear')}</button>
       {/if}
     </div>
     {#if loading}
-      <div class="muted small" style="padding:12px 0">正在请求大模型分析…</div>
+      <div class="muted small" style="padding:12px 0">{t('editor.assistLoading')}</div>
     {:else if err}
       <div class="error small">{err}</div>
     {:else if res}
@@ -69,16 +74,16 @@
             <div class="row small" style="margin-bottom:4px">
               {#if sg.style}<span class="pill">{sg.style}</span>{/if}
               <span class="grow"></span>
-              <button class="btn sm pri" onclick={() => onAdopt(sg.text)}>采纳</button>
+              <button class="btn sm pri" onclick={() => onAdopt(sg.text)}>{t('common.adopt')}</button>
             </div>
             <div class="pre">{sg.text}</div>
           </div>
         {/each}
       </div>
       <div class="muted small" style="margin-top:8px">
-        模型：{res.engine_id}{res.model ? ` · ${res.model}` : ''}
+        {t('engines.model')}: {res.engine_id}{res.model ? ` · ${res.model}` : ''}
         {#if res.prompt_tokens || res.completion_tokens}
-          · 消耗 {res.prompt_tokens + res.completion_tokens} tokens（{res.prompt_tokens}↑ / {res.completion_tokens}↓）
+          · {res.prompt_tokens + res.completion_tokens} tokens ({res.prompt_tokens}↑ / {res.completion_tokens}↓)
         {/if}
       </div>
     {/if}

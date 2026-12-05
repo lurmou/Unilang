@@ -1,10 +1,17 @@
 <script lang="ts">
   import { api } from '../lib/api';
   import { app, toast } from '../lib/app.svelte';
+  import { t, type MessageKey } from '../lib/i18n.svelte';
   import Icon from '../lib/Icon.svelte';
   import { when, type JobState } from '../lib/types';
 
-  const LABEL: Record<JobState, string> = { queued: '排队中', running: '进行中', done: '完成', failed: '失败', cancelled: '已取消' };
+  const LABEL_KEY: Record<JobState, MessageKey> = {
+    queued: 'jobs.queued',
+    running: 'jobs.running',
+    done: 'jobs.done',
+    failed: 'jobs.failed',
+    cancelled: 'jobs.cancelled',
+  };
   let open = $state<number | null>(null);
   let cancelling = $state<number | null>(null);
 
@@ -12,7 +19,7 @@
     cancelling = id;
     try {
       await api.post(`/api/jobs/${id}/cancel`);
-      toast('已发送取消请求（当前批次完成后会安全保存并退出）');
+      toast(t('jobs.cancelSent'));
     } catch (e) {
       toast((e as Error).message);
     } finally {
@@ -22,30 +29,30 @@
 </script>
 
 <div class="page">
-  <h2>任务<span class="q" title="后台任务按顺序执行，定时维护发起的任务标「自动」">?</span></h2>
+  <h2>{t('jobs.title')}<span class="q" title={t('jobs.help')}>?</span></h2>
   <table class="grid">
-    <thead><tr><th>时间</th><th>任务</th><th>状态</th><th>结果</th></tr></thead>
+    <thead><tr><th>{t('jobs.colTime')}</th><th>{t('jobs.colJob')}</th><th>{t('jobs.colState')}</th><th>{t('jobs.colResult')}</th></tr></thead>
     <tbody>
       {#each app.jobs as j (j.id)}
         <tr>
           <td class="muted nowrap">{when(j.created_at)}</td>
-          <td>{j.label}{#if j.scheduled}<span class="pill auto">自动</span>{/if}</td>
+          <td>{j.label}{#if j.scheduled}<span class="pill auto">{t('jobs.auto')}</span>{/if}</td>
           <td>
-            <span class="pill s-{j.state}">{LABEL[j.state]}</span>
+            <span class="pill s-{j.state}">{t(LABEL_KEY[j.state])}</span>
             {#if j.state === 'queued' || j.state === 'running'}
-              <button class="ib sm danger" style="margin-left:4px" disabled={cancelling === j.id} onclick={() => cancelJob(j.id)} title="取消任务（当前批次完成后安全保存退出）" aria-label="取消任务"><Icon name="stop" size={12} /></button>
+              <button class="ib sm danger" style="margin-left:4px" disabled={cancelling === j.id} onclick={() => cancelJob(j.id)} title={t('jobs.cancelTitle')} aria-label={t('jobs.cancelLabel')}><Icon name="stop" size={12} /></button>
             {/if}
           </td>
           <td>
             {#if j.summary}
               {@const lines = j.summary.split('\n')}
               <div class="sum" class:error={j.state === 'failed'}>{open === j.id ? j.summary : lines[0]}</div>
-              {#if lines.length > 1}<button class="ib sm" onclick={() => (open = open === j.id ? null : j.id)} title={open === j.id ? '收起详情' : `展开全部（${lines.length} 行）`} aria-label="展开收起"><Icon name={open === j.id ? 'chevron-up' : 'chevron-down'} size={13} /></button>{/if}
+              {#if lines.length > 1}<button class="ib sm" onclick={() => (open = open === j.id ? null : j.id)} title={open === j.id ? t('jobs.collapse') : t('jobs.expand', { n: lines.length })} aria-label={t('jobs.toggleExpand')}><Icon name={open === j.id ? 'chevron-up' : 'chevron-down'} size={13} /></button>{/if}
             {/if}
           </td>
         </tr>
       {:else}
-        <tr><td colspan="4" class="empty">还没有任务。</td></tr>
+        <tr><td colspan="4" class="empty">{t('jobs.empty')}</td></tr>
       {/each}
     </tbody>
   </table>

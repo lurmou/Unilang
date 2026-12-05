@@ -2,6 +2,7 @@
   // 第一次打开（库里一个 mod 都没有）时占据看板中间：选游戏 → 选 mod → 开始。
   import { api } from './api';
   import { app, submit } from './app.svelte';
+  import { t } from './i18n.svelte';
 
   let { onManual }: { onManual: () => void } = $props();
 
@@ -50,28 +51,28 @@
 </script>
 
 <div class="wiz">
-  <h2>开始汉化</h2>
+  <h2>{t('welcome.title')}</h2>
 
   {#if !game}
     <div class="games">
       {#each games ?? [] as g}
-        <button class="btn" class:pri={!!g.game_dir} disabled={!g.game_dir} title={g.game_dir ?? '没在 Steam 库里找到'} onclick={() => choose(g.id)}>
-          {name(g.id)}{g.game_dir ? '（已找到）' : '（没找到）'}
+        <button class="btn" class:pri={!!g.game_dir} disabled={!g.game_dir} title={g.game_dir ?? t('welcome.notInSteam')} onclick={() => choose(g.id)}>
+          {name(g.id)}{g.game_dir ? t('welcome.found') : t('welcome.notFound')}
         </button>
       {/each}
-      <button class="btn" onclick={onManual}>手动选 mod 文件夹…</button>
+      <button class="btn" onclick={onManual}>{t('welcome.manualFolder')}</button>
     </div>
-    {#if games === null && !err}<p class="muted small">正在找 Steam 里的游戏…</p>{/if}
+    {#if games === null && !err}<p class="muted small">{t('welcome.scanningSteam')}</p>{/if}
   {:else}
     <div class="row head">
-      <button class="btn sm" onclick={() => (game = null)}>← 换游戏</button>
-      <b class="grow">{name(game)} · 已启用的 mod</b>
-      {#if list}<span class="muted small">选了 {pick.size} / {list.length}</span>{/if}
+      <button class="btn sm" onclick={() => (game = null)}>{t('welcome.changeGame')}</button>
+      <b class="grow">{t('welcome.enabledMods', { game: name(game) })}</b>
+      {#if list}<span class="muted small">{t('welcome.selectedCount', { picked: pick.size, total: list.length })}</span>{/if}
     </div>
     {#if list === null && !err}
-      <p class="muted small">读取中…</p>
+      <p class="muted small">{t('common.loading')}</p>
     {:else if list && list.length === 0}
-      <p class="muted small">没有启用的 mod。先在游戏里启用，或者手动选文件夹。</p>
+      <p class="muted small">{t('welcome.noEnabledMods')}</p>
     {:else if list}
       <div class="mods">
         {#each list as m (m.root)}
@@ -83,8 +84,8 @@
         {/each}
       </div>
       <div class="row end">
-        <button class="btn" onclick={onManual}>手动选文件夹…</button>
-        <button class="btn pri" disabled={!pick.size || busy} onclick={start}>开始（导入 {pick.size} 个）</button>
+        <button class="btn" onclick={onManual}>{t('welcome.manualShort')}</button>
+        <button class="btn pri" disabled={!pick.size || busy} onclick={start}>{t('welcome.startImport', { n: pick.size })}</button>
       </div>
     {/if}
   {/if}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t, tr } from '../i18n.svelte';
   export interface QuickTermDraft {
     source: string;
     target: string;
@@ -22,35 +23,35 @@
 </script>
 
 <div class="help-wrap" role="presentation" onclick={onClose}>
-  <div class="help term-dlg" role="dialog" aria-label="快速加入术语库" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={() => {}}>
+  <div class="help term-dlg" role="dialog" aria-label={t('editor.quickTermTitle')} tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={() => {}}>
     <form class="term-form" onsubmit={(e) => { e.preventDefault(); onSave(); }}>
       <div class="row" style="margin-bottom:8px">
-        <b class="grow">快速加入术语库</b>
-        <button type="button" class="link" onclick={onClose}>关闭</button>
+        <b class="grow">{t('editor.quickTermTitle')}</b>
+        <button type="button" class="link" onclick={onClose}>{t('common.close')}</button>
       </div>
       <div class="tfield">
-        <label for="qt-scope" class="muted small">作用域</label>
+        <label for="qt-scope" class="muted small">{t('terms.scopeLabel')}</label>
         <select id="qt-scope" class="input" bind:value={dlg.scope}>
-          {#if mod}<option value={'game:' + mod.game_id}>游戏：{mod.game_id}（推荐）</option>{/if}
-          {#if mod}<option value={'mod:' + mod.id}>仅当前 Mod：{mod.name}</option>{/if}
-          <option value="global">全局（所有游戏）</option>
+          {#if mod}<option value={'game:' + mod.game_id}>{tr(`游戏：${mod.game_id}（推荐）`, `Game: ${mod.game_id} (Recommended)`)}</option>{/if}
+          {#if mod}<option value={'mod:' + mod.id}>{tr(`仅当前 Mod：${mod.name}`, `This Mod only: ${mod.name}`)}</option>{/if}
+          <option value="global">{t('terms.scopeGlobal')}</option>
         </select>
       </div>
       <div class="tfield">
-        <label for="qt-src" class="muted small">原文</label>
+        <label for="qt-src" class="muted small">{t('common.source')}</label>
         <input id="qt-src" class="input" bind:value={dlg.source} required />
       </div>
       <div class="tfield">
-        <label for="qt-tgt" class="muted small">译名</label>
+        <label for="qt-tgt" class="muted small">{t('editor.quickTermTarget')}</label>
         <input id="qt-tgt" class="input" bind:value={dlg.target} required />
       </div>
       <div class="tfield">
-        <label for="qt-forbid" class="muted small">禁用译法</label>
-        <input id="qt-forbid" class="input" bind:value={dlg.forbidden} placeholder="可选，顿号分隔" />
+        <label for="qt-forbid" class="muted small">{t('terms.forbidLabel')}</label>
+        <input id="qt-forbid" class="input" bind:value={dlg.forbidden} placeholder={t('terms.forbidPlaceholder')} />
       </div>
       <div class="row" style="margin-top:10px; justify-content:flex-end">
-        <button type="button" class="btn sm" onclick={onClose}>取消</button>
-        <button type="submit" class="btn sm pri" disabled={saving || !dlg.source.trim() || !dlg.target.trim()}>{saving ? '保存中…' : '保存术语'}</button>
+        <button type="button" class="btn sm" onclick={onClose}>{t('common.cancel')}</button>
+        <button type="submit" class="btn sm pri" disabled={saving || !dlg.source.trim() || !dlg.target.trim()}>{saving ? t('common.saving') : t('terms.saveTitle')}</button>
       </div>
     </form>
   </div>

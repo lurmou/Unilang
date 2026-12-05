@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t, tr } from '../i18n.svelte';
   export interface LintKindGroup {
     kind: string;
     label: string;
@@ -27,10 +28,10 @@
 </script>
 
 <div class="help-wrap" role="presentation" onclick={onClose}>
-  <div class="help" role="dialog" aria-label="按告警类型定向重翻" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={() => {}}>
+  <div class="help" role="dialog" aria-label={t('editor.lintRetryTitle')} tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={() => {}}>
     <div class="row" style="margin-bottom:8px">
-      <b class="grow">定向重翻告警条目</b>
-      <button class="btn sm" onclick={onClose}>关闭</button>
+      <b class="grow">{t('editor.lintRetryTitle')}</b>
+      <button class="btn sm" onclick={onClose}>{t('common.close')}</button>
     </div>
     <div class="col" style="gap:6px;margin-bottom:12px">
       {#each kinds as g}
@@ -40,24 +41,24 @@
             <span>{g.label}</span>
             <span class="muted">({g.kind})</span>
           </span>
-          <b>{g.count} 条</b>
+          <b>{t('common.units', { n: g.count })}</b>
         </label>
       {/each}
     </div>
     {#if llms.length > 0}
       <label class="col small" style="gap:4px;margin-bottom:12px">
-        <span class="muted">指定模型（可选）</span>
+        <span class="muted">{t('editor.lintSelectModel')}</span>
         <select class="input" bind:value={llm}>
-          <option value="">默认启用的模型</option>
+          <option value="">{t('editor.lintDefaultModel')}</option>
           {#each llms as e}
-            <option value={e.id}>{e.id}{e.model ? ` · ${e.model}` : ''}{e.enabled ? '' : '（未启用）'}</option>
+            <option value={e.id}>{e.id}{e.model ? ` · ${e.model}` : ''}{e.enabled ? '' : tr('（未启用）', ' (disabled)')}</option>
           {/each}
         </select>
       </label>
     {/if}
     <div class="row" style="justify-content:flex-end;gap:8px">
-      <button class="btn sm" onclick={onClose}>取消</button>
-      <button class="btn sm pri" disabled={!idsCount} onclick={onConfirm}>重翻这 {idsCount} 条</button>
+      <button class="btn sm" onclick={onClose}>{t('common.cancel')}</button>
+      <button class="btn sm pri" disabled={!idsCount} onclick={onConfirm}>{t('editor.lintRetryBtn', { n: idsCount })}</button>
     </div>
   </div>
 </div>

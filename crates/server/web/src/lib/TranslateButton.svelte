@@ -2,11 +2,13 @@
   // 「机翻」按钮：点开先看预估（条数、字符、各引擎本月剩余），选给大模型的上下文，再开始。
   import { api } from './api';
   import { submit } from './app.svelte';
+  import { t } from './i18n.svelte';
   import { num } from './types';
 
   let {
-    modId, only, label = '机翻', cls = 'btn sm', up = false, hasBrief = false, onEditBrief, done,
+    modId, only, label, cls = 'btn sm', up = false, hasBrief = false, onEditBrief, done,
   }: { modId: number; only?: number[]; label?: string; cls?: string; up?: boolean; hasBrief?: boolean; onEditBrief?: () => void; done?: () => void } = $props();
+  const btnLabel = $derived(label ?? t('tbtn.defaultLabel'));
 
   type Est = { units: number; chars: number; engines: { id: string; llm: boolean; used: number; limit: number | null; exhausted: boolean }[]; notes: string[] };
 
@@ -33,10 +35,10 @@
   const usable = $derived(!!est && est.units > 0 && est.engines.some((e) => !e.exhausted));
 
   function left(e: Est['engines'][number]) {
-    if (e.exhausted) return '本月额度用完';
-    if (e.limit == null) return `本月已用 ${num(e.used)}`;
+    if (e.exhausted) return t('tbtn.exhausted');
+    if (e.limit == null) return t('tbtn.usedMonth', { n: num(e.used) });
     const rest = Math.max(e.limit - e.used, 0);
-    return `剩 ${num(rest)} / ${num(e.limit)}` + (est && rest < est.chars ? '（不够，会切到下一个）' : '');
+    return t('tbtn.remaining', { rest: num(rest), limit: num(e.limit) }) + (est && rest < est.chars ? t('tbtn.willFallback') : '');
   }
 
   function go() {
@@ -48,38 +50,38 @@
 </script>
 
 <span class="wrap">
-  <button class={cls} aria-expanded={open} onclick={toggle} title="先看预估再开始">{label}</button>
+  <button class={cls} aria-expanded={open} onclick={toggle} title={t('tbtn.title')}>{btnLabel}</button>
   {#if open}
-    <button class="scrim" aria-label="关闭" onclick={() => (open = false)}></button>
-    <div class="pop" class:up role="dialog" aria-label="机翻预估">
+    <button class="scrim" aria-label={t('common.close')} onclick={() => (open = false)}></button>
+    <div class="pop" class:up role="dialog" aria-label={t('tbtn.dialog')}>
       {#if err}
         <div class="error">{err}</div>
       {:else if !est}
-        <div class="muted">计算中…</div>
+        <div class="muted">{t('common.calculating')}</div>
       {:else}
-        <div><b>{est.units}</b> 条 · <b>{num(est.chars)}</b> 字符 <span class="muted" title="缓存里有的不会再发送，实际可能更少">（最多）</span></div>
+        <div><b>{t('tbtn.summary', { units: est.units, chars: num(est.chars) })}</b> <span class="muted" title={t('tbtn.atMostHint')}>{t('tbtn.atMost')}</span></div>
         {#each est.engines as e}
-          <div class="eng"><span>{e.llm ? '大模型' : '机翻'} {e.id}</span><span class="muted" class:warn={e.exhausted}>{left(e)}</span></div>
+          <div class="eng"><span>{e.llm ? t('engines.laneLlm') : t('engines.laneMt')} {e.id}</span><span class="muted" class:warn={e.exhausted}>{left(e)}</span></div>
         {:else}
-          <div class="warn">没有可用的引擎（<a href="#/engines">去设置</a>）</div>
+          <div class="warn">{t('tbtn.noEngine')}<a href="#/engines">{t('tbtn.goSettings')}</a>)</div>
         {/each}
         {#each est.notes as n}<div class="muted small">{n}</div>{/each}
         {#if hasLlm}
-          <div class="ctx" title="给大模型看的参考；关掉能省输入字数，但译文可能不一致">
-            <span class="muted">大模型参考：</span>
-            <label><input type="checkbox" bind:checked={ctx.terms} />术语</label>
-            <label><input type="checkbox" bind:checked={ctx.examples} />相似译文</label>
-            <label><input type="checkbox" bind:checked={ctx.neighbors} />前后条目</label>
-            <label title="仅对适配器声明了实体关联的游戏（如潜渊症）生效：把同实体描述/名称截断后作为只读参考发给大模型，默认关闭以防 Token 膨胀"><input type="checkbox" bind:checked={ctx.related} />同实体描述</label>
-            <label title="开启时，同批完全相同的原文只翻一次并回填以省 Token；关闭时每条按各自上下文独立翻译"><input type="checkbox" bind:checked={ctx.dedup} />合并同原文</label>
+          <div class="ctx" title={t('tbtn.llmContextHint')}>
+            <span class="muted">{t('tbtn.llmContext')}</span>
+            <label><input type="checkbox" bind:checked={ctx.terms} />{t('tbtn.ctxTerms')}</label>
+            <label><input type="checkbox" bind:checked={ctx.examples} />{t('tbtn.ctxExamples')}</label>
+            <label><input type="checkbox" bind:checked={ctx.neighbors} />{t('tbtn.ctxNeighbors')}</label>
+            <label title={t('tbtn.ctxRelatedHint')}><input type="checkbox" bind:checked={ctx.related} />{t('tbtn.ctxRelated')}</label>
+            <label title={t('tbtn.ctxDedupHint')}><input type="checkbox" bind:checked={ctx.dedup} />{t('tbtn.ctxDedup')}</label>
             {#if onEditBrief}
-              <button type="button" class="link small" onclick={() => { open = false; onEditBrief(); }} title="设置游戏官方简介与 Mod 工坊背景，帮助 AI 拿准画风">{hasBrief ? '背景:已设' : '＋背景设定'}</button>
+              <button type="button" class="link small" onclick={() => { open = false; onEditBrief(); }} title={t('tbtn.briefHint')}>{hasBrief ? t('tbtn.briefSet') : t('tbtn.briefAdd')}</button>
             {/if}
           </div>
         {/if}
         <div class="row end">
           <span class="grow"></span>
-          <button class="btn sm pri" disabled={!usable} onclick={go}>开始</button>
+          <button class="btn sm pri" disabled={!usable} onclick={go}>{t('tbtn.start')}</button>
         </div>
       {/if}
     </div>
