@@ -902,12 +902,17 @@ pub(crate) async fn v1_units_translate(
             )
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-        let mut existing_units: HashMap<String, (i64, String)> = store
+        let mut existing_units: HashMap<String, (i64, String, i64)> = store
             .units(res_id)
             .unwrap_or_default()
             .into_iter()
-            .map(|u| (u.key, (u.id, u.source_hash)))
+            .map(|u| (u.key, (u.id, u.source_hash, u.seq)))
             .collect();
+        let mut next_seq: i64 = existing_units
+            .values()
+            .map(|(_, _, s)| *s + 1)
+            .max()
+            .unwrap_or(0);
 
         let mut out_units: Vec<Value> = Vec::with_capacity(req.units.len());
         let mut pending: Vec<(usize, i64, StreamUnitIn)> = Vec::new();
@@ -916,18 +921,20 @@ pub(crate) async fn v1_units_translate(
         let mut from_mt = 0usize;
         let mut untranslated = 0usize;
 
-        for (seq, u) in req.units.into_iter().enumerate() {
+        for u in req.units {
             let shash = norm_hash(&u.source);
-            let uid = if let Some(&(eid, ref old_h)) = existing_units.get(&u.key) {
+            let uid = if let Some(&(eid, ref old_h, old_seq)) = existing_units.get(&u.key) {
                 if old_h != &shash {
-                    let _ = store.update_unit(eid, seq as i64, &u.source, &shash, false);
+                    let _ = store.update_unit(eid, old_seq, &u.source, &shash, false);
                 }
                 eid
             } else {
+                let seq = next_seq;
+                next_seq += 1;
                 let nid = store
-                    .insert_unit(res_id, seq as i64, &u.key, &u.source, &shash)
+                    .insert_unit(res_id, seq, &u.key, &u.source, &shash)
                     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                existing_units.insert(u.key.clone(), (nid, shash.clone()));
+                existing_units.insert(u.key.clone(), (nid, shash.clone(), seq));
                 nid
             };
 
