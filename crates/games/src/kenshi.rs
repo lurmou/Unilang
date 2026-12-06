@@ -169,7 +169,7 @@ fn looks_like_translatable_text(text: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.contains('\\')
+    !(lower.contains('\\')
         || lower.starts_with("data/")
         || lower.ends_with(".dds")
         || lower.ends_with(".mesh")
@@ -178,11 +178,7 @@ fn looks_like_translatable_text(text: &str) -> bool {
         || lower.ends_with(".wav")
         || lower.ends_with(".ogg")
         || lower.ends_with(".xml")
-        || lower.ends_with(".mod")
-    {
-        return false;
-    }
-    true
+        || lower.ends_with(".mod"))
 }
 
 struct Cursor<'a> {

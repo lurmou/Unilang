@@ -1,0 +1,30 @@
+name: Feature Request / 功能或游戏适配建议
+description: 建议新功能、新游戏配置文件（TOML Profile）或本地化工作流改进
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: 需求类别 / Category
+      options:
+        - 新增游戏配置 (Game Profile)
+        - 翻译引擎 / QA 规则
+        - 术语库 / 翻译记忆 (TM)
+        - Web UI / 桌面端体验
+        - CLI / 本地生态接口
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: 需求描述与使用场景 / Problem & Proposal
+      description: 希望解决什么问题？理想的工作方式是什么？
+    validations:
+      required: true
+  - type: textarea
+    id: format_details
+    attributes:
+      label: 格式与路径细节（如果是新游戏适配）/ Format Details (Optional)
+      description: 请尽可能补充游戏本地化文件目录约定、文件格式（XML/JSON/INI/YAML/二进制）、占位符规则与启用列表位置

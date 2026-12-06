@@ -113,13 +113,10 @@ pub fn eligible_for_glossary_exact(
     if trimmed.chars().count() < 3 || trimmed.contains('\n') || trimmed.contains('\r') {
         return false;
     }
-    if matches!(
+    !matches!(
         trimmed.chars().last(),
         Some('.' | '!' | '?' | '。' | '！' | '？')
-    ) {
-        return false;
-    }
-    true
+    )
 }
 
 impl Matcher {
