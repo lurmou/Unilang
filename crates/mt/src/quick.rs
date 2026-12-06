@@ -112,6 +112,8 @@ fn bing_lang(lang: &str) -> &str {
         "en" | "en-us" | "en-gb" => "en",
         "ja" | "jp" => "ja",
         "ko" => "ko",
+        "pt" | "pt-br" => "pt",
+        "pt-pt" => "pt-PT",
         _ => lang,
     }
 }
