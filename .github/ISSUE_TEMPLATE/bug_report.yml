@@ -1,0 +1,49 @@
+name: Bug Report / 问题反馈
+description: 报告程序报错、格式解析/写回问题、翻译异常或界面 Bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！提交前请先脱敏，**切勿粘贴任何 API Key、`server.json` 令牌或个人隐私路径**。
+  - type: input
+    id: version
+    attributes:
+      label: Unilang 版本与运行环境 / Version & Environment
+      description: 例如 v0.1.0、main 分支 commit；Windows 11 / Docker / Linux
+      placeholder: "v0.1.0 / Windows 11"
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: 涉及模块 / 游戏配置
+      options:
+        - Barotrauma (`barotrauma`)
+        - Kenshi (`kenshi`)
+        - Minecraft (`minecraft`)
+        - App JSON (`app-json`)
+        - 翻译引擎 / LLM 管线
+        - Web UI / 桌面端 (`unilang-desktop`)
+        - 生态接口 (`units.translate.v1`)
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤 / Description & Steps to Reproduce
+      description: 请说明操作步骤、预期结果与实际表现
+      placeholder: |
+        1. 执行的操作或命令...
+        2. 出现的错误或异常行为...
+        3. 预期应该是什么行为...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志或最小脱敏样本 / Logs or Minimal Sample
+      description: 如有解析/写回报错，可贴入报错信息或脱敏后的最小 XML/JSON 片段
+      render: text

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 架构与设计文档 (Architecture)
+    url: https://github.com/lurmou/Unilang/blob/main/docs/ARCHITECTURE.md
+    about: 查看 Unilang 分层架构、无损格式契约与实施进度
+  - name: 本地生态协议 (Ecosystem Contract)
+    url: https://github.com/lurmou/Unilang/blob/main/docs/ECOSYSTEM.md
+    about: 查看 LurmouSuite 本地服务发现与 units.translate.v1 接口规范
