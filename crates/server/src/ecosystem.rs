@@ -976,6 +976,35 @@ fn unmask_proper_noun_terms(translated: &str, slots: &[(String, String)]) -> Opt
     Some(out)
 }
 
+fn split_text_chunks(s: &str, max_chars: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut rest = s.trim();
+    while !rest.is_empty() {
+        if rest.chars().count() <= max_chars {
+            chunks.push(rest.to_string());
+            break;
+        }
+        let end_byte = rest
+            .char_indices()
+            .nth(max_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(rest.len());
+        let window = &rest[..end_byte];
+        let cut = window
+            .rfind(['.', '!', '?', '。', '！', '？', ';'])
+            .map(|i| i + rest[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1))
+            .filter(|&pos| pos >= end_byte / 2)
+            .or_else(|| window.rfind(char::is_whitespace).filter(|&pos| pos >= end_byte / 2))
+            .unwrap_or(end_byte);
+        let piece = rest[..cut].trim();
+        if !piece.is_empty() {
+            chunks.push(piece.to_string());
+        }
+        rest = rest[cut..].trim_start();
+    }
+    chunks
+}
+
 /// `POST /api/v1/units/translate`: game-agnostic entry stream translation backed by Unilang's SSOT store.
 async fn translate_free_with_chunking(text: &str, target_lang: &str) -> Option<String> {
     let trimmed = text.trim();
@@ -995,19 +1024,15 @@ async fn translate_free_with_chunking(text: &str, target_lang: &str) -> Option<S
             parts.push(String::new());
             continue;
         }
-        if s.chars().count() <= 480 {
-            let r = unilang_mt::quick::translate(s, "en", target_lang, "auto")
+        let mut translated_chunks = Vec::new();
+        for chunk in split_text_chunks(s, 480) {
+            let r = unilang_mt::quick::translate(&chunk, "en", target_lang, "auto")
                 .await
                 .ok()?;
-            parts.push(r.text);
-        } else {
-            let sub: String = s.chars().take(480).collect();
-            let r = unilang_mt::quick::translate(&sub, "en", target_lang, "auto")
-                .await
-                .ok()?;
-            parts.push(r.text);
+            translated_chunks.push(r.text);
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        parts.push(translated_chunks.join(" "));
     }
     Some(parts.join("\n"))
 }
@@ -1100,9 +1125,12 @@ pub(crate) async fn v1_units_translate(
 
             for u in req.units {
                 let shash = norm_hash(&u.source);
+                let mut source_changed = false;
                 let uid = if let Some(&(eid, ref old_h, old_seq)) = existing_units.get(&u.key) {
                     if old_h != &shash {
+                        source_changed = true;
                         let _ = store.update_unit(eid, old_seq, &u.source, &shash, false);
+                        existing_units.insert(u.key.clone(), (eid, shash.clone(), old_seq));
                     }
                     eid
                 } else {
@@ -1116,6 +1144,7 @@ pub(crate) async fn v1_units_translate(
                 };
 
                 if let Ok(Some(tr)) = store.translation(uid, &target_lang)
+                    && (!source_changed || tr.status.locked)
                     && let Some(txt) = tr.text.filter(|t| !t.trim().is_empty())
                 {
                     from_store += 1;

@@ -52,6 +52,7 @@ pub struct KenshiOverrideRecord {
     pub id_number: i32,
     pub string_id: String,
     pub item_name: String,
+    pub renamed: bool,
     pub string_props: Vec<(String, String)>,
 }
 
@@ -104,23 +105,48 @@ fn is_translatable_name_type(item_type: i32) -> bool {
         | 7 // RACE
         | 10 // FACTION
         | 13 // TOWN
+        | 16 // LIMB / BODY_PART
         | 21 // RESEARCH
         | 46 // CONTAINER
+        | 50 // WEAPON_MODEL
+        | 51 // WEAPON_MANUFACTURER
         | 52 // SQUAD_TEMPLATE
         | 64 // NEW_GAME_STARTOFF
+        | 71 // FACTION_CAMPAIGN
         | 76 // ANIMAL_CHARACTER
         | 77 // UNIQUE_SQUAD_TEMPLATE
         | 78 // FACTION_TEMPLATE
+        | 86 // NEST_ITEM
+        | 87 // BELT / LANTERN_ITEM
+        | 95 // BIOME_GROUP
         | 97 // FARM_DATA
+        | 100 // RACE_GROUP
+        | 101 // ARTIFACTS
+        | 102 // MAP_ITEM
+        | 104 // CULTURE / FACTION_STYLE
         | 107 // CROSSBOW
+        | 111 // LIMB_REPLACEMENT
     )
 }
 
-fn is_translatable_prop_key(key: &str) -> bool {
+fn is_translatable_prop_key(item_type: i32, key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
         "description" | "text" | "title" | "notes" | "word" | "name"
+    ) {
+        return true;
+    }
+    if matches!(
+        (item_type, lower.as_str()),
+        (0, "building category" | "building group" | "inventory content name")
+            | (13, "unexplored name")
+            | (21, "category")
+            | (51, "company description")
+            | (52, "building name")
+            | (62, "string")
+            | (64, "difficulty" | "style")
+            | (93, "display name")
     ) {
         return true;
     }
@@ -236,14 +262,19 @@ pub fn parse_kenshi_mod_strings(path: &Path, mod_id: &str) -> Result<Vec<KenshiS
     if file_version <= 15 {
         return Err(cur.fmt_err(format!("unsupported .mod version {file_version}")));
     }
-    let _version = cur.read_i32()?;
     if file_version >= 17 {
-        let _extra = cur.read_i32()?;
+        let header_len = cur.read_i32()?;
+        if header_len < 0 || 8usize.saturating_add(header_len as usize) > buf.len() {
+            return Err(cur.fmt_err(format!("invalid v17 header length {header_len}")));
+        }
+        cur.offset = 8 + header_len as usize;
+    } else {
+        let _version = cur.read_i32()?;
+        let _author = cur.read_string()?;
+        let _description = cur.read_string()?;
+        let _dependencies = cur.read_string()?;
+        let _references = cur.read_string()?;
     }
-    let _author = cur.read_string()?;
-    let _description = cur.read_string()?;
-    let _dependencies = cur.read_string()?;
-    let _references = cur.read_string()?;
     let _last_id = cur.read_i32()?;
 
     let item_count = cur.read_count()?;
@@ -308,7 +339,7 @@ pub fn parse_kenshi_mod_strings(path: &Path, mod_id: &str) -> Result<Vec<KenshiS
             let key = cur.read_string()?;
             let value = cur.read_string()?;
             if !string_id.is_empty()
-                && is_translatable_prop_key(&key)
+                && is_translatable_prop_key(item_type, &key)
                 && looks_like_translatable_text(&value)
             {
                 entries.push(KenshiStringEntry {
@@ -395,7 +426,12 @@ pub fn write_kenshi_patch_mod(
         write_i32(&mut out, rec.id_number);
         write_string(&mut out, &rec.item_name);
         write_string(&mut out, &rec.string_id);
-        write_i32(&mut out, 0); // flags (override existing record)
+        let flags: i32 = if rec.renamed {
+            0x8000_0003u32 as i32
+        } else {
+            0x8000_0001u32 as i32
+        };
+        write_i32(&mut out, flags); // Kenshi v16 override flags (MODIFIED | optional RENAMED)
 
         write_i32(&mut out, 0); // bools
         write_i32(&mut out, 0); // floats
@@ -441,11 +477,13 @@ pub fn build_override_records(
             id_number: entry.id_number,
             string_id: entry.string_id.clone(),
             item_name: entry.original_name.clone(),
+            renamed: false,
             string_props: Vec::new(),
         });
         match &entry.field {
             KenshiField::Name => {
                 rec.item_name = zh.clone();
+                rec.renamed = true;
             }
             KenshiField::Prop(prop) => {
                 if let Some(existing) = rec.string_props.iter_mut().find(|(k, _)| k == prop) {
@@ -615,14 +653,25 @@ mod tests {
     fn write_sample_mod(path: &Path, file_version: i32, weapon_name: &str, desc: &str) {
         let mut out = Vec::new();
         write_i32(&mut out, file_version);
-        write_i32(&mut out, 2);
         if file_version >= 17 {
-            write_i32(&mut out, 0);
+            let mut hdr = Vec::new();
+            write_i32(&mut hdr, 2);
+            write_string(&mut hdr, "Author");
+            write_string(&mut hdr, "Sample mod");
+            write_string(&mut hdr, "gamedata.base");
+            write_string(&mut hdr, "");
+            write_i32(&mut hdr, 0);
+            write_i32(&mut hdr, 0);
+            hdr.push(0);
+            write_i32(&mut out, hdr.len() as i32);
+            out.extend_from_slice(&hdr);
+        } else {
+            write_i32(&mut out, 2);
+            write_string(&mut out, "Author");
+            write_string(&mut out, "Sample mod");
+            write_string(&mut out, "gamedata.base");
+            write_string(&mut out, "");
         }
-        write_string(&mut out, "Author");
-        write_string(&mut out, "Sample mod");
-        write_string(&mut out, "gamedata.base");
-        write_string(&mut out, "");
         write_i32(&mut out, 10);
         write_i32(&mut out, 1); // 1 record
 
