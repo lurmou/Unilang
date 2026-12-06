@@ -25,7 +25,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "macros", "s
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 toml = "1.2.3"
 tower-http = { version = "0.7.1", features = ["fs"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 unilang-core = { version = "0.1.0", path = "../core" }
 unilang-games = { version = "0.1.0", path = "../games" }
 unilang-mt = { version = "0.1.0", path = "../mt" }
