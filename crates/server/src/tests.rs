@@ -1118,7 +1118,7 @@ async fn import_and_export_mod_zip_roundtrip() {
     let mut found_translation = false;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).unwrap();
-        if entry.name().ends_with(".xml") {
+        if entry.enclosed_name().is_some_and(|p| p.extension().is_some_and(|e| e == "xml")) {
             let mut xml = String::new();
             std::io::Read::read_to_string(&mut entry, &mut xml).unwrap();
             if xml.contains("能源核心") {
