@@ -1033,3 +1033,98 @@ async fn units_translate_v1_glossary_exact_short_circuit_and_no_tm_pollution() {
     let (_, ov) = t.get("/api/overview").await;
     assert_eq!(ov["tm_count"], 0, "glossary short-circuit must not write tm_entry");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn import_and_export_mod_zip_roundtrip() {
+    let t = start().await;
+
+    // 1) Build an in-memory .zip archive with a single outer folder and a Zip-Slip entry.
+    let mut raw = std::io::Cursor::new(Vec::<u8>::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut raw);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("OuterMod/Texts/English.xml", opts).unwrap();
+        std::io::Write::write_all(
+            &mut zw,
+            b"<infotexts language=\"English\">\n  <a.one>Power Core</a.one>\n  <a.two>Hello [name]</a.two>\n</infotexts>\n",
+        )
+        .unwrap();
+        zw.start_file("../../escape.txt", opts).unwrap();
+        std::io::Write::write_all(&mut zw, b"should not escape").unwrap();
+        zw.finish().unwrap();
+    }
+    let zip_bytes = raw.into_inner();
+
+    // 2) Upload via POST /api/mods/import-zip (multipart/form-data).
+    let boundary = "----UnilangZipTestBoundary7f2a";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nZipDemo\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"ZipDemo.zip\"\r\nContent-Type: application/zip\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&zip_bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let resp = t
+        .http
+        .post(format!("{}/api/mods/import-zip", t.base))
+        .bearer_auth(&t.token)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let up: Value = resp.json().await.unwrap();
+    assert_eq!(up["game_id"], "barotrauma", "{up}");
+    let done = t.wait_job(up["job"]["id"].as_u64().unwrap()).await;
+    assert_eq!(done["state"], "done", "{done}");
+    assert!(!t._dir.path().join("escape.txt").exists());
+
+    // 3) Edit one unit so export-zip writes a mirrored translation file.
+    let (_, ov) = t.get("/api/overview").await;
+    let mod_id = ov["mods"][0]["id"].as_i64().unwrap();
+    assert_eq!(ov["mods"][0]["name"], "ZipDemo");
+    let (_, page) = t.get(&format!("/api/mods/{mod_id}/units?limit=10")).await;
+    let uid = page["items"][0]["id"].as_i64().unwrap();
+    let (code, _) = t
+        .send(
+            reqwest::Method::PUT,
+            &format!("/api/units/{uid}"),
+            json!({ "text": "能源核心" }),
+        )
+        .await;
+    assert_eq!(code, 200);
+
+    // 4) Download via GET /api/mods/{id}/export-zip and verify the archive contents.
+    let exp = t
+        .http
+        .get(format!("{}/api/mods/{mod_id}/export-zip", t.base))
+        .bearer_auth(&t.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exp.status(), 200);
+    assert_eq!(exp.headers()["content-type"], "application/zip");
+    let exported_bytes = exp.bytes().await.unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(exported_bytes)).unwrap();
+    assert!(!archive.is_empty());
+    let mut found_translation = false;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        if entry.enclosed_name().is_some_and(|p| p.extension().is_some_and(|e| e == "xml")) {
+            let mut xml = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut xml).unwrap();
+            if xml.contains("能源核心") {
+                found_translation = true;
+            }
+        }
+    }
+    assert!(found_translation, "exported zip should contain translated XML");
+}
