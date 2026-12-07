@@ -1,0 +1,100 @@
+name: Sync Release to Gitee
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to sync (defaults to latest release)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sync-gitee:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "${{ github.event_name }}" = "release" ]; then
+            TAG="${{ github.event.release.tag_name }}"
+          else
+            TAG=$(gh release view --json tagName -q .tagName)
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Push branch and tag to Gitee
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          git remote add gitee "https://lurmoumu:${GITEE_TOKEN}@gitee.com/lurmoumu/Unilang.git" || true
+          git push gitee HEAD:main --force
+          git push gitee "refs/tags/${TAG}:refs/tags/${TAG}" --force
+
+      - name: Download GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          mkdir -p /tmp/release-assets
+          gh release download "$TAG" --dir /tmp/release-assets
+
+      - name: Idempotent Gitee Release & asset sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          GITEE_OWNER: lurmoumu
+          GITEE_REPO: Unilang
+        run: |
+          set -euo pipefail
+          TITLE=$(gh release view "$TAG" --json name -q .name)
+          BODY=$(gh release view "$TAG" --json body -q .body)
+          [ -n "$TITLE" ] || TITLE="$TAG"
+
+          API="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}"
+          REL_JSON=$(curl -sS "${API}/releases/tags/${TAG}?access_token=${GITEE_TOKEN}" || true)
+          REL_ID=$(echo "$REL_JSON" | jq -r '.id // empty')
+
+          if [ -z "$REL_ID" ]; then
+            PAYLOAD=$(jq -n --arg tok "$GITEE_TOKEN" --arg tag "$TAG" --arg name "$TITLE" --arg body "$BODY" \
+              '{access_token: $tok, tag_name: $tag, name: $name, body: $body, target_commitish: "main"}')
+            REL_JSON=$(curl -sS -X POST -H "Content-Type: application/json" -d "$PAYLOAD" "${API}/releases")
+            REL_ID=$(echo "$REL_JSON" | jq -r '.id // empty')
+          fi
+
+          if [ -z "$REL_ID" ]; then
+            echo "Failed to create or locate Gitee release: $REL_JSON"
+            exit 1
+          fi
+
+          EXISTING=$(curl -sS "${API}/releases/${REL_ID}/attach_files?access_token=${GITEE_TOKEN}" || echo "[]")
+
+          for f in /tmp/release-assets/*; do
+            [ -f "$f" ] || continue
+            FNAME=$(basename "$f")
+            OLD_IDS=$(echo "$EXISTING" | jq -r --arg n "$FNAME" '.[]? | select(.name == $n) | .id' || true)
+            for oid in $OLD_IDS; do
+              curl -sS -X DELETE "${API}/releases/${REL_ID}/attach_files/${oid}?access_token=${GITEE_TOKEN}" >/dev/null || true
+            done
+            echo "Uploading $FNAME to Gitee release #$REL_ID..."
+            curl -fsS --retry 3 --retry-delay 2 \
+              -F "access_token=${GITEE_TOKEN}" \
+              -F "file=@${f}" \
+              "${API}/releases/${REL_ID}/attach_files" >/dev/null
+          done
