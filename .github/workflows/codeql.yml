@@ -31,10 +31,14 @@ jobs:
             os: windows-latest
           - language: javascript-typescript
             os: ubuntu-latest
+          - language: actions
+            os: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Setup Rust
         if: matrix.language == 'rust'

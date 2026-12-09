@@ -1,0 +1,3 @@
+# Verified synthetic unit-test fixtures (not real credentials)
+9f90df49098ef4ef6fbfd8eb8b70bec44f65fff5:crates/mt/src/quick.rs:generic-api-key:452
+9f90df49098ef4ef6fbfd8eb8b70bec44f65fff5:crates/server/src/diag.rs:generic-api-key:307

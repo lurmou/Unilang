@@ -1,0 +1,20 @@
+# Gate 1: Fast local pre-commit checks (< 5s, staged files only).
+# Install once: lefthook install
+pre-commit:
+  parallel: true
+  commands:
+    gitleaks:
+      run: gitleaks protect --staged --no-banner --redact
+      fail_text: "Secret detected in staged changes! Remove credentials before committing."
+    cargo-fmt:
+      glob: "crates/**/*.rs"
+      run: cargo fmt --all -- --check
+      fail_text: "Run `cargo fmt --all` to format Rust code."
+    shellcheck:
+      glob: "*.sh"
+      run: shellcheck {staged_files}
+      fail_text: "ShellCheck reported issues in staged shell scripts."
+    workflow-lint:
+      glob: ".github/workflows/*.{yml,yaml}"
+      run: actionlint {staged_files}
+      fail_text: "actionlint reported issues in GitHub Actions workflows."
