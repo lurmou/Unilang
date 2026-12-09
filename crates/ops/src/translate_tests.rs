@@ -544,3 +544,88 @@ fn protect_and_pre_post_replace_rules_work() {
     assert_eq!(apply_rules("Restore HP", &pre), "Restore Health");
     assert_eq!(apply_rules("恢复　生命", &post), "恢复 生命");
 }
+
+#[test]
+fn only_doubt_retranslates_unlocked_doubt_clears_flag_and_purges_conflicting_tm() {
+    let (_d, mut s, p, id) = setup();
+    let res = s.resources(id).unwrap();
+    let units = s.units(res[0].id).unwrap();
+    let u0 = &units[0];
+    let u1 = &units[1];
+
+    // u0: translated + doubt=true + unlocked (SHOULD be retranslated and doubt cleared)
+    s.put_translation(
+        u0.id,
+        "zh-Hans",
+        Some("旧毒译文"),
+        Status {
+            state: State::Translated,
+            locked: false,
+            doubt: true,
+            has_text: true,
+        },
+        Some(Origin::Mt),
+    )
+    .unwrap();
+    // Seed a conflicting low-quality TM row for u0 that must be purged after clean retranslate.
+    let nh0 = unilang_tm::norm_hash(&u0.source);
+    let norm0 = unilang_tm::normalize(&u0.source);
+    s.tm_upsert(&unilang_store::TmNew {
+        source_lang: "en",
+        target_lang: "zh-Hans",
+        source: &u0.source,
+        norm: &norm0,
+        norm_hash: &nh0,
+        target: "旧毒译文",
+        game_id: &p.id,
+        mod_name: Some("m"),
+        key: Some(&u0.key),
+        quality: "translated",
+        origin: "units-stream",
+    })
+    .unwrap();
+
+    // u1: translated + doubt=true + locked (MUST NOT be touched)
+    s.put_translation(
+        u1.id,
+        "zh-Hans",
+        Some("人工锁定译文"),
+        Status {
+            state: State::Translated,
+            locked: true,
+            doubt: true,
+            has_text: true,
+        },
+        Some(Origin::Human),
+    )
+    .unwrap();
+
+    let mt = vec![MtEngine {
+        config: cfg("m1", None),
+        engine: Rc::new(Fake {
+            id: "m1".into(),
+            style: MaskStyle::Brackets,
+            f: Box::new(|x| Ok(format!("新译:{x}"))),
+            calls: RefCell::new(0),
+        }),
+    }];
+    let opts = Options {
+        only_doubt: true,
+        ..Default::default()
+    };
+    let rep = translate(&mut s, &p, id, &mt, &[], &opts).unwrap();
+    assert_eq!(rep.considered, 1, "{rep:?}");
+    assert_eq!(rep.mt_filled, 1, "{rep:?}");
+
+    let tr0 = s.translation(u0.id, "zh-Hans").unwrap().unwrap();
+    assert_eq!(tr0.text.as_deref(), Some(format!("新译:{}", u0.source).as_str()));
+    assert!(!tr0.status.doubt, "doubt should be cleared on clean retranslate");
+
+    let tr1 = s.translation(u1.id, "zh-Hans").unwrap().unwrap();
+    assert_eq!(tr1.text.as_deref(), Some("人工锁定译文"));
+
+    // Conflicting old TM row should be purged and replaced with the clean one.
+    let hits = s.tm_exact(&nh0, "en", "zh-Hans", &p.id).unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].target, format!("新译:{}", u0.source));
+}

@@ -1466,6 +1466,50 @@
     lintRetryPick = next;
   }
 
+  async function rescanCurrentMod() {
+    if (!modId || busy) return;
+    busy = true;
+    try {
+      const r = await api.post<{
+        scannedUnits: number;
+        flaggedUnits: number;
+        tmPurged: number;
+      }>('/api/qa/rescan', { mod_id: modId, purge_tm: true });
+      if (r.flaggedUnits > 0) {
+        toast(
+          tr(
+            `体检完成：标出 ${r.flaggedUnits} 条疑点，清理 ${r.tmPurged} 条毒 TM`,
+            `Rescan done: flagged ${r.flaggedUnits} doubtful, purged ${r.tmPurged} TM`,
+          ),
+        );
+      } else {
+        toast(
+          tr(
+            `体检完成：已扫 ${r.scannedUnits} 条，未发现违规（清理 ${r.tmPurged} 条毒 TM）`,
+            `Rescan done: scanned ${r.scannedUnits} units, no issues (purged ${r.tmPurged} TM)`,
+          ),
+        );
+      }
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function retranslateDoubtMod() {
+    if (!modId || busy) return;
+    busy = true;
+    try {
+      await api.post(`/api/mods/${modId}/translate`, { only_doubt: true });
+      toast(tr('已提交仅重翻本 Mod 疑点条目任务', 'Queued doubt-only retranslation for this mod'));
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      busy = false;
+    }
+  }
+
   function confirmLintRetry() {
     if (!modId || !lintRetryIds.length) return;
     const ids = lintRetryIds;
@@ -1517,17 +1561,24 @@
   let assistRes = $state<AssistRes | null>(null);
   let assistErr = $state('');
 
-  type BriefState = { brief: string; workshop_id: number | null; game_id: string; game_brief: string; steam_appid: number | null };
+  type BriefState = { brief: string; workshop_id: number | null; game_id: string; game_brief: string; default_game_brief: string; steam_appid: number | null };
   let briefDlg = $state<BriefState | null>(null);
-  let hasBrief = $state(false);
+  let briefStatus = $state<'custom' | 'builtin' | 'none'>('none');
+  let hasBuiltinBrief = $state(false);
+  const hasBrief = $derived(briefStatus !== 'none');
   $effect(() => {
     const id = modId;
-    hasBrief = false;
+    briefStatus = 'none';
+    hasBuiltinBrief = false;
     if (!id) return;
     api
       .get<BriefState>(`/api/mods/${id}/brief`)
       .then((r) => {
-        if (modId === id) hasBrief = !!(r.brief.trim() || r.game_brief.trim());
+        if (modId !== id) return;
+        const hasCustom = !!(r.brief.trim() || r.game_brief.trim());
+        const hasDefault = !!(r.default_game_brief && r.default_game_brief.trim());
+        hasBuiltinBrief = hasDefault;
+        briefStatus = hasCustom ? 'custom' : hasDefault ? 'builtin' : 'none';
       })
       .catch(() => {});
   });
@@ -1762,7 +1813,7 @@
         {#if lastUndo}<button class="ib sm accent" onclick={undoLast} title={tr(`撤销上一次批量修改：${lastUndo.label}`, `Undo last batch: ${lastUndo.label}`)} aria-label={tr('撤销', 'Undo')}><Icon name="undo" size={14} /></button>{/if}
         <span class="grow"></span>
         {#if mod.counts.untranslated + mod.counts.needs_review > 0}
-          <TranslateButton modId={mod.id} label={tr('机翻剩余', 'Translate Remaining')} {hasBrief} onEditBrief={openBriefModal} />
+          <TranslateButton modId={mod.id} label={tr('机翻剩余', 'Translate Remaining')} {hasBrief} {briefStatus} onEditBrief={openBriefModal} />
         {/if}
         <button class="ib sm box" aria-pressed={panel === 'replace'} onclick={() => (panel = panel === 'replace' ? null : 'replace')} title={tr('查找替换 / 繁简互转（Ctrl+H）', 'Find & Replace (Ctrl+H)')} aria-label={tr('查找替换', 'Find & Replace')}><Icon name="replace" size={14} /></button>
         <span class="more-wrap">
@@ -1786,11 +1837,19 @@
               <button role="menuitem" onclick={() => { panel = panel === 'changelog' ? null : 'changelog'; moreOpen = false; }}>
                 <span>{tr('改动说明', 'Changelog')}</span><span class="muted small">{tr('日志', 'Log')}</span>
               </button>
+              <button role="menuitem" onclick={() => { moreOpen = false; rescanCurrentMod(); }}>
+                <span>{t('editor.rescanBtn')}</span><span class="muted small">{tr('零 Token', '0 Token')}</span>
+              </button>
+              {#if mod.doubt > 0}
+                <button role="menuitem" onclick={() => { moreOpen = false; retranslateDoubtMod(); }}>
+                  <span>{t('editor.retranslateDoubtBtn')}</span><span class="muted small">{t('common.units', { n: mod.doubt })}</span>
+                </button>
+              {/if}
               <button role="menuitem" onclick={() => { moreOpen = false; runAiAudit(); }}>
                 <span>{tr('AI 批量巡检', 'AI Batch Audit')}</span><span class="muted small">{sel.size ? t('common.units', { n: sel.size }) : tr('查疑点', 'QA')}</span>
               </button>
               <button role="menuitem" onclick={() => { moreOpen = false; openBriefModal(); }}>
-                <span>{tr('游戏与 Mod 背景', 'Game & Mod Brief')}</span><span class="muted small">{hasBrief ? tr('已设', 'Set') : tr('未设', 'None')}</span>
+                <span>{tr('游戏与 Mod 背景', 'Game & Mod Brief')}</span><span class="muted small">{briefStatus === 'custom' ? tr('已设', 'Set') : briefStatus === 'builtin' ? tr('内置', 'Built-in') : tr('未设', 'None')}</span>
               </button>
               <button role="menuitem" onclick={() => { moreOpen = false; showHelp = true; }}>
                 <span>{tr('快捷键设置', 'Shortcuts')}</span><span class="muted small">?</span>
@@ -2475,10 +2534,11 @@
     modName={mod.name}
     gameId={briefDlg.game_id}
     initialGameBrief={briefDlg.game_brief}
+    defaultGameBrief={briefDlg.default_game_brief}
     initialSteamAppId={briefDlg.steam_appid}
     initialBrief={briefDlg.brief}
     initialWorkshopId={briefDlg.workshop_id}
-    onSaved={(ok) => (hasBrief = ok)}
+    onSaved={(hasCustom) => (briefStatus = hasCustom ? 'custom' : hasBuiltinBrief ? 'builtin' : 'none')}
     onClose={() => (briefDlg = null)}
   />
 {/if}

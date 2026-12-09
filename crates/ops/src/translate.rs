@@ -161,6 +161,8 @@ pub struct Options {
     pub pre_replace: Vec<ReplaceRule>,
     /// 译后替换规则（还原占位符后、写库前作用于译文）。
     pub post_replace: Vec<ReplaceRule>,
+    /// 仅重翻已标 `doubt = true` 且未锁定的 `draft` / `translated` 条目（不动已校对/定稿/未译条目）。
+    pub only_doubt: bool,
 }
 
 /// 大模型上下文开关。全开最准，关掉能省输入字数。
@@ -236,6 +238,7 @@ impl Default for Options {
             extra_protect: Vec::new(),
             pre_replace: Vec::new(),
             post_replace: Vec::new(),
+            only_doubt: false,
         }
     }
 }
@@ -930,8 +933,14 @@ pub fn translate(
                     Some(t) => (t.status, t.text.clone()),
                     None => (Status::NEW, None),
                 };
-                let open = matches!(status.state, State::Untranslated | State::NeedsReview)
-                    && !status.locked;
+                let open = if opts.only_doubt {
+                    status.doubt
+                        && matches!(status.state, State::Draft | State::Translated)
+                        && !status.locked
+                } else {
+                    matches!(status.state, State::Untranslated | State::NeedsReview)
+                        && !status.locked
+                };
                 let picked = opts.only.as_ref().is_none_or(|o| o.contains(&u.unit_id));
                 (open && picked && !u.source.trim().is_empty()).then(|| {
                     let related = if opts.context.related {
@@ -1120,7 +1129,23 @@ pub fn translate(
                         }
                         continue;
                     };
-                    let mut next = p.status.apply(Event::MachineFill)?;
+                    let mut next = if opts.only_doubt
+                        && p.status.state == State::Translated
+                        && !p.status.locked
+                    {
+                        Status {
+                            state: State::Translated,
+                            locked: false,
+                            doubt: false,
+                            has_text: true,
+                        }
+                    } else {
+                        let mut st = p.status.apply(Event::MachineFill)?;
+                        if opts.only_doubt {
+                            st.doubt = false;
+                        }
+                        st
+                    };
                     if !c.violations.is_empty() {
                         next = next.apply(Event::MarkDoubt)?;
                         rep.doubtful += 1;
@@ -1138,6 +1163,30 @@ pub fn translate(
                         next,
                         Some(*origin),
                     )?;
+                    if opts.only_doubt && c.violations.is_empty() {
+                        let nh = unilang_tm::norm_hash(&p.source);
+                        let norm = unilang_tm::normalize(&p.source);
+                        let _ = s.tm_purge_lower_conflicts(
+                            &nh,
+                            &r.source_lang,
+                            &r.target_lang,
+                            &m.game_id,
+                            &final_text,
+                        );
+                        let _ = s.tm_upsert(&unilang_store::TmNew {
+                            source_lang: &r.source_lang,
+                            target_lang: &r.target_lang,
+                            source: &p.source,
+                            norm: &norm,
+                            norm_hash: &nh,
+                            target: &final_text,
+                            game_id: &m.game_id,
+                            mod_name: Some(&m.name),
+                            key: Some(&p.key),
+                            quality: "translated",
+                            origin: "retranslate-doubt",
+                        });
+                    }
                     s.log_event(EventRec {
                         unit_id: Some(p.unit_id),
                         lang: Some(&r.target_lang),

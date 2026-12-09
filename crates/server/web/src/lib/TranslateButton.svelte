@@ -6,8 +6,9 @@
   import { num } from './types';
 
   let {
-    modId, only, label, cls = 'btn sm', up = false, hasBrief = false, onEditBrief, done,
-  }: { modId: number; only?: number[]; label?: string; cls?: string; up?: boolean; hasBrief?: boolean; onEditBrief?: () => void; done?: () => void } = $props();
+    modId, only, label, cls = 'btn sm', up = false, hasBrief = false, briefStatus, onEditBrief, done,
+  }: { modId: number; only?: number[]; label?: string; cls?: string; up?: boolean; hasBrief?: boolean; briefStatus?: 'custom' | 'builtin' | 'none'; onEditBrief?: () => void; done?: () => void } = $props();
+  const effectiveBriefStatus = $derived(briefStatus ?? (hasBrief ? 'custom' : 'none'));
   const btnLabel = $derived(label ?? t('tbtn.defaultLabel'));
 
   type Est = { units: number; chars: number; engines: { id: string; llm: boolean; used: number; limit: number | null; exhausted: boolean }[]; notes: string[] };
@@ -75,7 +76,7 @@
             <label title={t('tbtn.ctxRelatedHint')}><input type="checkbox" bind:checked={ctx.related} />{t('tbtn.ctxRelated')}</label>
             <label title={t('tbtn.ctxDedupHint')}><input type="checkbox" bind:checked={ctx.dedup} />{t('tbtn.ctxDedup')}</label>
             {#if onEditBrief}
-              <button type="button" class="link small" onclick={() => { open = false; onEditBrief(); }} title={t('tbtn.briefHint')}>{hasBrief ? t('tbtn.briefSet') : t('tbtn.briefAdd')}</button>
+              <button type="button" class="link small" onclick={() => { open = false; onEditBrief(); }} title={t('tbtn.briefHint')}>{effectiveBriefStatus === 'custom' ? t('tbtn.briefSet') : effectiveBriefStatus === 'builtin' ? t('tbtn.briefBuiltin') : t('tbtn.briefAdd')}</button>
             {/if}
           </div>
         {/if}

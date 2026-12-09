@@ -87,7 +87,59 @@
       ? allMods
       : allMods.filter((m) => (m.game_id || '').toLowerCase() === selectedGame),
   );
+  const activeGameId = $derived(
+    selectedGame !== 'all'
+      ? selectedGame
+      : gameChoices.length === 1
+        ? gameChoices[0].id
+        : null,
+  );
   const pending = $derived(mods.reduce((a, m) => a + m.counts.needs_review + m.counts.draft + m.doubt, 0));
+
+  type RescanReport = {
+    gameId: string;
+    scannedMods: number;
+    scannedUnits: number;
+    flaggedUnits: number;
+    tmPurged: number;
+    byMod: { modId: number; modName: string; flagged: number }[];
+  };
+  let rescanning = $state(false);
+  let rescanDlg = $state<RescanReport | null>(null);
+  let queueingDoubt = $state(false);
+
+  async function runGameRescan() {
+    if (!activeGameId || rescanning) return;
+    rescanning = true;
+    try {
+      const r = await api.post<Omit<RescanReport, 'gameId'>>('/api/qa/rescan', {
+        game_id: activeGameId,
+        purge_tm: true,
+      });
+      rescanDlg = { gameId: activeGameId, ...r };
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      rescanning = false;
+    }
+  }
+
+  async function runRetranslateDoubt() {
+    if (!rescanDlg || queueingDoubt) return;
+    queueingDoubt = true;
+    try {
+      const r = await api.post<{ queuedMods: number; doubtUnits: number; jobIds: number[] }>(
+        `/api/games/${encodeURIComponent(rescanDlg.gameId)}/retranslate-doubt`,
+        {},
+      );
+      toast(t('board.retranslateQueued', { mods: r.queuedMods, units: r.doubtUnits }));
+      rescanDlg = null;
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      queueingDoubt = false;
+    }
+  }
 
   let engines = $state<EngineRow[] | null>(null);
   let packs = $state<{ id: string; installed: boolean; error?: string }[]>([]);
@@ -189,6 +241,11 @@
       <button class="ib box" onclick={() => (showImport = !showImport)} title={t('board.importModTitle')} aria-label={t('board.importMod')}><Icon name="plus" size={15} /></button>
     {/if}
     <button class="ib box" onclick={() => submit({ kind: 'tm_rebuild' })} title={t('board.tmRebuildTitle')} aria-label={t('board.tmRebuild')}><Icon name="database" size={14} /></button>
+    {#if activeGameId}
+      <button class="btn sm" disabled={rescanning} onclick={runGameRescan} title={t('board.rescanTitle')}>
+        {rescanning ? t('board.rescanning') : t('board.rescanBtn')}
+      </button>
+    {/if}
     {#if gameChoices.length > 1}
       <div class="game-filter" role="tablist" aria-label={t('board.filterByGame')}>
         <button
@@ -270,6 +327,45 @@
       {/each}
     </div>
   {/if}
+
+  {#if rescanDlg}
+    <div class="rescan-wrap" role="presentation" onclick={() => (rescanDlg = null)}>
+      <div class="rescan-dlg" role="dialog" aria-label={t('board.rescanModalTitle', { game: rescanDlg.gameId })} tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={() => {}}>
+        <div class="row" style="margin-bottom:8px">
+          <b class="grow">{t('board.rescanModalTitle', { game: gameNameMap.get(rescanDlg.gameId) ?? rescanDlg.gameId })}</b>
+          <button class="btn sm" onclick={() => (rescanDlg = null)}>{t('common.close')}</button>
+        </div>
+        <div class="small" style="margin-bottom:10px">
+          {t('board.rescanStats', {
+            mods: rescanDlg.scannedMods,
+            units: num(rescanDlg.scannedUnits),
+            flagged: rescanDlg.flaggedUnits,
+            tm: rescanDlg.tmPurged,
+          })}
+        </div>
+        {#if rescanDlg.byMod.length > 0}
+          <div class="rescan-list">
+            {#each rescanDlg.byMod as item (item.modId)}
+              <div class="row small rescan-row">
+                <a class="grow" href={'#/mod/' + item.modId + '?f=doubt'} onclick={() => (rescanDlg = null)}>{item.modName}</a>
+                <span class="danger">{t('board.doubt', { n: item.flagged })}</span>
+              </div>
+            {/each}
+          </div>
+        {:else}
+          <div class="muted small" style="margin-bottom:10px">{t('board.rescanClean')}</div>
+        {/if}
+        <div class="row" style="justify-content:flex-end;gap:8px;margin-top:10px">
+          <button class="btn sm" onclick={() => (rescanDlg = null)}>{t('common.close')}</button>
+          {#if rescanDlg.flaggedUnits > 0}
+            <button class="btn sm pri" disabled={queueingDoubt} onclick={runRetranslateDoubt}>
+              {t('board.retranslateDoubtBtn', { n: rescanDlg.flaggedUnits })}
+            </button>
+          {/if}
+        </div>
+      </div>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -300,6 +396,10 @@
   .small { font-size: 12px; }
   .acts { flex-wrap: wrap; gap: 6px; }
   .pad { padding: 4px; }
+  .rescan-wrap { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.28); display: grid; place-items: center; z-index: 30; }
+  .rescan-dlg { width: min(560px, 92vw); max-height: 82vh; overflow: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.32); }
+  .rescan-list { display: flex; flex-direction: column; gap: 6px; max-height: 44vh; overflow: auto; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+  .rescan-row { justify-content: space-between; gap: 8px; }
   a { color: var(--accent); }
   @media (max-width: 1100px) { .cols { grid-template-columns: repeat(3, minmax(200px, 1fr)); } .strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   @media (max-width: 768px) {

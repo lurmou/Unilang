@@ -56,6 +56,9 @@ pub enum JobKind {
         /// 显式开启同实体描述/名称上下文（默认 false，仅对适配器声明的游戏生效）。
         #[serde(default)]
         with_related: bool,
+        /// 仅重翻已标 `doubt = true` 且未锁定的机翻/草稿条目（不动已校对/定稿与未译条目）。
+        #[serde(default)]
+        only_doubt: bool,
     },
     Export {
         mod_id: i64,
@@ -515,6 +518,7 @@ fn run(
             no_neighbors,
             no_dedup,
             with_related,
+            only_doubt,
         } => {
             let m = store
                 .get_mod(*mod_id)?
@@ -548,6 +552,7 @@ fn run(
                     related: *with_related,
                 },
                 dedup_source: !*no_dedup,
+                only_doubt: *only_doubt,
                 cancel: Some(cancel.clone()),
                 extra_protect,
                 pre_replace: to_rules(&settings.pre_replace),
@@ -826,7 +831,11 @@ fn run(
                 .first()
                 .map(|r| (r.source_lang.clone(), r.target_lang.clone()))
                 .unwrap_or_else(|| ("en".into(), "zh-Hans".into()));
-            let game_brief = store.game_brief(&m.game_id).ok().flatten();
+            let game_brief = store
+                .game_brief(&m.game_id)
+                .ok()
+                .flatten()
+                .or_else(|| reg.get(&m.game_id).ok().and_then(|p| p.llm_brief.clone()));
             let mod_brief = store.mod_brief(*mod_id).ok().flatten();
             let langs = ops::terms::Langs::new(&src_lang, &tgt_lang);
             let matcher = ops::terms::matcher(store, &m.game_id, Some(*mod_id), &langs)?;

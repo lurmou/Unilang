@@ -20,8 +20,8 @@ use unilang_store::{Store, UnitFilter, UnitView};
 
 use crate::api_ai::{
     concordance_search, detect_mod_folder, game_brief_fetch_steam, game_brief_put,
-    mod_brief_fetch_steam, mod_brief_get, mod_brief_put, mod_terms_ai_extract, mod_terms_frequent,
-    quick_translate, related_for_unit, unit_assist, unit_prompt,
+    game_retranslate_doubt, mod_brief_fetch_steam, mod_brief_get, mod_brief_put,
+    mod_terms_ai_extract, mod_terms_frequent, mod_translate_submit, qa_rescan, quick_translate, related_for_unit, unit_assist, unit_prompt,
 };
 use crate::cloud_sync::{
     cloud_pull, cloud_push, sync_login, sync_logout, sync_now, sync_status,
@@ -377,6 +377,9 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/games/{id}/mods", get(game_mods))
         .route("/api/games/{id}/exclude", axum::routing::put(game_exclude))
         .route("/api/games/{id}/play/preview", get(play_preview))
+        .route("/api/games/{id}/retranslate-doubt", post(game_retranslate_doubt))
+        .route("/api/qa/rescan", post(qa_rescan))
+        .route("/api/mods/{id}/translate", post(mod_translate_submit))
         .route("/api/engines", get(engines))
         .route("/api/engines/local-status", get(engines_local))
         .route("/api/engines/models", post(engines_models))

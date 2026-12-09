@@ -8,6 +8,7 @@
     modName,
     gameId,
     initialGameBrief = '',
+    defaultGameBrief = '',
     initialSteamAppId = null,
     initialBrief = '',
     initialWorkshopId = null,
@@ -18,10 +19,11 @@
     modName: string;
     gameId: string;
     initialGameBrief?: string;
+    defaultGameBrief?: string;
     initialSteamAppId?: number | null;
     initialBrief?: string;
     initialWorkshopId?: number | null;
-    onSaved: (hasAny: boolean) => void;
+    onSaved: (hasCustom: boolean) => void;
     onClose: () => void;
   } = $props();
 
@@ -137,6 +139,12 @@
         bind:value={gameBrief}
         placeholder={t('editor.briefGamePlaceholder')}
       ></textarea>
+      {#if defaultGameBrief.trim()}
+        <div class="builtin-box">
+          <div class="muted small" style="margin-bottom:4px">{t('editor.briefDefaultLabel')}</div>
+          <div class="builtin-txt">{defaultGameBrief}</div>
+        </div>
+      {/if}
     </div>
 
     <div class="sec" style="margin-top:10px">
@@ -166,6 +174,8 @@
   .brief-dlg { width: min(680px, 92vw); max-height: 88vh; overflow: auto; display: flex; flex-direction: column; }
   .sec { padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
   .brief-ta { width: 100%; min-height: 92px; resize: vertical; font-size: 13px; line-height: 1.5; }
+  .builtin-box { margin-top: 6px; padding: 6px 8px; border-radius: 6px; border: 1px dashed var(--border); background: var(--panel); }
+  .builtin-txt { font-size: 12px; line-height: 1.45; color: var(--muted); white-space: pre-wrap; }
   .link { background: none; border: 0; padding: 0; color: var(--muted); cursor: pointer; font-size: 12px; text-decoration: underline; }
   .link:hover { color: var(--accent); }
 </style>

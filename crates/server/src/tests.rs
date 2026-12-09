@@ -1272,3 +1272,121 @@ async fn v1_tm_import_idempotent_priority_and_fuzzy_fewshot_recall() {
     assert_eq!(cats_row["target"], "凯特币");
     assert_eq!(cats_row["forbidden"], json!(["猫", "猫咪", "小猫"]));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn qa_rescan_tm_purge_brief_default_and_retranslate_doubt() {
+    let t = start().await;
+
+    // 1) Seed a Kenshi term with forbidden translations ("cats" -> "凯特币", forbidden: ["猫咪", "猫"]).
+    let (code, _) = t
+        .send(
+            reqwest::Method::POST,
+            "/api/v1/terms/import",
+            json!({
+                "game": "kenshi",
+                "targetLang": "zh-Hans",
+                "terms": [
+                    { "source": "cats", "target": "凯特币", "forbidden": ["猫咪", "猫"] }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(code, 200);
+
+    // 2) Seed a poisoned TM entry and a clean TM entry via /api/v1/tm/import.
+    let (code, _) = t
+        .send(
+            reqwest::Method::POST,
+            "/api/v1/tm/import",
+            json!({
+                "game": "kenshi",
+                "targetLang": "zh-Hans",
+                "entries": [
+                    {
+                        "source": "2000 'cats per day.",
+                        "target": "每天 2000 猫咪。",
+                        "quality": "reviewed"
+                    },
+                    {
+                        "source": "Safe sword.",
+                        "target": "安全之剑。",
+                        "quality": "reviewed"
+                    }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(code, 200);
+
+    // 3) Create a Kenshi mod via /api/v1/units/translate with one poisoned unit & one clean unit.
+    let (code, tr) = t
+        .send(
+            reqwest::Method::POST,
+            "/api/v1/units/translate",
+            json!({
+                "game": "kenshi",
+                "modKey": "merc_poison",
+                "modName": "Merc Poison Demo",
+                "targetLang": "zh-Hans",
+                "units": [
+                    {
+                        "key": "D:1:bad",
+                        "source": "2000 'cats per day.",
+                        "existingTarget": "每天 2000 猫咪。"
+                    },
+                    {
+                        "key": "D:2:ok",
+                        "source": "Safe sword.",
+                        "existingTarget": "安全之剑。"
+                    }
+                ],
+                "options": { "useMt": false }
+            }),
+        )
+        .await;
+    assert_eq!(code, 200, "{tr}");
+    let mod_id = tr["modId"].as_i64().unwrap();
+
+    // 4) Verify GET /api/mods/{id}/brief returns default_game_brief from profiles/kenshi.toml.
+    let (code, br) = t.get(&format!("/api/mods/{mod_id}/brief")).await;
+    assert_eq!(code, 200, "{br}");
+    assert!(
+        br["default_game_brief"]
+            .as_str()
+            .is_some_and(|s| s.contains("Kenshi") && s.contains("currency")),
+        "{br}"
+    );
+    assert_eq!(br["game_brief"], "");
+
+    // 5) Run POST /api/qa/rescan for game=kenshi with purge_tm=true.
+    let (code, scan) = t
+        .send(
+            reqwest::Method::POST,
+            "/api/qa/rescan",
+            json!({
+                "game_id": "kenshi",
+                "purge_tm": true
+            }),
+        )
+        .await;
+    assert_eq!(code, 200, "{scan}");
+    assert_eq!(scan["scannedMods"], 1, "{scan}");
+    assert_eq!(scan["scannedUnits"], 2, "{scan}");
+    assert_eq!(scan["flaggedUnits"], 1, "{scan}");
+    assert_eq!(scan["tmPurged"], 1, "{scan}");
+    assert_eq!(scan["byMod"][0]["modId"], mod_id);
+    assert_eq!(scan["byMod"][0]["flagged"], 1);
+
+    // 6) Verify POST /api/games/kenshi/retranslate-doubt queues 1 mod with 1 doubtful unit.
+    let (code, q) = t
+        .send(
+            reqwest::Method::POST,
+            "/api/games/kenshi/retranslate-doubt",
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200, "{q}");
+    assert_eq!(q["queuedMods"], 1, "{q}");
+    assert_eq!(q["doubtUnits"], 1, "{q}");
+    assert_eq!(q["jobIds"].as_array().unwrap().len(), 1);
+}

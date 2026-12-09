@@ -1648,7 +1648,7 @@ fn has_cyrillic(s: &str) -> bool {
 
 /// Zero-cost post-translation QA check inspired by GalTransl `problemAnalyze`.
 /// Returns `Some(reason)` when the output should be retried with feedback.
-fn qa_check_translation(
+pub(crate) fn qa_check_translation(
     source_masked: &str,
     target_masked: &str,
     target_lang: &str,
