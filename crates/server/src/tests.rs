@@ -1128,3 +1128,147 @@ async fn import_and_export_mod_zip_roundtrip() {
     }
     assert!(found_translation, "exported zip should contain translated XML");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v1_tm_import_idempotent_priority_and_fuzzy_fewshot_recall() {
+    let t = start().await;
+
+    // 1) Import vanilla + upstream reference TM entries ordered high-priority first.
+    let payload = json!({
+        "game": "kenshi",
+        "targetLang": "zh-Hans",
+        "sourceKey": "kenshi:vanilla:zh-Hans",
+        "contentHash": "sha256:abc123",
+        "entries": [
+            {
+                "source": "2000 'cats per day. 1 day minimum charge. No refunds.",
+                "target": "每天 2000 开币。最少雇佣 1 天。概不退款。",
+                "modName": "gamedata.base",
+                "quality": "final"
+            },
+            {
+                // Duplicate normalized source later in same batch -> lower priority, must be skipped.
+                "source": "2000 'cats per day. 1 day minimum charge. No refunds.",
+                "target": "每天 2000 猫咪。",
+                "modName": "lower_priority_mod",
+                "quality": "reviewed"
+            },
+            {
+                "source": "1000 'cats per day. 1 day minimum charge. No refunds.",
+                "target": "每天 1000 开币。最少雇佣 1 天。概不退款。",
+                "modName": "gamedata.base"
+            }
+        ]
+    });
+    let (code, res) = t
+        .send(reqwest::Method::POST, "/api/v1/tm/import", payload.clone())
+        .await;
+    assert_eq!(code, 200, "{res}");
+    assert_eq!(res["skippedSource"], false, "{res}");
+    assert_eq!(res["inserted"], 2, "{res}");
+    assert_eq!(res["skipped"], 1, "{res}");
+
+    // 2) Repeat with same sourceKey + contentHash -> idempotently skipped.
+    let (code, res2) = t
+        .send(reqwest::Method::POST, "/api/v1/tm/import", payload)
+        .await;
+    assert_eq!(code, 200, "{res2}");
+    assert_eq!(res2["skippedSource"], true, "{res2}");
+    assert_eq!(res2["inserted"], 0, "{res2}");
+
+    // 3) Verify exact TM hit via v1/units/translate and presence of reviewUrl + qaSummary.
+    let (code, tr) = t
+        .send(
+            reqwest::Method::POST,
+            "/api/v1/units/translate",
+            json!({
+                "game": "kenshi",
+                "modKey": "merc_ext",
+                "modName": "Mercenary Expansion",
+                "targetLang": "zh-Hans",
+                "units": [
+                    {
+                        "key": "D:1:exact",
+                        "source": "2000 'cats per day. 1 day minimum charge. No refunds.",
+                        "fieldType": "dialogue.text"
+                    },
+                    {
+                        "key": "D:2:paraphrase",
+                        "source": "2000 'cats per day. 60 days has a long term bonus markdown, you get 14 days free protection, 30 days is also marked down, you get 7 free days for that, 1 day minimum charge. No refunds.",
+                        "fieldType": "dialogue.text"
+                    }
+                ],
+                "options": { "useMt": false }
+            }),
+        )
+        .await;
+    assert_eq!(code, 200, "{tr}");
+    assert_eq!(tr["stats"]["fromTm"], 1, "{tr}");
+    assert_eq!(
+        tr["units"][0]["target"],
+        "每天 2000 开币。最少雇佣 1 天。概不退款。"
+    );
+    assert_eq!(tr["units"][0]["doubt"], false);
+    assert_eq!(tr["qaSummary"]["doubtCount"], 0, "{tr}");
+    assert!(
+        tr["reviewUrl"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("/#/mod/") && u.ends_with("?f=doubt")),
+        "{tr}"
+    );
+
+    // 4) Verify fuzzy TM recall matches the vanilla mercenary line and quality was clamped from "final" -> "reviewed".
+    let (_, tm_hits) = t
+        .get("/api/tm/search?q=2000%20%27cats%20per%20day.%201%20day%20minimum%20charge.%20No%20refunds.&source_lang=en&target_lang=zh-Hans&game_id=kenshi")
+        .await;
+    let items = tm_hits["items"].as_array().expect("items array");
+    assert!(!items.is_empty(), "{tm_hits}");
+    assert_eq!(items[0]["quality"], "reviewed", "{tm_hits}");
+
+    // 5) Verify POST /api/v1/terms/import persists forbidden on insert and backfills when empty.
+    let (code, r1) = t
+        .send(
+            reqwest::Method::POST,
+            "/api/v1/terms/import",
+            json!({
+                "game": "kenshi",
+                "targetLang": "zh-Hans",
+                "terms": [
+                    { "source": "cats", "target": "凯特币" },
+                    { "source": "Skeletons", "target": "骨人", "forbidden": ["骷髅"] }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(code, 200, "{r1}");
+    assert_eq!(r1["inserted"], 2, "{r1}");
+
+    // Re-import `cats` with forbidden list -> must backfill forbidden without overwriting target.
+    let (code, r2) = t
+        .send(
+            reqwest::Method::POST,
+            "/api/v1/terms/import",
+            json!({
+                "game": "kenshi",
+                "targetLang": "zh-Hans",
+                "terms": [
+                    { "source": "cats", "target": "开币", "forbidden": ["猫", "猫咪", "小猫"] }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(code, 200, "{r2}");
+    assert_eq!(r2["skipped"], 1, "{r2}");
+
+    let (_, terms_list) = t
+        .get("/api/terms?scope=game:kenshi&source_lang=en&target_lang=zh-Hans")
+        .await;
+    let cats_row = terms_list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["source"] == "cats")
+        .expect("cats term should exist");
+    assert_eq!(cats_row["target"], "凯特币");
+    assert_eq!(cats_row["forbidden"], json!(["猫", "猫咪", "小猫"]));
+}

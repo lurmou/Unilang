@@ -844,7 +844,9 @@ pub fn translate(
     let m = store
         .get_mod(mod_id)?
         .with_context(|| format!("没有 id 为 {mod_id} 的 mod"))?;
-    let game_brief = store.game_brief(&m.game_id)?;
+    let game_brief = store
+        .game_brief(&m.game_id)?
+        .or_else(|| profile.llm_brief.clone());
     let mod_brief = store.mod_brief(mod_id)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -173,11 +173,12 @@ pub(crate) async fn unit_prompt(
 
         let ctx = unilang_mt::llm::Context {
             game: Some(uctx.game_id),
-            game_brief: uctx.game_brief,
+            game_brief: uctx.game_brief.or_else(|| profile.llm_brief.clone()),
             mod_name: Some(uctx.mod_name),
             mod_brief: uctx.mod_brief,
             terms: uctx.terms,
             examples: uctx.examples,
+            ..Default::default()
         };
         let related_count = uctx.related_snippets.len();
         let item = unilang_mt::llm::Item {
@@ -302,6 +303,7 @@ pub(crate) async fn unit_assist(
             mod_brief: uctx.mod_brief,
             terms: uctx.terms,
             examples: Vec::new(),
+            ..Default::default()
         };
         Ok((picked, uctx.view.source, sl, tl, ctx, uctx.related_snippets))
     })

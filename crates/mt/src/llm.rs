@@ -595,6 +595,8 @@ pub struct Context {
     pub mod_brief: Option<String>,
     /// 本批命中的术语（原文 → 译文）。
     pub terms: Vec<(String, String)>,
+    /// 本批命中术语的禁用译法（原文 → 禁止使用的译文列表）。
+    pub forbidden_terms: Vec<(String, Vec<String>)>,
     /// 相似的已有译文（原文 → 译文）。
     pub examples: Vec<(String, String)>,
 }
@@ -834,7 +836,7 @@ impl OpenAiCompat {
             "You are an expert game localization translator. Translate game mod strings from {} to {}.\n\
              Rules:\n\
              1. Keep code placeholders like ⟦0⟧ verbatim with the exact same count; reorder only to fit target grammar.\n\
-             2. If user JSON includes `terms`, strictly follow those glossary translations; if `examples` are given, match their style.\n\
+             2. If user JSON includes `terms`, strictly follow those glossary translations and NEVER use any translation listed in `forbidden_terms`; if `examples` are given, match their style.\n\
              3. If `candidates` are provided, refine them for accuracy and naturalness; otherwise translate directly.\n\
              4. If `problem` is provided, fix that issue from the previous attempt.\n\
              5. Keep UI labels concise; use noun phrases without trailing periods for item/skill/faction names; preserve line breaks and leading/trailing spaces.\n\
@@ -866,6 +868,9 @@ impl OpenAiCompat {
         }
         if !ctx.terms.is_empty() {
             obj.insert("terms".into(), json!(ctx.terms));
+        }
+        if !ctx.forbidden_terms.is_empty() {
+            obj.insert("forbidden_terms".into(), json!(ctx.forbidden_terms));
         }
         if !ctx.examples.is_empty() {
             obj.insert("examples".into(), json!(ctx.examples));

@@ -32,8 +32,9 @@ use unilang_mt::{
     Batch, Built, Engine, EngineError, EnginesConfig, MaskStyle, Masker, translate_with_retry,
 };
 use unilang_ops::terms::{self, Langs};
+use unilang_ops::tm as ops_tm;
 use unilang_store::{Store, TmNew};
-use unilang_termbase::{Matcher, Term, eligible_for_glossary_exact};
+use unilang_termbase::{Matcher, Term, Violation, eligible_for_glossary_exact};
 use unilang_tm::{norm_hash, normalize};
 
 use crate::api::{ApiError, R, S};
@@ -1075,16 +1076,33 @@ pub(crate) async fn v1_units_translate(
         let masker = Masker::with_extra(base_patterns, &extra_patterns);
 
         // Phase 1: briefly lock the single-writer DB connection to upsert units,
-        // load cached approved glossary matcher (`global -> game -> mod`), and resolve
-        // existing translations / exact TM / exact glossary hits, then release the lock
-        // BEFORE making any external HTTP engine requests (prevents SQLITE_BUSY).
-        let (mod_id, mut out_units, pending, from_store, from_tm, from_glossary, matcher) = {
+        // load cached approved glossary matcher (`global -> game -> mod`), resolve
+        // existing translations / exact TM / exact glossary hits, and recall fuzzy TM
+        // few-shot examples for pending units, then release the lock BEFORE making any
+        // external HTTP engine requests (prevents SQLITE_BUSY).
+        let (
+            mod_id,
+            game_brief,
+            mut out_units,
+            pending,
+            pending_examples,
+            from_store,
+            from_tm,
+            from_glossary,
+            mut doubt_count,
+            matcher,
+        ) = {
             let store = st_bg.db.lock().map_err(|_| {
                 ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into())
             })?;
             store
                 .upsert_game(&game_id, &game_name)
                 .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let game_brief = store
+                .game_brief(&game_id)
+                .ok()
+                .flatten()
+                .or_else(|| st_bg.reg.get(&game_id).ok().and_then(|p| p.llm_brief.clone()));
             let vroot = format!("external://{}/{}", game_id, req.mod_key);
             let mod_id = store
                 .upsert_mod(&game_id, &mod_name, &vroot)
@@ -1119,9 +1137,11 @@ pub(crate) async fn v1_units_translate(
 
             let mut out_units: Vec<Value> = Vec::with_capacity(req.units.len());
             let mut pending: Vec<(usize, i64, StreamUnitIn)> = Vec::new();
+            let mut pending_examples: HashMap<usize, Vec<(String, String)>> = HashMap::new();
             let mut from_store = 0usize;
             let mut from_tm = 0usize;
             let mut from_glossary = 0usize;
+            let mut doubt_count = 0usize;
 
             for u in req.units {
                 let shash = norm_hash(&u.source);
@@ -1148,11 +1168,15 @@ pub(crate) async fn v1_units_translate(
                     && let Some(txt) = tr.text.filter(|t| !t.trim().is_empty())
                 {
                     from_store += 1;
+                    if tr.status.doubt {
+                        doubt_count += 1;
+                    }
                     out_units.push(json!({
                         "key": u.key,
                         "target": txt,
                         "origin": tr.origin.unwrap_or_else(|| "store".into()),
                         "state": tr.status.state.as_str(),
+                        "doubt": tr.status.doubt,
                     }));
                     continue;
                 }
@@ -1180,6 +1204,7 @@ pub(crate) async fn v1_units_translate(
                         "target": ext_tgt,
                         "origin": "import",
                         "state": "translated",
+                        "doubt": false,
                     }));
                     continue;
                 }
@@ -1204,6 +1229,7 @@ pub(crate) async fn v1_units_translate(
                         "target": hit.target,
                         "origin": "tm",
                         "state": "translated",
+                        "doubt": false,
                     }));
                     continue;
                 }
@@ -1230,6 +1256,7 @@ pub(crate) async fn v1_units_translate(
                         "target": term.target,
                         "origin": "glossary",
                         "state": "translated",
+                        "doubt": false,
                     }));
                     continue;
                 }
@@ -1239,30 +1266,52 @@ pub(crate) async fn v1_units_translate(
                     "target": Value::Null,
                     "origin": Value::Null,
                     "state": "untranslated",
+                    "doubt": false,
                 }));
+                if req.options.use_mt
+                    && let Ok(matches) = ops_tm::lookup(
+                        &store,
+                        ops_tm::Query {
+                            source: &u.source,
+                            source_lang: "en",
+                            target_lang: &target_lang,
+                            game_id: &game_id,
+                            key: Some(&u.key),
+                        },
+                        65,
+                        2,
+                    )
+                    && !matches.is_empty()
+                {
+                    pending_examples.insert(
+                        idx,
+                        matches
+                            .into_iter()
+                            .map(|m| (m.hit.source, m.hit.target))
+                            .collect(),
+                    );
+                }
                 pending.push((idx, uid, u));
             }
 
             (
                 mod_id,
+                game_brief,
                 out_units,
                 pending,
+                pending_examples,
                 from_store,
                 from_tm,
                 from_glossary,
+                doubt_count,
                 matcher,
             )
         };
 
-        let approved_terms: Vec<(String, String)> = matcher
-            .terms()
-            .iter()
-            .map(|t| (t.source.clone(), t.target.clone()))
-            .collect();
-
         let mut from_mt = 0usize;
         let mut untranslated = 0usize;
         let mut qa_retried = 0usize;
+        let mut qa_warnings: Vec<Value> = Vec::new();
         let mut to_persist: Vec<(usize, i64, String, String, String, bool)> = Vec::new();
         let mut saw_rate_limit = false;
 
@@ -1286,7 +1335,7 @@ pub(crate) async fn v1_units_translate(
 
                 let mut engine_idx = 0usize;
                 for chunk in pending.chunks(chunk_cap) {
-                    let mut chunk_results: HashMap<usize, String> = HashMap::new();
+                    let mut chunk_results: HashMap<usize, (String, Vec<String>)> = HashMap::new();
                     while engine_idx < engines.len() {
                         match &engines[engine_idx] {
                             Built::Llm(llm) => {
@@ -1297,29 +1346,31 @@ pub(crate) async fn v1_units_translate(
                                     .collect();
                                 let src_refs: Vec<&str> =
                                     chunk.iter().map(|(_, _, u)| u.source.as_str()).collect();
-                                let batch_terms =
-                                    filter_batch_terms(&approved_terms, &src_refs, 24);
+                                let (batch_terms, batch_forbidden) =
+                                    collect_batch_terms(&matcher, &src_refs, 24);
+                                let batch_examples =
+                                    collect_chunk_examples(chunk, &pending_examples, 6);
                                 let ctx = LlmContext {
                                     game: Some(game_name.clone()),
+                                    game_brief: game_brief.clone(),
                                     mod_name: Some(mod_name.clone()),
                                     terms: batch_terms,
+                                    forbidden_terms: batch_forbidden,
+                                    examples: batch_examples,
                                     ..LlmContext::default()
                                 };
                                 match rt.block_on(refine_chunk_with_qa_and_salvage(
                                     llm,
                                     chunk,
                                     &masked,
+                                    style,
+                                    &matcher,
                                     &target_lang,
                                     &ctx,
                                 )) {
                                     Ok((accepted, retried)) => {
                                         qa_retried += retried;
-                                        for (local_i, zh_masked) in accepted {
-                                            let unmasked =
-                                                Masker::unmask(&zh_masked, &masked[local_i], style)
-                                                    .unwrap_or(zh_masked);
-                                            chunk_results.insert(local_i, unmasked);
-                                        }
+                                        chunk_results = accepted;
                                         break;
                                     }
                                     Err(EngineError::RateLimited { .. }) => {
@@ -1347,7 +1398,12 @@ pub(crate) async fn v1_units_translate(
                                         {
                                             let unmasked =
                                                 Masker::unmask(&zh, m, style).unwrap_or(zh);
-                                            chunk_results.insert(local_i, unmasked);
+                                            let warnings = qa_check_termbase(
+                                                &matcher,
+                                                &chunk[local_i].2.source,
+                                                &unmasked,
+                                            );
+                                            chunk_results.insert(local_i, (unmasked, warnings));
                                         }
                                         break;
                                     }
@@ -1367,8 +1423,18 @@ pub(crate) async fn v1_units_translate(
                         ));
                     }
                     for (local_i, (idx, uid, u)) in chunk.iter().enumerate() {
-                        if let Some(zh) = chunk_results.remove(&local_i) {
-                            to_persist.push((*idx, *uid, u.key.clone(), u.source.clone(), zh, false));
+                        if let Some((zh, warnings)) = chunk_results.remove(&local_i) {
+                            let doubt = !warnings.is_empty();
+                            if doubt {
+                                doubt_count += 1;
+                                if qa_warnings.len() < 50 {
+                                    qa_warnings.push(json!({
+                                        "key": u.key,
+                                        "issues": warnings,
+                                    }));
+                                }
+                            }
+                            to_persist.push((*idx, *uid, u.key.clone(), u.source.clone(), zh, doubt));
                         } else {
                             untranslated += 1;
                         }
@@ -1411,11 +1477,21 @@ pub(crate) async fn v1_units_translate(
                         let unmasked =
                             Masker::unmask(&zh_masked, &masked, MaskStyle::Brackets)
                                 .unwrap_or(zh_masked);
-                        let doubt = if !cjk_target {
-                            !unilang_termbase::check(&matcher, &u.source, &unmasked).is_empty()
+                        let warnings = if !cjk_target {
+                            qa_check_termbase(&matcher, &u.source, &unmasked)
                         } else {
-                            false
+                            Vec::new()
                         };
+                        let doubt = !warnings.is_empty();
+                        if doubt {
+                            doubt_count += 1;
+                            if qa_warnings.len() < 50 {
+                                qa_warnings.push(json!({
+                                    "key": u.key,
+                                    "issues": warnings,
+                                }));
+                            }
+                        }
                         to_persist.push((
                             *idx,
                             *uid,
@@ -1471,6 +1547,7 @@ pub(crate) async fn v1_units_translate(
                     "target": zh,
                     "origin": "mt",
                     "state": "translated",
+                    "doubt": doubt,
                 });
                 from_mt += 1;
             }
@@ -1483,7 +1560,12 @@ pub(crate) async fn v1_units_translate(
             "modKey": req.mod_key,
             "modName": mod_name,
             "targetLang": target_lang,
+            "reviewUrl": format!("/#/mod/{mod_id}?f=doubt"),
             "units": out_units,
+            "qaSummary": {
+                "doubtCount": doubt_count,
+                "warnings": qa_warnings,
+            },
             "stats": {
                 "total": out_units.len(),
                 "fromStore": from_store,
@@ -1621,42 +1703,95 @@ fn qa_check_translation(
     None
 }
 
-fn filter_batch_terms(
-    all_terms: &[(String, String)],
-    texts: &[&str],
-    max_terms: usize,
+type BatchTerms = (Vec<(String, String)>, Vec<(String, Vec<String>)>);
+
+/// Use `unilang_termbase::Matcher::relevant()` (Aho-Corasick + word boundaries) to collect
+/// batch-relevant approved terms and their forbidden translations for LLM injection.
+fn collect_batch_terms(matcher: &Matcher, texts: &[&str], max_terms: usize) -> BatchTerms {
+    if matcher.is_empty() || texts.is_empty() || max_terms == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut terms = Vec::new();
+    let mut forbidden = Vec::new();
+    let mut seen = HashSet::new();
+    for text in texts {
+        for t in matcher.relevant(text) {
+            let key = t.source.to_ascii_lowercase();
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            terms.push((t.source.clone(), t.target.clone()));
+            if !t.forbidden.is_empty() {
+                forbidden.push((t.source.clone(), t.forbidden.clone()));
+            }
+            if terms.len() >= max_terms {
+                return (terms, forbidden);
+            }
+        }
+    }
+    (terms, forbidden)
+}
+
+/// Merge deduplicated fuzzy TM few-shot examples for an LLM chunk (up to `max_examples`).
+fn collect_chunk_examples(
+    chunk: &[(usize, i64, StreamUnitIn)],
+    pending_examples: &HashMap<usize, Vec<(String, String)>>,
+    max_examples: usize,
 ) -> Vec<(String, String)> {
-    if all_terms.is_empty() || texts.is_empty() || max_terms == 0 {
+    if pending_examples.is_empty() || max_examples == 0 {
         return Vec::new();
     }
-    let lowered: Vec<String> = texts.iter().map(|t| t.to_ascii_lowercase()).collect();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for (src, tgt) in all_terms {
-        let key = src.to_ascii_lowercase();
-        if key.is_empty() || !seen.insert(key.clone()) {
-            continue;
-        }
-        if lowered.iter().any(|t| t.contains(&key)) {
-            out.push((src.clone(), tgt.clone()));
-            if out.len() >= max_terms {
-                break;
+    for (idx, _, _) in chunk {
+        if let Some(ex_list) = pending_examples.get(idx) {
+            for (src, tgt) in ex_list {
+                let key = normalize(src);
+                if seen.insert(key) {
+                    out.push((src.clone(), tgt.clone()));
+                    if out.len() >= max_examples {
+                        return out;
+                    }
+                }
             }
         }
     }
     out
 }
 
+/// Check unmasked translation against approved glossary terms (`TermForbidden` / `TermMissing`).
+fn qa_check_termbase(matcher: &Matcher, source: &str, target_unmasked: &str) -> Vec<String> {
+    if matcher.is_empty() {
+        return Vec::new();
+    }
+    unilang_termbase::check(matcher, source, target_unmasked)
+        .into_iter()
+        .map(|v| match v {
+            Violation::Forbidden {
+                source,
+                used,
+                expected,
+            } => format!("TermForbidden: '{source}' must use '{expected}', never '{used}'"),
+            Violation::Missing { source, expected } => {
+                format!("TermMissing: '{source}' must be translated as '{expected}'")
+            }
+        })
+        .collect()
+}
+
 /// Refine a chunk with `OpenAiCompat`, salvaging complete entries from partial
 /// or truncated JSON and running a targeted small-batch retry for missing or
-/// QA-flagged items with explicit `problem` feedback.
+/// QA/termbase-flagged items with explicit `problem` feedback.
+/// Returns `(local_idx -> (unmasked_text, remaining_qa_warnings), retried_count)`.
 async fn refine_chunk_with_qa_and_salvage(
     llm: &OpenAiCompat,
     chunk: &[(usize, i64, StreamUnitIn)],
     masked: &[unilang_mt::Masked],
+    style: MaskStyle,
+    matcher: &Matcher,
     target_lang: &str,
     ctx: &LlmContext,
-) -> Result<(HashMap<usize, String>, usize), EngineError> {
+) -> Result<(HashMap<usize, (String, Vec<String>)>, usize), EngineError> {
     let items: Vec<LlmItem> = chunk
         .iter()
         .enumerate()
@@ -1681,28 +1816,35 @@ async fn refine_chunk_with_qa_and_salvage(
         .refine_with_usage(&items, "en", target_lang, ctx)
         .await?;
 
-    let mut accepted: HashMap<usize, String> = HashMap::new();
+    let mut accepted_masked: HashMap<usize, String> = HashMap::new();
     let mut safe_fallback: HashMap<usize, String> = HashMap::new();
     let mut retry_queue: Vec<(usize, LlmItem)> = Vec::new();
 
     for (i, item) in items.iter().enumerate() {
         let id_str = i.to_string();
         if let Some(zh) = first_map.get(&id_str) {
-            if let Some(problem) = qa_check_translation(&masked[i].text, zh, target_lang) {
+            let mut problems = Vec::new();
+            if let Some(p) = qa_check_translation(&masked[i].text, zh, target_lang) {
+                problems.push(p);
+            }
+            let unmasked_preview = Masker::unmask(zh, &masked[i], style).unwrap_or_else(|_| zh.clone());
+            problems.extend(qa_check_termbase(matcher, &chunk[i].2.source, &unmasked_preview));
+
+            if !problems.is_empty() {
                 if extract_mask_tokens(&masked[i].text) == extract_mask_tokens(zh)
                     && !zh.trim().is_empty()
                 {
                     safe_fallback.insert(i, zh.clone());
                 }
                 let mut retry_item = item.clone();
-                retry_item.problem = Some(problem);
+                retry_item.problem = Some(problems.join("; "));
                 retry_queue.push((i, retry_item));
             } else {
-                accepted.insert(i, zh.clone());
+                accepted_masked.insert(i, zh.clone());
             }
         } else {
             let mut retry_item = item.clone();
-            retry_item.problem = Some("上一轮响应中遗漏了该条，请补充翻译".into());
+            retry_item.problem = Some("Missing from previous response; please translate.".into());
             retry_queue.push((i, retry_item));
         }
     }
@@ -1721,13 +1863,13 @@ async fn refine_chunk_with_qa_and_salvage(
                             let ok_placeholders = extract_mask_tokens(&masked[*orig_i].text)
                                 == extract_mask_tokens(zh);
                             if !zh.trim().is_empty() && ok_placeholders {
-                                accepted.insert(*orig_i, zh.clone());
+                                accepted_masked.insert(*orig_i, zh.clone());
                             }
                         }
                     }
                 }
                 Err(EngineError::RateLimited { retry_after }) => {
-                    if accepted.is_empty() {
+                    if accepted_masked.is_empty() {
                         return Err(EngineError::RateLimited { retry_after });
                     }
                     break;
@@ -1737,8 +1879,19 @@ async fn refine_chunk_with_qa_and_salvage(
         }
         // Keep placeholder-safe fallback for any item whose retry still failed.
         for (orig_i, fb) in safe_fallback {
-            accepted.entry(orig_i).or_insert(fb);
+            accepted_masked.entry(orig_i).or_insert(fb);
         }
+    }
+
+    let mut accepted = HashMap::with_capacity(accepted_masked.len());
+    for (i, zh_masked) in accepted_masked {
+        let mut warnings = Vec::new();
+        if let Some(p) = qa_check_translation(&masked[i].text, &zh_masked, target_lang) {
+            warnings.push(p);
+        }
+        let unmasked = Masker::unmask(&zh_masked, &masked[i], style).unwrap_or(zh_masked);
+        warnings.extend(qa_check_termbase(matcher, &chunk[i].2.source, &unmasked));
+        accepted.insert(i, (unmasked, warnings));
     }
 
     Ok((accepted, retried_count))
@@ -1751,6 +1904,8 @@ pub struct TermsImportItem {
     pub target: String,
     #[serde(default)]
     pub note: Option<String>,
+    #[serde(default)]
+    pub forbidden: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1791,9 +1946,20 @@ pub(crate) async fn v1_terms_import(
             }
             let mut term = Term::new(src, tgt);
             term.note = item.note.filter(|n| !n.trim().is_empty());
+            term.forbidden = item
+                .forbidden
+                .into_iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
             match store.term_insert_if_absent(&scope, "en", &target_lang, &term) {
                 Ok(true) => inserted += 1,
-                Ok(false) => skipped += 1,
+                Ok(false) => {
+                    if !term.forbidden.is_empty() {
+                        let _ = store.term_backfill_forbidden(&scope, "en", &target_lang, &term);
+                    }
+                    skipped += 1;
+                }
                 Err(_) => skipped += 1,
             }
         }
@@ -1803,6 +1969,171 @@ pub(crate) async fn v1_terms_import(
             "scope": scope,
             "targetLang": target_lang,
             "inserted": inserted,
+            "skipped": skipped,
+            "total": total,
+        }))
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(result))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TmImportEntry {
+    pub source: String,
+    pub target: String,
+    #[serde(default)]
+    pub mod_name: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Quality level (`"translated"` or `"reviewed"`, default `"reviewed"`).
+    /// Clamped below `"final"` so human-finalized TM entries are never overwritten.
+    #[serde(default)]
+    pub quality: Option<String>,
+    #[serde(default)]
+    pub origin: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TmImportReq {
+    pub game: String,
+    #[serde(default = "default_target_lang")]
+    pub target_lang: String,
+    #[serde(default)]
+    pub source_lang: Option<String>,
+    /// Optional stable identifier for this import source (e.g. `kenshi:vanilla:zh-Hans`).
+    #[serde(default)]
+    pub source_key: Option<String>,
+    /// Optional content hash for idempotent skip when unchanged.
+    #[serde(default)]
+    pub content_hash: Option<String>,
+    /// Entries ordered highest-priority first; duplicate normalized sources within
+    /// the same batch keep the first entry.
+    #[serde(default)]
+    pub entries: Vec<TmImportEntry>,
+}
+
+/// `POST /api/v1/tm/import`: batch-import external reference translation memory
+/// (vanilla official localization or upstream community mods), isolated by
+/// `game` + `targetLang`, idempotently skipping unchanged sources by `sourceKey` + `contentHash`.
+pub(crate) async fn v1_tm_import(
+    State(st): S,
+    Json(req): Json<TmImportReq>,
+) -> R<Value> {
+    if req.game.trim().is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "缺少 game 参数".into()));
+    }
+    let st_bg = st.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let game_id = req.game.trim().to_ascii_lowercase();
+        let source_lang = req
+            .source_lang
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(unilang_core::lang::canonical)
+            .unwrap_or_else(|| "en".into());
+        let target_lang = unilang_core::lang::canonical(&req.target_lang);
+        let source_key = req
+            .source_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let content_hash = req
+            .content_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let store = st_bg.db.lock().map_err(|_| {
+            ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into())
+        })?;
+
+        if let (Some(sk), Some(ch)) = (source_key.as_deref(), content_hash.as_deref())
+            && store.tm_import_hash(sk).ok().flatten().as_deref() == Some(ch)
+        {
+            let total = store.tm_count().unwrap_or(0);
+            return Ok(json!({
+                "game": game_id,
+                "sourceLang": source_lang,
+                "targetLang": target_lang,
+                "sourceKey": sk,
+                "contentHash": ch,
+                "skippedSource": true,
+                "inserted": 0,
+                "updated": 0,
+                "skipped": req.entries.len(),
+                "total": total,
+            }));
+        }
+
+        let mut seen_norm = HashSet::new();
+        let mut inserted = 0usize;
+        let mut updated = 0usize;
+        let mut skipped = 0usize;
+
+        for item in req.entries {
+            let src = item.source.trim();
+            let tgt = item.target.trim();
+            if src.is_empty() || tgt.is_empty() {
+                skipped += 1;
+                continue;
+            }
+            let norm = normalize(src);
+            let hash = norm_hash(src);
+            if !seen_norm.insert(hash.clone()) {
+                // High-priority-first: skip lower-priority duplicate in the same batch.
+                skipped += 1;
+                continue;
+            }
+            // Clamp quality so external imports never overwrite human `"final"` entries.
+            let quality = match item.quality.as_deref().map(str::trim) {
+                Some("translated") => "translated",
+                _ => "reviewed",
+            };
+            let origin = item
+                .origin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("external-import");
+            match store.tm_upsert(&TmNew {
+                source_lang: &source_lang,
+                target_lang: &target_lang,
+                source: src,
+                norm: &norm,
+                norm_hash: &hash,
+                target: tgt,
+                game_id: &game_id,
+                mod_name: item.mod_name.as_deref(),
+                key: item.key.as_deref(),
+                quality,
+                origin,
+            }) {
+                Ok(true) => inserted += 1,
+                Ok(false) => updated += 1,
+                Err(_) => skipped += 1,
+            }
+        }
+
+        if let (Some(sk), Some(ch)) = (source_key.as_deref(), content_hash.as_deref()) {
+            let _ = store.set_tm_import_hash(sk, &game_id, &target_lang, ch, inserted + updated);
+        }
+
+        let total = store.tm_count().unwrap_or(0);
+        Ok(json!({
+            "game": game_id,
+            "sourceLang": source_lang,
+            "targetLang": target_lang,
+            "sourceKey": source_key,
+            "contentHash": content_hash,
+            "skippedSource": false,
+            "inserted": inserted,
+            "updated": updated,
             "skipped": skipped,
             "total": total,
         }))
@@ -1926,22 +2257,38 @@ mod tests {
     }
 
     #[test]
-    fn filter_batch_terms_matches_case_insensitively_and_caps_results() {
-        let terms = vec![
-            ("Holy Nation".into(), "圣国".into()),
-            ("Shek Kingdom".into(), "沙克王国".into()),
-            ("Catun".into(), "卡顿".into()),
+    fn collect_batch_terms_uses_matcher_relevant_including_apostrophe_and_forbidden() {
+        let mut cats = Term::new("cats", "开币");
+        cats.forbidden = vec!["猫咪".into(), "猫".into()];
+        let matcher = Matcher::new(vec![
+            Term::new("Holy Nation", "圣国"),
+            Term::new("Shek Kingdom", "沙克王国"),
+            Term::new("Catun", "卡顿"),
+            cats,
+        ]);
+        let texts = [
+            "A guard from the holy nation",
+            "2000 'cats per day forged in CATUN",
         ];
-        let texts = ["A guard from the holy nation", "forged in CATUN"];
-        let matched = filter_batch_terms(&terms, &texts, 24);
+        let (matched, forbidden) = collect_batch_terms(&matcher, &texts, 24);
         assert_eq!(
             matched,
             vec![
                 ("Holy Nation".into(), "圣国".into()),
-                ("Catun".into(), "卡顿".into())
+                ("cats".into(), "开币".into()),
+                ("Catun".into(), "卡顿".into()),
             ]
         );
-        assert_eq!(filter_batch_terms(&terms, &texts, 1).len(), 1);
+        assert_eq!(
+            forbidden,
+            vec![("cats".into(), vec!["猫咪".into(), "猫".into()])]
+        );
+        assert_eq!(collect_batch_terms(&matcher, &texts, 1).0.len(), 1);
+
+        let issues = qa_check_termbase(&matcher, "2000 'cats per day.", "每天 2000 猫咪。");
+        assert!(issues.iter().any(|s| s.starts_with("TermForbidden:")), "{issues:?}");
+        assert!(issues.iter().any(|s| s.starts_with("TermMissing:")), "{issues:?}");
+        assert!(qa_check_termbase(&matcher, "2000 'cats per day.", "每天 2000 开币。").is_empty());
     }
 
     #[test]

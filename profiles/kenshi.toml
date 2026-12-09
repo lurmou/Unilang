@@ -7,3 +7,6 @@ binary_adapter = "kenshi"
 [placeholders]
 # Kenshi 对话变量（/YOURNAME/、/FACTION/、/MYRACE/ 等）、转义换行与花括号占位符
 patterns = ['/[A-Z0-9_]+/', '\\[nrt]', '\{[^{}\r\n]+\}']
+
+[llm]
+brief = "Kenshi is a post-apocalyptic sword-punk squad RPG. 'Cats' / 'c.' is the in-game currency (never feline cats). 'Skeletons' are ancient sentient robots (not undead). 'Hivers' are insectoid hive-dwellers; 'Shek' are horned warriors; 'Beak Things' are giant hostile predators; 'Meitou' is the highest weapon grade. Keep dialogue gritty and terse."

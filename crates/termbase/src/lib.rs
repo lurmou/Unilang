@@ -426,4 +426,22 @@ mod tests {
         assert!(!eligible_for_glossary_exact("Wait!", None, false));
         assert!(!eligible_for_glossary_exact("/YOURNAME/", None, true));
     }
+
+    #[test]
+    fn find_matches_leading_apostrophe_and_possessive() {
+        let mut t = Term::new("cat", "开特");
+        t.forbidden = vec!["猫".into(), "猫咪".into()];
+        let mt = m(vec![t]);
+
+        let rel1 = mt.relevant("2000 'cats per day. No refunds.");
+        assert_eq!(rel1.len(), 1);
+        assert_eq!(rel1[0].target, "开特");
+
+        let rel2 = mt.relevant("That cat's worth 500 'cats.");
+        assert_eq!(rel2.len(), 1);
+        assert_eq!(rel2[0].target, "开特");
+
+        let v = check(&mt, "2000 'cats per day.", "每天 2000 猫咪。");
+        assert!(v.iter().any(|x| matches!(x, Violation::Forbidden { used, .. } if used == "猫咪")));
+    }
 }

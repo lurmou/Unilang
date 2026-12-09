@@ -893,6 +893,7 @@ fn run(
                     mod_brief: mod_brief.clone(),
                     terms: batch_terms,
                     examples: Vec::new(),
+                    ..Default::default()
                 };
                 let (flags, usage) =
                     rt.block_on(client.audit_batch(chunk, &src_lang, &tgt_lang, &ctx))?;

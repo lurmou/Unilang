@@ -203,6 +203,44 @@ impl Store {
             .query_row("SELECT COUNT(*) FROM tm_entry", [], |r| r.get(0))?)
     }
 
+    pub fn tm_import_hash(&self, source_key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT content_hash FROM tm_import_source WHERE source_key = ?1")?
+            .query_row(params![source_key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_tm_import_hash(
+        &self,
+        source_key: &str,
+        game_id: &str,
+        target_lang: &str,
+        content_hash: &str,
+        entry_count: usize,
+    ) -> Result<()> {
+        let t = now();
+        self.conn.prepare_cached(
+            "INSERT INTO tm_import_source(source_key, game_id, target_lang, content_hash, entry_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(source_key) DO UPDATE SET
+               game_id = excluded.game_id,
+               target_lang = excluded.target_lang,
+               content_hash = excluded.content_hash,
+               entry_count = excluded.entry_count,
+               updated_at = excluded.updated_at",
+        )?
+        .execute(params![
+            source_key,
+            game_id,
+            target_lang,
+            content_hash,
+            entry_count as i64,
+            t,
+        ])?;
+        Ok(())
+    }
+
     /// 能收进 TM 的译文：已翻译 / 已校对 / 定稿；`mod_id` 为 `None` 时取全部。
     pub fn harvestable(&self, mod_id: Option<i64>) -> Result<Vec<HarvestRow>> {
         let mut st = self.conn.prepare(
@@ -327,6 +365,27 @@ impl Store {
         }
         self.term_put(scope, source_lang, target_lang, t)?;
         Ok(true)
+    }
+
+    /// 若同词已存在且原 `forbidden` 为空，则补齐禁用译法（不覆盖用户已填内容或目标译文）。
+    pub fn term_backfill_forbidden(
+        &self,
+        scope: &str,
+        source_lang: &str,
+        target_lang: &str,
+        t: &Term,
+    ) -> Result<bool> {
+        if t.forbidden.is_empty() {
+            return Ok(false);
+        }
+        let forb = t.forbidden.join(&SEP.to_string());
+        let n = self.conn.execute(
+            "UPDATE term SET forbidden = ?1, updated_at = ?2
+             WHERE scope = ?3 AND source_lang = ?4 AND target_lang = ?5 AND source_key = ?6
+               AND TRIM(forbidden) = ''",
+            params![forb, now(), scope, source_lang, target_lang, source_key(t)],
+        )?;
+        Ok(n > 0)
     }
 
     /// 一个范围里有多少条术语（不分语言）。

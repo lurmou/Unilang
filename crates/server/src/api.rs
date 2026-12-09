@@ -408,6 +408,11 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
             post(crate::ecosystem::v1_terms_import)
                 .layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
+        .route(
+            "/api/v1/tm/import",
+            post(crate::ecosystem::v1_tm_import)
+                .layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route("/api/v1/jobs/{jobId}", get(crate::ecosystem::v1_job_get))
         .route(
             "/api/v1/jobs/{jobId}/events",
