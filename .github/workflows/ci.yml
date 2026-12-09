@@ -72,7 +72,7 @@ jobs:
         uses: raven-actions/actionlint@v2
 
       - name: Workflow security audit (zizmor)
-        uses: woodruffw/zizmor-action@v1
+        uses: zizmorcore/zizmor-action@v0
         with:
           inputs: .github/workflows
 
