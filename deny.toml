@@ -30,6 +30,7 @@ allow = [
   "CDLA-Permissive-2.0",
   "Unlicense",
   "0BSD",
+  "GPL-2.0-or-later",
 ]
 
 [bans]
