@@ -15,15 +15,15 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 dirs = "7.0.0"
 rpassword = "7.5.5"
 tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
-unilang-core = { version = "0.1.0", path = "../core" }
-unilang-formats = { version = "0.1.0", path = "../formats" }
-unilang-games = { version = "0.1.0", path = "../games" }
-unilang-mt = { version = "0.1.0", path = "../mt" }
-unilang-ops = { version = "0.1.0", path = "../ops" }
-unilang-profiles = { version = "0.1.0", path = "../profiles" }
-unilang-qa = { version = "0.1.0", path = "../qa" }
-unilang-server = { version = "0.1.0", path = "../server", default-features = false }
-unilang-store = { version = "0.1.0", path = "../store" }
-unilang-sync = { version = "0.1.0", path = "../sync" }
-unilang-termbase = { version = "0.1.0", path = "../termbase" }
-unilang-tm = { version = "0.1.0", path = "../tm" }
+unilang-core = { version = "0.2.0", path = "../core" }
+unilang-formats = { version = "0.2.0", path = "../formats" }
+unilang-games = { version = "0.2.0", path = "../games" }
+unilang-mt = { version = "0.2.0", path = "../mt" }
+unilang-ops = { version = "0.2.0", path = "../ops" }
+unilang-profiles = { version = "0.2.0", path = "../profiles" }
+unilang-qa = { version = "0.2.0", path = "../qa" }
+unilang-server = { version = "0.2.0", path = "../server", default-features = false }
+unilang-store = { version = "0.2.0", path = "../store" }
+unilang-sync = { version = "0.2.0", path = "../sync" }
+unilang-termbase = { version = "0.2.0", path = "../termbase" }
+unilang-tm = { version = "0.2.0", path = "../tm" }
