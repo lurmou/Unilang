@@ -27,16 +27,16 @@ tokio-stream = { version = "0.1.19", features = ["sync"] }
 toml = "1.2.3"
 tower-http = { version = "0.7.1", features = ["fs"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
-unilang-core = { version = "0.1.0", path = "../core" }
-unilang-games = { version = "0.1.0", path = "../games" }
-unilang-mt = { version = "0.1.0", path = "../mt" }
-unilang-ops = { version = "0.1.0", path = "../ops" }
-unilang-profiles = { version = "0.1.0", path = "../profiles" }
-unilang-qa = { version = "0.1.0", path = "../qa" }
-unilang-store = { version = "0.1.0", path = "../store" }
-unilang-sync = { version = "0.1.0", path = "../sync" }
-unilang-termbase = { version = "0.1.0", path = "../termbase" }
-unilang-tm = { version = "0.1.0", path = "../tm" }
+unilang-core = { version = "0.2.0", path = "../core" }
+unilang-games = { version = "0.2.0", path = "../games" }
+unilang-mt = { version = "0.2.0", path = "../mt" }
+unilang-ops = { version = "0.2.0", path = "../ops" }
+unilang-profiles = { version = "0.2.0", path = "../profiles" }
+unilang-qa = { version = "0.2.0", path = "../qa" }
+unilang-store = { version = "0.2.0", path = "../store" }
+unilang-sync = { version = "0.2.0", path = "../sync" }
+unilang-termbase = { version = "0.2.0", path = "../termbase" }
+unilang-tm = { version = "0.2.0", path = "../tm" }
 
 [dev-dependencies]
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }

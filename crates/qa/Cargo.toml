@@ -7,5 +7,5 @@ license.workspace = true
 
 [dependencies]
 regex = "1.13.2"
-unilang-formats = { version = "0.1.0", path = "../formats" }
-unilang-termbase = { version = "0.1.0", path = "../termbase" }
+unilang-formats = { version = "0.2.0", path = "../formats" }
+unilang-termbase = { version = "0.2.0", path = "../termbase" }
