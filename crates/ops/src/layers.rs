@@ -160,7 +160,9 @@ impl Linter {
             &tgt,
             &[],
             &self.placeholders,
-            self.matchers.get(&u.resource_id).map(std::sync::Arc::as_ref),
+            self.matchers
+                .get(&u.resource_id)
+                .map(std::sync::Arc::as_ref),
             QaOptions::default(),
         )
         .into_iter()
@@ -250,7 +252,8 @@ pub fn lint_summary(store: &Store, reg: &Registry, mod_id: i64) -> Result<Vec<(S
             ..Default::default()
         },
     )?;
-    let mut by_kind: std::collections::BTreeMap<String, Vec<i64>> = std::collections::BTreeMap::new();
+    let mut by_kind: std::collections::BTreeMap<String, Vec<i64>> =
+        std::collections::BTreeMap::new();
     for u in all.items {
         let findings = linter.check(&u);
         let mut seen = std::collections::HashSet::new();

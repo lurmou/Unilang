@@ -21,11 +21,10 @@ use unilang_store::{Store, UnitFilter, UnitView};
 use crate::api_ai::{
     concordance_search, detect_mod_folder, game_brief_fetch_steam, game_brief_put,
     game_retranslate_doubt, mod_brief_fetch_steam, mod_brief_get, mod_brief_put,
-    mod_terms_ai_extract, mod_terms_frequent, mod_translate_submit, qa_rescan, quick_translate, related_for_unit, unit_assist, unit_prompt,
+    mod_terms_ai_extract, mod_terms_frequent, mod_translate_submit, qa_rescan, quick_translate,
+    related_for_unit, unit_assist, unit_prompt,
 };
-use crate::cloud_sync::{
-    cloud_pull, cloud_push, sync_login, sync_logout, sync_now, sync_status,
-};
+use crate::cloud_sync::{cloud_pull, cloud_push, sync_login, sync_logout, sync_now, sync_status};
 use crate::jobs::JobKind;
 use crate::{AppState, Settings};
 
@@ -194,15 +193,16 @@ fn session_cookie_ok(headers: &HeaderMap, st: &AppState) -> bool {
     let Some(v) = cookie_value(headers, "unilang_session") else {
         return false;
     };
-    st.sessions
-        .lock()
-        .map(|s| s.is_valid(v))
-        .unwrap_or(false)
+    st.sessions.lock().map(|s| s.is_valid(v)).unwrap_or(false)
 }
 
 fn client_ip(headers: &HeaderMap) -> String {
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        && let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(first) = xff
+            .split(',')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         return first.to_owned();
     }
@@ -327,10 +327,19 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         )
         .route("/api/mods/{id}/export-zip", get(export_mod_zip))
         .route("/api/mods/{id}", get(mod_detail))
-        .route("/api/mods/{id}/brief", get(mod_brief_get).put(mod_brief_put))
-        .route("/api/mods/{id}/brief/fetch-steam", post(mod_brief_fetch_steam))
+        .route(
+            "/api/mods/{id}/brief",
+            get(mod_brief_get).put(mod_brief_put),
+        )
+        .route(
+            "/api/mods/{id}/brief/fetch-steam",
+            post(mod_brief_fetch_steam),
+        )
         .route("/api/games/{id}/brief", axum::routing::put(game_brief_put))
-        .route("/api/games/{id}/brief/fetch-steam", post(game_brief_fetch_steam))
+        .route(
+            "/api/games/{id}/brief/fetch-steam",
+            post(game_brief_fetch_steam),
+        )
         .route("/api/mods/{id}/units", get(units))
         .route("/api/units/{id}", get(unit_detail).put(unit_edit))
         .route("/api/units/{id}/review", post(unit_review))
@@ -355,10 +364,16 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/mods/{id}/replace/apply", post(mod_replace_apply))
         .route("/api/undo/{id}", post(undo_batch))
         .route("/api/mods/{id}/paratranz/import", post(paratranz_import))
-        .route("/api/mods/{id}/versions", get(versions_list).post(version_add))
+        .route(
+            "/api/mods/{id}/versions",
+            get(versions_list).post(version_add),
+        )
         .route("/api/mods/{id}/versions/preview", post(version_preview))
         .route("/api/mods/{id}/versions/activate", post(version_activate))
-        .route("/api/mods/{id}/versions/{vid}", axum::routing::put(version_rename).delete(version_delete))
+        .route(
+            "/api/mods/{id}/versions/{vid}",
+            axum::routing::put(version_rename).delete(version_delete),
+        )
         .route("/api/mods/{id}/versions/{vid}/reload", post(version_reload))
         .route("/api/mods/{id}/changelog", get(mod_changelog))
         .route("/api/terms", get(terms_list).post(terms_put))
@@ -366,7 +381,10 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/terms/export", get(terms_export))
         .route("/api/terms/{id}", axum::routing::delete(terms_delete))
         .route("/api/terms/{id}/approve", post(terms_approve))
-        .route("/api/mods/{id}/terms/ai-extract", post(mod_terms_ai_extract))
+        .route(
+            "/api/mods/{id}/terms/ai-extract",
+            post(mod_terms_ai_extract),
+        )
         .route("/api/mods/{id}/terms/frequent", get(mod_terms_frequent))
         .route("/api/tm/search", get(tm_search))
         .route("/api/jobs", get(jobs_list).post(jobs_submit))
@@ -377,7 +395,10 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/games/{id}/mods", get(game_mods))
         .route("/api/games/{id}/exclude", axum::routing::put(game_exclude))
         .route("/api/games/{id}/play/preview", get(play_preview))
-        .route("/api/games/{id}/retranslate-doubt", post(game_retranslate_doubt))
+        .route(
+            "/api/games/{id}/retranslate-doubt",
+            post(game_retranslate_doubt),
+        )
         .route("/api/qa/rescan", post(qa_rescan))
         .route("/api/mods/{id}/translate", post(mod_translate_submit))
         .route("/api/engines", get(engines))
@@ -386,9 +407,15 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/engines/ping", post(engines_ping))
         .route("/api/engines/order", post(engines_order))
         .route("/api/engines/test", post(engine_test))
-        .route("/api/engines/{id}", axum::routing::put(engine_put).delete(engine_delete))
+        .route(
+            "/api/engines/{id}",
+            axum::routing::put(engine_put).delete(engine_delete),
+        )
         .route("/api/advice", get(advice))
-        .route("/api/mods/{id}/translate/estimate", post(translate_estimate))
+        .route(
+            "/api/mods/{id}/translate/estimate",
+            post(translate_estimate),
+        )
         .route("/api/settings", get(settings_get).put(settings_put))
         .route("/api/system/diagnostics", get(system_diagnostics))
         .route("/api/system/backup", post(system_backup))
@@ -408,13 +435,11 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         )
         .route(
             "/api/v1/terms/import",
-            post(crate::ecosystem::v1_terms_import)
-                .layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+            post(crate::ecosystem::v1_terms_import).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route(
             "/api/v1/tm/import",
-            post(crate::ecosystem::v1_tm_import)
-                .layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+            post(crate::ecosystem::v1_tm_import).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route("/api/v1/jobs/{jobId}", get(crate::ecosystem::v1_job_get))
         .route(
@@ -647,10 +672,9 @@ async fn import_mod_zip(State(st): S, mut mp: Multipart) -> R<Value> {
                 if let Some(n) = field.file_name() {
                     file_name = n.to_owned();
                 }
-                let bytes = field
-                    .bytes()
-                    .await
-                    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("读取压缩包失败：{e}")))?;
+                let bytes = field.bytes().await.map_err(|e| {
+                    ApiError(StatusCode::BAD_REQUEST, format!("读取压缩包失败：{e}"))
+                })?;
                 zip_bytes = Some(bytes.to_vec());
             }
             "game" => {
@@ -673,9 +697,12 @@ async fn import_mod_zip(State(st): S, mut mp: Multipart) -> R<Value> {
         }
     }
 
-    let bytes = zip_bytes
-        .filter(|b| !b.is_empty())
-        .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "请先选择要上传的 .zip 压缩包".into()))?;
+    let bytes = zip_bytes.filter(|b| !b.is_empty()).ok_or_else(|| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            "请先选择要上传的 .zip 压缩包".into(),
+        )
+    })?;
     let data_dir = st.data_dir.clone();
     let reg = st.reg.clone();
     let stem = std::path::Path::new(&file_name)
@@ -699,14 +726,18 @@ async fn import_mod_zip(State(st): S, mut mp: Multipart) -> R<Value> {
         let dest = data_dir
             .join("uploads")
             .join(format!("{}_{}", crate::now(), safe_slug(&stem)));
-        std::fs::create_dir_all(&dest)
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("创建上传目录失败：{e}")))?;
+        std::fs::create_dir_all(&dest).map_err(|e| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("创建上传目录失败：{e}"),
+            )
+        })?;
 
         let mut total_written: u64 = 0;
         for i in 0..archive.len() {
-            let mut entry = archive
-                .by_index(i)
-                .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("读取压缩包条目失败：{e}")))?;
+            let mut entry = archive.by_index(i).map_err(|e| {
+                ApiError(StatusCode::BAD_REQUEST, format!("读取压缩包条目失败：{e}"))
+            })?;
             let Some(rel) = entry.enclosed_name() else {
                 continue;
             };
@@ -718,11 +749,16 @@ async fn import_mod_zip(State(st): S, mut mp: Multipart) -> R<Value> {
             if let Some(p) = out_path.parent() {
                 std::fs::create_dir_all(p).ok();
             }
-            let mut out = std::fs::File::create(&out_path)
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("解压写入失败：{e}")))?;
+            let mut out = std::fs::File::create(&out_path).map_err(|e| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("解压写入失败：{e}"),
+                )
+            })?;
             let mut limited = std::io::Read::take(&mut entry, MAX_UNCOMPRESSED - total_written + 1);
-            let n = std::io::copy(&mut limited, &mut out)
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("解压失败：{e}")))?;
+            let n = std::io::copy(&mut limited, &mut out).map_err(|e| {
+                ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("解压失败：{e}"))
+            })?;
             total_written += n;
             if total_written > MAX_UNCOMPRESSED {
                 let _ = std::fs::remove_dir_all(&dest);
@@ -1283,10 +1319,7 @@ struct GlobalReplaceApplyBody {
     items: Vec<GlobalReplaceItem>,
 }
 
-async fn global_replace_preview(
-    State(st): S,
-    Json(b): Json<GlobalReplacePreviewBody>,
-) -> R<Value> {
+async fn global_replace_preview(State(st): S, Json(b): Json<GlobalReplacePreviewBody>) -> R<Value> {
     let v = db_read(&st, move |s, _| {
         let spec = unilang_ops::bulk::ReplaceSpec {
             find: b.find,
@@ -1315,10 +1348,7 @@ async fn global_replace_preview(
     Ok(Json(v))
 }
 
-async fn global_replace_apply(
-    State(st): S,
-    Json(b): Json<GlobalReplaceApplyBody>,
-) -> R<Value> {
+async fn global_replace_apply(State(st): S, Json(b): Json<GlobalReplaceApplyBody>) -> R<Value> {
     let v = db(&st, move |s, app| {
         let spec = unilang_ops::bulk::ReplaceSpec {
             find: b.find,
@@ -1342,11 +1372,7 @@ struct NoteBody {
     note: String,
 }
 
-async fn unit_note_put(
-    State(st): S,
-    Path(id): Path<i64>,
-    Json(b): Json<NoteBody>,
-) -> R<Value> {
+async fn unit_note_put(State(st): S, Path(id): Path<i64>, Json(b): Json<NoteBody>) -> R<Value> {
     db(&st, move |s, _| {
         s.unit_view(id)?.ok_or_else(|| not_found("条目"))?;
         s.set_unit_note(id, &b.note)?;
@@ -1450,7 +1476,15 @@ async fn units(State(st): S, Path(id): Path<i64>, Query(q): Query<UnitsQuery>) -
         let page = unilang_ops::layers::browse(s, &app.reg, id, &rf)?;
         // 多出的版本列：每个版本读一次全部译文。
         let mut cols: Vec<(String, std::collections::HashMap<i64, String>)> = Vec::new();
-        for c in q.cols.as_deref().unwrap_or("").split(',').map(str::trim).filter(|c| !c.is_empty()).take(8) {
+        for c in q
+            .cols
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .take(8)
+        {
             if let Some(r) = parse_ref(Some(c))? {
                 cols.push((r.as_string(), unilang_ops::versions::texts(s, id, &r)?));
             }
@@ -1464,7 +1498,11 @@ async fn units(State(st): S, Path(id): Path<i64>, Query(q): Query<UnitsQuery>) -
                 d.diff = i.diff.map(|x| x.as_str());
                 d.lint = i.lint.len();
                 if !cols.is_empty() {
-                    d.extra = Some(cols.iter().map(|(k, m)| (k.clone(), m.get(&uid).cloned())).collect());
+                    d.extra = Some(
+                        cols.iter()
+                            .map(|(k, m)| (k.clone(), m.get(&uid).cloned()))
+                            .collect(),
+                    );
                 }
                 d
             })
@@ -1695,7 +1733,11 @@ async fn mod_compare(State(st): S, Path(id): Path<i64>, Query(q): Query<StrictQu
 
 // ───────────────────────────── 多版本 ─────────────────────────────
 
-async fn versions_list(State(st): S, Path(id): Path<i64>, Query(q): Query<StrictQuery>) -> R<Value> {
+async fn versions_list(
+    State(st): S,
+    Path(id): Path<i64>,
+    Query(q): Query<StrictQuery>,
+) -> R<Value> {
     let v = db_read(&st, move |s, _| {
         s.get_mod(id)?.ok_or_else(|| not_found("mod"))?;
         let items: Vec<Value> = unilang_ops::versions::list(s, id, !q.strict.unwrap_or(false))?
@@ -1725,12 +1767,19 @@ struct VersionBody {
 }
 
 fn clean_path(p: &Option<String>) -> Result<std::path::PathBuf, ApiError> {
-    let p = p.as_deref().map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty());
+    let p = p
+        .as_deref()
+        .map(|s| s.trim().trim_matches('"'))
+        .filter(|s| !s.is_empty());
     p.map(std::path::PathBuf::from)
         .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "要给出文件或文件夹路径".into()))
 }
 
-async fn version_preview(State(st): S, Path(id): Path<i64>, Json(b): Json<VersionBody>) -> R<Value> {
+async fn version_preview(
+    State(st): S,
+    Path(id): Path<i64>,
+    Json(b): Json<VersionBody>,
+) -> R<Value> {
     let path = clean_path(&b.path)?;
     let v = db_read(&st, move |s, app| {
         let p = unilang_ops::versions::preview(s, &app.reg, id, &path)?;
@@ -1772,15 +1821,25 @@ async fn version_reload(State(st): S, Path((id, vid)): Path<(i64, i64)>) -> R<Va
     Ok(Json(v))
 }
 
-async fn version_rename(State(st): S, Path((id, vid)): Path<(i64, i64)>, Json(b): Json<VersionBody>) -> R<Value> {
+async fn version_rename(
+    State(st): S,
+    Path((id, vid)): Path<(i64, i64)>,
+    Json(b): Json<VersionBody>,
+) -> R<Value> {
     let name = b.name.unwrap_or_default();
-    db(&st, move |s, _| Ok(unilang_ops::versions::rename(s, id, vid, &name)?)).await?;
+    db(&st, move |s, _| {
+        Ok(unilang_ops::versions::rename(s, id, vid, &name)?)
+    })
+    .await?;
     st.runner.notify_changed(Some(id));
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn version_delete(State(st): S, Path((id, vid)): Path<(i64, i64)>) -> R<Value> {
-    db(&st, move |s, _| Ok(unilang_ops::versions::delete(s, id, vid)?)).await?;
+    db(&st, move |s, _| {
+        Ok(unilang_ops::versions::delete(s, id, vid)?)
+    })
+    .await?;
     st.runner.notify_changed(Some(id));
     Ok(Json(json!({ "ok": true })))
 }
@@ -1793,7 +1852,11 @@ struct ActivateBody {
     clear_missing: bool,
 }
 
-async fn version_activate(State(st): S, Path(id): Path<i64>, Json(b): Json<ActivateBody>) -> R<Value> {
+async fn version_activate(
+    State(st): S,
+    Path(id): Path<i64>,
+    Json(b): Json<ActivateBody>,
+) -> R<Value> {
     let v = db(&st, move |s, app| {
         let r = parse_ref(Some(&b.r))?.ok_or_else(|| not_found("版本"))?;
         let a = unilang_ops::versions::activate(s, &app.reg, id, &r, b.clear_missing)?;
@@ -2129,7 +2192,14 @@ async fn game_mods(State(st): S, Path(id): Path<String>) -> R<Value> {
 /// 密钥末尾 4 位，界面显示「••••3f9a」用；读不到时为空。
 fn key_hint(s: &Option<unilang_mt::config::Secret>) -> Option<String> {
     let v = s.as_ref()?.resolve().ok()?;
-    let tail: String = v.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    let tail: String = v
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     Some(tail)
 }
 
@@ -2169,7 +2239,11 @@ pub(crate) fn error_json_for(e: &unilang_mt::EngineError, is_local: bool) -> Val
             "未填密钥",
             "请先填写 API Key（本机 Ollama / LM Studio 可留空）。",
         ),
-        Config(_) => ("config", "配置有误", "请检查接口地址、模型名或地域配置是否正确。"),
+        Config(_) => (
+            "config",
+            "配置有误",
+            "请检查接口地址、模型名或地域配置是否正确。",
+        ),
         Network(m)
             if m.contains("超时")
                 || m.to_ascii_lowercase().contains("timed out")
@@ -2320,7 +2394,9 @@ impl EngineBody {
             id,
             kind: self.kind,
             enabled: self.enabled,
-            monthly_chars: self.limit_set.then_some(self.monthly_chars.filter(|n| *n > 0)),
+            monthly_chars: self
+                .limit_set
+                .then_some(self.monthly_chars.filter(|n| *n > 0)),
             region: self.region,
             model: self.model,
             base_url: self.base_url,
@@ -2417,14 +2493,22 @@ fn resolve_probe_auth(
 async fn engines_models(State(st): S, Json(b): Json<ProbeModelsBody>) -> R<Value> {
     let base_url = b.base_url.trim().to_owned();
     if base_url.is_empty() {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "请先填写接口地址（Base URL）".into()));
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "请先填写接口地址（Base URL）".into(),
+        ));
     }
     let path = st.engines_path.clone();
     let id = b.id.clone();
     let inline_key = b.key.clone();
     let inline_header = b.auth_header.clone();
     let (key, auth_header) = tokio::task::spawn_blocking(move || {
-        resolve_probe_auth(&path, id.as_deref(), inline_key.as_deref(), inline_header.as_deref())
+        resolve_probe_auth(
+            &path,
+            id.as_deref(),
+            inline_key.as_deref(),
+            inline_header.as_deref(),
+        )
     })
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -2461,7 +2545,10 @@ struct PingModelsBody {
 async fn engines_ping(State(st): S, Json(b): Json<PingModelsBody>) -> R<Value> {
     let base_url = b.base_url.trim().to_owned();
     if base_url.is_empty() {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "请先填写接口地址（Base URL）".into()));
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "请先填写接口地址（Base URL）".into(),
+        ));
     }
     let models: Vec<String> = b
         .models
@@ -2471,14 +2558,22 @@ async fn engines_ping(State(st): S, Json(b): Json<PingModelsBody>) -> R<Value> {
         .take(10)
         .collect();
     if models.is_empty() {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "请至少指定一个模型名".into()));
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "请至少指定一个模型名".into(),
+        ));
     }
     let path = st.engines_path.clone();
     let id = b.id.clone();
     let inline_key = b.key.clone();
     let inline_header = b.auth_header.clone();
     let (key, auth_header) = tokio::task::spawn_blocking(move || {
-        resolve_probe_auth(&path, id.as_deref(), inline_key.as_deref(), inline_header.as_deref())
+        resolve_probe_auth(
+            &path,
+            id.as_deref(),
+            inline_key.as_deref(),
+            inline_header.as_deref(),
+        )
     })
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -2489,7 +2584,14 @@ async fn engines_ping(State(st): S, Json(b): Json<PingModelsBody>) -> R<Value> {
         let key = key.clone();
         let auth_header = auth_header.clone();
         async move {
-            match unilang_mt::llm::ping_model(&base_url, &model, key.as_deref(), auth_header.as_deref()).await {
+            match unilang_mt::llm::ping_model(
+                &base_url,
+                &model,
+                key.as_deref(),
+                auth_header.as_deref(),
+            )
+            .await
+            {
                 Ok((ms, resolved)) => (
                     Some(resolved),
                     json!({ "model": model, "ok": true, "ms": ms }),
@@ -2531,7 +2633,10 @@ fn zh_hans() -> String {
 /// 「试一句」：用界面上还没保存的设置（含新填的密钥）翻译一句并校验 Mod 占位符。不记用量。
 async fn engine_test(State(st): S, Json(b): Json<EngineTestBody>) -> R<Value> {
     if b.text.trim().is_empty() || b.text.chars().count() > 500 {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "试译内容要在 1~500 字之间".into()));
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "试译内容要在 1~500 字之间".into(),
+        ));
     }
     let path = st.engines_path.clone();
     let id = b.id.clone();
@@ -2542,7 +2647,11 @@ async fn engine_test(State(st): S, Json(b): Json<EngineTestBody>) -> R<Value> {
         let mut c = unilang_ops::env::merge_engine(cfg.get(&inp.id), &inp)?;
         if c.kind == unilang_mt::config::Kind::Openai
             && c.key.is_none()
-            && let Some(src_id) = inp.reuse_key_from.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(src_id) = inp
+                .reuse_key_from
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             && let Some(src) = cfg.get(src_id)
         {
             c.key = src.key.clone();
@@ -2699,7 +2808,10 @@ async fn game_exclude(
     Json(b): Json<ExcludeBody>,
 ) -> R<Value> {
     if !unilang_games::SUPPORTED.iter().any(|(g, _)| *g == id) {
-        return Err(ApiError(StatusCode::BAD_REQUEST, format!("个人模式不支持 `{id}`")));
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("个人模式不支持 `{id}`"),
+        ));
     }
     let mut s = st.settings.lock().expect("设置锁").clone();
     let list = s.play_exclude.entry(id.clone()).or_default();

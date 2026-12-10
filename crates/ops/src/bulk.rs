@@ -22,7 +22,9 @@ pub enum Action {
     /// 中英文混排自动排版（盘古之白，跳过占位符与富文本标签）。
     FormatCjk,
     /// 一键简繁互转（`traditional = false` 繁→简，`true` 简→繁；自动跳过非中文标签）。
-    ConvertZh { traditional: bool },
+    ConvertZh {
+        traditional: bool,
+    },
 }
 
 impl Action {
@@ -457,7 +459,14 @@ mod tests {
     fn convert_zh_roundtrip_and_undo() {
         let (_d, mut s, reg, m, ids) = setup();
         edit::set_text(&mut s, &reg, ids[0], "潛水服 [color:red]測試[/color]", "t").unwrap();
-        let r = apply(&mut s, &reg, m, &ids, Action::ConvertZh { traditional: false }).unwrap();
+        let r = apply(
+            &mut s,
+            &reg,
+            m,
+            &ids,
+            Action::ConvertZh { traditional: false },
+        )
+        .unwrap();
         assert_eq!(r.done, 1);
         let after = s.unit_view(ids[0]).unwrap().unwrap().2.text.unwrap();
         assert_eq!(after, "潜水服 [color:red]测试[/color]");

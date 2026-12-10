@@ -3,6 +3,7 @@
 import type { EngineKind } from './types';
 
 export type PresetGroup = 'llm' | 'mt';
+export type RecRegion = 'global' | 'cn';
 
 export interface Preset {
   /** 新建时的默认名称（也是配置里的 id）。 */
@@ -14,6 +15,12 @@ export interface Preset {
   blurb: string;
   tag: string;
   tagCls: '' | 'ok' | 'info';
+  /** 切换到特定地区推荐时覆盖的标签与排序权重。 */
+  cnTag?: string;
+  cnTagCls?: '' | 'ok' | 'info';
+  cnBlurb?: string;
+  globalOrder?: number;
+  cnOrder?: number;
   needs: string;
   keyLabel?: string;
   secretLabel?: string;
@@ -36,53 +43,85 @@ export interface Preset {
 export const DEFAULT_TEST_SAMPLE = 'Deals {0} damage to <color=#ff0>undead</color>.';
 
 export const PRESETS: Preset[] = [
-  // ── AI 大模型（国内友好首推）──
+  // ── AI 大模型（默认优先全球通用，可按地区切换）──
   {
-    id: 'deepseek', group: 'llm', kind: 'openai', name: 'DeepSeek', tag: '国内首推', tagCls: 'ok',
-    blurb: '国内直连、性价比高，懂游戏语境与术语', needs: '需要：API Key', keyLabel: 'API Key',
-    base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat',
-    help: 'https://platform.deepseek.com/api_keys',
-    keyHint: '国内直连支持微信/支付宝充值，deepseek-chat 速度快、适合批量精修',
+    id: 'openai', group: 'llm', kind: 'openai', name: 'OpenAI 兼容 / 中转站', tag: '通用推荐', tagCls: 'ok',
+    blurb: '支持 OpenAI、Gemini、OpenRouter、中转站等大多数地区可用接口', needs: '支持厂商预设与自动拉取模型', keyLabel: 'API Key',
+    base_url: 'https://openrouter.ai/api/v1', model: '',
+    globalOrder: 1, cnOrder: 4, cnTag: '通用', cnTagCls: 'info',
   },
   {
-    id: 'siliconflow', group: 'llm', kind: 'openai', name: '硅基流动', tag: '国内友好', tagCls: 'ok',
-    blurb: '国内直连，聚合 Qwen / DeepSeek 等热门模型', needs: '需要：API Key', keyLabel: 'API Key',
+    id: 'deepseek', group: 'llm', kind: 'openai', name: 'DeepSeek', tag: '高性价比', tagCls: 'ok',
+    blurb: '性价比高、响应快，懂游戏语境与术语（大部分地区可用）', needs: '需要：API Key', keyLabel: 'API Key',
+    base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat',
+    help: 'https://platform.deepseek.com/api_keys',
+    keyHint: 'deepseek-chat 速度快、适合批量精修',
+    globalOrder: 2, cnOrder: 1, cnTag: '直连推荐', cnTagCls: 'ok', cnBlurb: '国内直连、支持微信/支付宝，性价比高',
+  },
+  {
+    id: 'ollama', group: 'llm', kind: 'openai', name: '本地 Ollama', tag: '本机免费', tagCls: 'info',
+    blurb: '不联网、不花钱、无地区限制，需要本地显卡', needs: '本机 11434 端口 · Key 选填', localService: 'ollama',
+    keyLabel: 'API Key',
+    base_url: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:7b',
+    help: 'https://ollama.com/download',
+    globalOrder: 3, cnOrder: 5,
+  },
+  {
+    id: 'lmstudio', group: 'llm', kind: 'openai', name: '本地 LM Studio', tag: '本机免费', tagCls: 'info',
+    blurb: '图形化管理本地模型，无地区限制', needs: '本机 1234 端口 · Key 选填', localService: 'lmstudio',
+    keyLabel: 'API Key',
+    base_url: 'http://127.0.0.1:1234/v1', model: '',
+    help: 'https://lmstudio.ai/',
+    globalOrder: 4, cnOrder: 6,
+  },
+  {
+    id: 'siliconflow', group: 'llm', kind: 'openai', name: '硅基流动', tag: '多模型', tagCls: 'info',
+    blurb: '聚合 Qwen / DeepSeek 等热门开源模型', needs: '需要：API Key', keyLabel: 'API Key',
     base_url: 'https://api.siliconflow.cn/v1', model: 'Qwen/Qwen2.5-72B-Instruct',
     help: 'https://cloud.siliconflow.cn/account/ak',
     keyHint: '注册即可创建 API Key，部分 Qwen / DeepSeek 模型提供免费额度',
+    globalOrder: 5, cnOrder: 2, cnTag: '直连可用', cnTagCls: 'ok', cnBlurb: '国内直连，聚合 Qwen / DeepSeek 等热门模型',
   },
   {
-    id: 'dots', group: 'llm', kind: 'openai', name: 'Dots（点点）', tag: '免费体验', tagCls: 'ok',
-    blurb: '小红书 Dots Studio 开放平台，512K 上下文', needs: '需要：API Key（api-key 头）', keyLabel: 'API Key',
+    id: 'dots', group: 'llm', kind: 'openai', name: 'Dots（点点）', tag: '免费体验', tagCls: 'info',
+    blurb: 'Dots Studio 开放平台，512K 上下文', needs: '需要：API Key（api-key 头）', keyLabel: 'API Key',
     base_url: 'https://note3-prev-api.askdiandian.com/v1', model: 'dots3-note-prev',
     auth_header: 'api-key', thinking: 'off',
     help: 'https://dots.ai/platform/docs',
     keyHint: '已自动配置 api-key 请求头与关闭深度思考（批量翻译更快）；默认模型 dots3-note-prev',
-  },
-  {
-    id: 'openai', group: 'llm', kind: 'openai', name: 'OpenAI 兼容 / 中转站', tag: '通用', tagCls: 'info',
-    blurb: '火山方舟、Gemini、OpenRouter、One-API 等', needs: '支持厂商预设与自动拉取模型', keyLabel: 'API Key',
-    base_url: 'https://api.siliconflow.cn/v1', model: '',
-  },
-  {
-    id: 'ollama', group: 'llm', kind: 'openai', name: '本地 Ollama', tag: '本机免费', tagCls: 'info',
-    blurb: '不联网、不花钱，需要本地显卡', needs: '本机 11434 端口 · Key 选填', localService: 'ollama',
-    keyLabel: 'API Key',
-    base_url: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:7b',
-    help: 'https://ollama.com/download',
-  },
-  {
-    id: 'lmstudio', group: 'llm', kind: 'openai', name: '本地 LM Studio', tag: '本机免费', tagCls: 'info',
-    blurb: '图形化管理本地模型，一键开启服务', needs: '本机 1234 端口 · Key 选填', localService: 'lmstudio',
-    keyLabel: 'API Key',
-    base_url: 'http://127.0.0.1:1234/v1', model: '',
-    help: 'https://lmstudio.ai/',
+    globalOrder: 6, cnOrder: 3, cnTag: '直连体验', cnTagCls: 'ok',
   },
 
-  // ── 传统机翻（国内友好首推）──
+  // ── 传统机翻（默认优先全球通用，可按地区切换）──
   {
-    id: 'tencent', group: 'mt', kind: 'tencent', name: '腾讯翻译', tag: '国内首推', tagCls: 'ok',
-    blurb: '国内直连，每月 500 万字免费', needs: '需要：SecretId + SecretKey',
+    id: 'microsoft', group: 'mt', kind: 'microsoft', name: '微软翻译', tag: '全球推荐', tagCls: 'ok',
+    blurb: '全球大部分国家可用，每月 200 万字免费，质量稳定', needs: '需要：Key + 地域', keyLabel: 'Key', monthly: 2_000_000,
+    regions: [
+      { value: 'eastasia', label: 'eastasia（香港）' },
+      { value: 'southeastasia', label: 'southeastasia（新加坡）' },
+      { value: 'global', label: 'global' },
+      { value: 'japaneast', label: 'japaneast（东京）' },
+    ],
+    region: 'global',
+    help: 'https://learn.microsoft.com/azure/ai-services/translator/create-translator-resource',
+    keyHint: 'Azure 门户 → 翻译器资源 → 密钥和终结点，复制「密钥 1」；地域要和资源一致',
+    globalOrder: 1, cnOrder: 3, cnTag: '额度高', cnTagCls: 'info',
+  },
+  {
+    id: 'deepl', group: 'mt', kind: 'deepl', name: 'DeepL', tag: '质量佳', tagCls: 'info',
+    blurb: '每月 50 万字免费，句子通顺（支持多数地区）', needs: '需要：Authentication Key', keyLabel: 'Authentication Key', monthly: 500_000,
+    help: 'https://www.deepl.com/your-account/keys', keyHint: '免费版的密钥以 :fx 结尾',
+    globalOrder: 2, cnOrder: 4,
+  },
+  {
+    id: 'google', group: 'mt', kind: 'google', name: 'Google 翻译', tag: '多语种', tagCls: '',
+    blurb: '全球多语言支持，需要开通 Cloud Translation', needs: '需要：API Key', keyLabel: 'API Key', monthly: 500_000,
+    help: 'https://console.cloud.google.com/apis/credentials',
+    globalOrder: 3, cnOrder: 5,
+  },
+  {
+    id: 'tencent', group: 'mt', kind: 'tencent', name: '腾讯翻译', tag: '500万/月', tagCls: '',
+    blurb: '每月 500 万字免费，需腾讯云账号', needs: '需要：SecretId + SecretKey',
     keyLabel: 'SecretId', secretLabel: 'SecretKey',
     monthly: 5_000_000, region: 'ap-guangzhou',
     regions: [
@@ -92,40 +131,40 @@ export const PRESETS: Preset[] = [
     ],
     help: 'https://console.cloud.tencent.com/cam/capi',
     keyHint: '请先在腾讯云控制台开通「机器翻译 TMT」服务（每月 500 万字免费），再到访问管理获取 SecretId / SecretKey',
+    globalOrder: 4, cnOrder: 1, cnTag: '直连推荐', cnTagCls: 'ok', cnBlurb: '国内直连，每月 500 万字免费',
   },
   {
-    id: 'microsoft', group: 'mt', kind: 'microsoft', name: '微软翻译', tag: '额度高', tagCls: 'info',
-    blurb: '每月 200 万字免费，质量稳定', needs: '需要：Key + 地域', keyLabel: 'Key', monthly: 2_000_000,
-    regions: [
-      { value: 'eastasia', label: 'eastasia（香港）' },
-      { value: 'southeastasia', label: 'southeastasia（新加坡）' },
-      { value: 'global', label: 'global' },
-      { value: 'japaneast', label: 'japaneast（东京）' },
-    ],
-    region: 'eastasia',
-    help: 'https://learn.microsoft.com/zh-cn/azure/ai-services/translator/create-translator-resource',
-    keyHint: 'Azure 门户 → 翻译器资源 → 密钥和终结点，复制「密钥 1」；地域要和资源一致',
-  },
-  {
-    id: 'deepl', group: 'mt', kind: 'deepl', name: 'DeepL', tag: '机翻', tagCls: '',
-    blurb: '每月 50 万字免费，句子通顺', needs: '需要：Authentication Key', keyLabel: 'Authentication Key', monthly: 500_000,
-    help: 'https://www.deepl.com/your-account/keys', keyHint: '免费版的密钥以 :fx 结尾',
-  },
-  {
-    id: 'baidu', group: 'mt', kind: 'baidu', name: '百度翻译', tag: '国内直连', tagCls: '',
-    blurb: '国内直连，有免费额度', needs: '需要：APP ID + 密钥', keyLabel: 'APP ID', secretLabel: '密钥', monthly: 50_000,
+    id: 'baidu', group: 'mt', kind: 'baidu', name: '百度翻译', tag: '机翻', tagCls: '',
+    blurb: '有免费额度，需百度开放平台账号', needs: '需要：APP ID + 密钥', keyLabel: 'APP ID', secretLabel: '密钥', monthly: 50_000,
     help: 'https://fanyi-api.baidu.com/manage/developer',
     keyHint: '在百度翻译开放平台开通「通用翻译 API」，完成实名/高级认证可提升免费额度',
-  },
-  {
-    id: 'google', group: 'mt', kind: 'google', name: 'Google 翻译', tag: '机翻', tagCls: '',
-    blurb: '需要开通 Cloud Translation', needs: '需要：API Key', keyLabel: 'API Key', monthly: 500_000,
-    help: 'https://console.cloud.google.com/apis/credentials',
+    globalOrder: 5, cnOrder: 2, cnTag: '直连可用', cnTagCls: 'info', cnBlurb: '国内直连，有免费额度',
   },
 ];
 
 export const LLM_PRESETS = PRESETS.filter((p) => p.group === 'llm');
 export const MT_PRESETS = PRESETS.filter((p) => p.group === 'mt');
+
+export function presetsFor(group: PresetGroup, region: RecRegion): Preset[] {
+  return PRESETS
+    .filter((p) => p.group === group)
+    .map((p) => {
+      if (region === 'cn') {
+        return {
+          ...p,
+          tag: p.cnTag ?? p.tag,
+          tagCls: p.cnTagCls ?? p.tagCls,
+          blurb: p.cnBlurb ?? p.blurb,
+        };
+      }
+      return p;
+    })
+    .sort((a, b) => {
+      const oa = region === 'cn' ? (a.cnOrder ?? 99) : (a.globalOrder ?? 99);
+      const ob = region === 'cn' ? (b.cnOrder ?? 99) : (b.globalOrder ?? 99);
+      return oa - ob;
+    });
+}
 
 export interface LlmServicePreset {
   id: string;

@@ -195,7 +195,7 @@ export const zh = {
   'board.importModTitle': '从本机路径手动收录 Mod',
   'board.tmRebuild': '重建翻译记忆',
   'board.tmRebuildTitle': '重建翻译记忆：把库里所有现成译文收进 TM',
-  'board.filterByGame': '按游戏筛选',
+  'board.filterByGame': '切换游戏工作台',
   'board.totalSummary': '共 {mods} 个 mod · {chars} 字符',
   'board.modFolderPlaceholder': 'mod 文件夹路径',
   'board.pickFolder': '选择 Mod 文件夹',
@@ -435,6 +435,11 @@ export const zh = {
   'engines.testing': '试翻中…',
   'engines.resetSample': '恢复默认词条',
   'engines.dupModel': '同接口加模型',
+  'engines.recRegion': '地区推荐',
+  'engines.recGlobal': '全球通用（默认）',
+  'engines.recCn': '中国大陆（直连）',
+  'engines.recHintGlobal': '默认优先推荐大部分国家与地区均可使用的服务；如需免代理直连方案，可切换到「中国大陆」。',
+  'engines.recHintCn': '已优先显示中国大陆可直接访问的服务与直连机翻接口。',
 
   // Editor modals & common controls
   'editor.shortcutsTitle': '快捷键设置（点击按键即可自定义）',

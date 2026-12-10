@@ -392,8 +392,14 @@ mod tests {
         ]);
 
         // Exact case hit & case-insensitive fallback
-        assert_eq!(mt.exact("Katana").map(|t| t.target.as_str()), Some("武士刀"));
-        assert_eq!(mt.exact("katana").map(|t| t.target.as_str()), Some("武士刀"));
+        assert_eq!(
+            mt.exact("Katana").map(|t| t.target.as_str()),
+            Some("武士刀")
+        );
+        assert_eq!(
+            mt.exact("katana").map(|t| t.target.as_str()),
+            Some("武士刀")
+        );
         assert_eq!(
             mt.exact("  Holy Nation  ").map(|t| t.target.as_str()),
             Some("圣国")
@@ -415,12 +421,32 @@ mod tests {
 
     #[test]
     fn glossary_exact_eligibility_filters_dialogue_punctuation_and_placeholders() {
-        assert!(eligible_for_glossary_exact("Katana", Some("weapon.name"), false));
+        assert!(eligible_for_glossary_exact(
+            "Katana",
+            Some("weapon.name"),
+            false
+        ));
         assert!(eligible_for_glossary_exact("Holy Nation", None, false));
-        assert!(!eligible_for_glossary_exact("Katana", Some("dialogue.line"), false));
-        assert!(!eligible_for_glossary_exact("Katana", Some("item.description"), false));
-        assert!(!eligible_for_glossary_exact("Katana", Some("lore.entry"), false));
-        assert!(!eligible_for_glossary_exact("Katana", Some("book.page"), false));
+        assert!(!eligible_for_glossary_exact(
+            "Katana",
+            Some("dialogue.line"),
+            false
+        ));
+        assert!(!eligible_for_glossary_exact(
+            "Katana",
+            Some("item.description"),
+            false
+        ));
+        assert!(!eligible_for_glossary_exact(
+            "Katana",
+            Some("lore.entry"),
+            false
+        ));
+        assert!(!eligible_for_glossary_exact(
+            "Katana",
+            Some("book.page"),
+            false
+        ));
         assert!(!eligible_for_glossary_exact("OK", None, false));
         assert!(!eligible_for_glossary_exact("Hello.", None, false));
         assert!(!eligible_for_glossary_exact("Wait!", None, false));
@@ -442,6 +468,9 @@ mod tests {
         assert_eq!(rel2[0].target, "开特");
 
         let v = check(&mt, "2000 'cats per day.", "每天 2000 猫咪。");
-        assert!(v.iter().any(|x| matches!(x, Violation::Forbidden { used, .. } if used == "猫咪")));
+        assert!(
+            v.iter()
+                .any(|x| matches!(x, Violation::Forbidden { used, .. } if used == "猫咪"))
+        );
     }
 }

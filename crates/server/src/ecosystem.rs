@@ -279,7 +279,10 @@ impl EcoJobs {
     fn subscribe(
         &self,
         job_id: &str,
-    ) -> Option<(TranslateJobSnapshot, broadcast::Receiver<TranslateJobSnapshot>)> {
+    ) -> Option<(
+        TranslateJobSnapshot,
+        broadcast::Receiver<TranslateJobSnapshot>,
+    )> {
         let guard = self.jobs.lock().ok()?;
         let entry = guard.get(job_id)?;
         Some((entry.snapshot.clone(), entry.tx.subscribe()))
@@ -389,10 +392,7 @@ pub(crate) async fn v1_translate_preview(
     Ok(Json(result))
 }
 
-pub(crate) async fn v1_translate_sync(
-    State(st): S,
-    Json(req): Json<TranslateSyncReq>,
-) -> R<Value> {
+pub(crate) async fn v1_translate_sync(State(st): S, Json(req): Json<TranslateSyncReq>) -> R<Value> {
     if !req.game.eq_ignore_ascii_case("kenshi") {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -546,33 +546,45 @@ fn run_kenshi_sync_job(
     for (seq, entry) in analysis.missing.into_iter().enumerate() {
         let unit_key = format!("{}:{}:{:?}", entry.item_type, entry.string_id, entry.field);
         let full_key = format!("{}::{}", entry.mod_id, unit_key);
-        let (res_id, existing_units) = mod_res_cache
-            .entry(entry.mod_id.clone())
-            .or_insert_with(|| {
-                let (mname, mpath) = mod_meta
-                    .get(&entry.mod_id)
-                    .cloned()
-                    .unwrap_or_else(|| (entry.mod_id.clone(), format!("sync://kenshi/{}", entry.mod_id)));
-                let mid = store.upsert_mod("kenshi", &mname, &mpath).unwrap_or(0);
-                let rid = if mid > 0 {
-                    store
-                        .upsert_resource(mid, 0, "external", &entry.mod_id, PATCH_FILENAME, "en", "zh-Hans")
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-                let map = if rid > 0 {
-                    store
-                        .units(rid)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|u| (u.key, (u.id, u.source_hash)))
-                        .collect()
-                } else {
-                    HashMap::new()
-                };
-                (rid, map)
-            });
+        let (res_id, existing_units) =
+            mod_res_cache
+                .entry(entry.mod_id.clone())
+                .or_insert_with(|| {
+                    let (mname, mpath) =
+                        mod_meta.get(&entry.mod_id).cloned().unwrap_or_else(|| {
+                            (
+                                entry.mod_id.clone(),
+                                format!("sync://kenshi/{}", entry.mod_id),
+                            )
+                        });
+                    let mid = store.upsert_mod("kenshi", &mname, &mpath).unwrap_or(0);
+                    let rid = if mid > 0 {
+                        store
+                            .upsert_resource(
+                                mid,
+                                0,
+                                "external",
+                                &entry.mod_id,
+                                PATCH_FILENAME,
+                                "en",
+                                "zh-Hans",
+                            )
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let map = if rid > 0 {
+                        store
+                            .units(rid)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|u| (u.key, (u.id, u.source_hash)))
+                            .collect()
+                    } else {
+                        HashMap::new()
+                    };
+                    (rid, map)
+                });
 
         let shash = norm_hash(&entry.text);
         let uid = if *res_id > 0 {
@@ -581,7 +593,9 @@ fn run_kenshi_sync_job(
                     let _ = store.update_unit(existing_id, seq as i64, &entry.text, &shash, false);
                 }
                 existing_id
-            } else if let Ok(new_id) = store.insert_unit(*res_id, seq as i64, &unit_key, &entry.text, &shash) {
+            } else if let Ok(new_id) =
+                store.insert_unit(*res_id, seq as i64, &unit_key, &entry.text, &shash)
+            {
                 existing_units.insert(unit_key.clone(), (new_id, shash.clone()));
                 new_id
             } else {
@@ -643,7 +657,8 @@ fn run_kenshi_sync_job(
             if translated_pairs.is_empty() {
                 st.eco_jobs.update(job_id, |s| {
                     s.state = "failed".into();
-                    s.error = Some("尚未配置或启用任何翻译引擎，请在 Unilang 引擎页配置后再试".into());
+                    s.error =
+                        Some("尚未配置或启用任何翻译引擎，请在 Unilang 引擎页配置后再试".into());
                     s.message = "未配置可用翻译引擎".into();
                 });
                 return;
@@ -995,7 +1010,11 @@ fn split_text_chunks(s: &str, max_chars: usize) -> Vec<String> {
             .rfind(['.', '!', '?', '。', '！', '？', ';'])
             .map(|i| i + rest[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1))
             .filter(|&pos| pos >= end_byte / 2)
-            .or_else(|| window.rfind(char::is_whitespace).filter(|&pos| pos >= end_byte / 2))
+            .or_else(|| {
+                window
+                    .rfind(char::is_whitespace)
+                    .filter(|&pos| pos >= end_byte / 2)
+            })
             .unwrap_or(end_byte);
         let piece = rest[..cut].trim();
         if !piece.is_empty() {
@@ -1092,17 +1111,20 @@ pub(crate) async fn v1_units_translate(
             mut doubt_count,
             matcher,
         ) = {
-            let store = st_bg.db.lock().map_err(|_| {
-                ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into())
-            })?;
+            let store = st_bg
+                .db
+                .lock()
+                .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into()))?;
             store
                 .upsert_game(&game_id, &game_name)
                 .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            let game_brief = store
-                .game_brief(&game_id)
-                .ok()
-                .flatten()
-                .or_else(|| st_bg.reg.get(&game_id).ok().and_then(|p| p.llm_brief.clone()));
+            let game_brief = store.game_brief(&game_id).ok().flatten().or_else(|| {
+                st_bg
+                    .reg
+                    .get(&game_id)
+                    .ok()
+                    .and_then(|p| p.llm_brief.clone())
+            });
             let vroot = format!("external://{}/{}", game_id, req.mod_key);
             let mod_id = store
                 .upsert_mod(&game_id, &mod_name, &vroot)
@@ -1234,7 +1256,8 @@ pub(crate) async fn v1_units_translate(
                     continue;
                 }
                 // Layer 3.5: approved glossary exact-match short-circuit (never writes into tm_entry).
-                let has_placeholders = !masker.mask(&u.source, MaskStyle::Brackets).spans.is_empty();
+                let has_placeholders =
+                    !masker.mask(&u.source, MaskStyle::Brackets).spans.is_empty();
                 if eligible_for_glossary_exact(&u.source, u.field_type.as_deref(), has_placeholders)
                     && let Some(term) = matcher.exact(&u.source)
                 {
@@ -1434,7 +1457,14 @@ pub(crate) async fn v1_units_translate(
                                     }));
                                 }
                             }
-                            to_persist.push((*idx, *uid, u.key.clone(), u.source.clone(), zh, doubt));
+                            to_persist.push((
+                                *idx,
+                                *uid,
+                                u.key.clone(),
+                                u.source.clone(),
+                                zh,
+                                doubt,
+                            ));
                         } else {
                             untranslated += 1;
                         }
@@ -1474,9 +1504,8 @@ pub(crate) async fn v1_units_translate(
                         translate_free_with_chunking(&masked.text, &target_lang).await
                     });
                     if let Some(zh_masked) = translated {
-                        let unmasked =
-                            Masker::unmask(&zh_masked, &masked, MaskStyle::Brackets)
-                                .unwrap_or(zh_masked);
+                        let unmasked = Masker::unmask(&zh_masked, &masked, MaskStyle::Brackets)
+                            .unwrap_or(zh_masked);
                         let warnings = if !cjk_target {
                             qa_check_termbase(&matcher, &u.source, &unmasked)
                         } else {
@@ -1511,9 +1540,10 @@ pub(crate) async fn v1_units_translate(
 
         // Phase 3: briefly lock DB to persist all newly translated units + TM.
         if !to_persist.is_empty() {
-            let store = st_bg.db.lock().map_err(|_| {
-                ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into())
-            })?;
+            let store = st_bg
+                .db
+                .lock()
+                .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into()))?;
             for (idx, uid, key, source, zh, doubt) in to_persist {
                 let norm = normalize(&source);
                 let hash = norm_hash(&source);
@@ -1658,7 +1688,10 @@ pub(crate) fn qa_check_translation(
         return Some("Translation is empty; please translate.".into());
     }
     if extract_mask_tokens(source_masked) != extract_mask_tokens(tgt) {
-        return Some("Placeholders ⟦n⟧ are missing or mismatched; preserve all placeholders verbatim.".into());
+        return Some(
+            "Placeholders ⟦n⟧ are missing or mismatched; preserve all placeholders verbatim."
+                .into(),
+        );
     }
     let src_chars = source_masked.chars().count();
     let tgt_chars = tgt.chars().count();
@@ -1688,7 +1721,10 @@ pub(crate) fn qa_check_translation(
         }
     } else if tl == "ru" || tl.starts_with("ru-") || tl == "uk" || tl.starts_with("uk-") {
         if !has_cyrillic(tgt) && alpha_words >= 4 && alpha_chars >= 20 {
-            return Some("Untranslated English sentence detected; translate into target Cyrillic language.".into());
+            return Some(
+                "Untranslated English sentence detected; translate into target Cyrillic language."
+                    .into(),
+            );
         }
     } else if tl != "en"
         && !tl.starts_with("en-")
@@ -1827,8 +1863,13 @@ async fn refine_chunk_with_qa_and_salvage(
             if let Some(p) = qa_check_translation(&masked[i].text, zh, target_lang) {
                 problems.push(p);
             }
-            let unmasked_preview = Masker::unmask(zh, &masked[i], style).unwrap_or_else(|_| zh.clone());
-            problems.extend(qa_check_termbase(matcher, &chunk[i].2.source, &unmasked_preview));
+            let unmasked_preview =
+                Masker::unmask(zh, &masked[i], style).unwrap_or_else(|_| zh.clone());
+            problems.extend(qa_check_termbase(
+                matcher,
+                &chunk[i].2.source,
+                &unmasked_preview,
+            ));
 
             if !problems.is_empty() {
                 if extract_mask_tokens(&masked[i].text) == extract_mask_tokens(zh)
@@ -1920,10 +1961,7 @@ pub struct TermsImportReq {
 
 /// `POST /api/v1/terms/import`: idempotently seed approved reference terms
 /// (e.g. from official game localization files) without overwriting user edits.
-pub(crate) async fn v1_terms_import(
-    State(st): S,
-    Json(req): Json<TermsImportReq>,
-) -> R<Value> {
+pub(crate) async fn v1_terms_import(State(st): S, Json(req): Json<TermsImportReq>) -> R<Value> {
     if req.game.trim().is_empty() {
         return Err(ApiError(StatusCode::BAD_REQUEST, "缺少 game 参数".into()));
     }
@@ -1932,9 +1970,10 @@ pub(crate) async fn v1_terms_import(
         let game_id = req.game.trim().to_ascii_lowercase();
         let target_lang = unilang_core::lang::canonical(&req.target_lang);
         let scope = format!("game:{game_id}");
-        let store = st_bg.db.lock().map_err(|_| {
-            ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into())
-        })?;
+        let store = st_bg
+            .db
+            .lock()
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into()))?;
         let mut inserted = 0usize;
         let mut skipped = 0usize;
         for item in req.terms {
@@ -2018,10 +2057,7 @@ pub struct TmImportReq {
 /// `POST /api/v1/tm/import`: batch-import external reference translation memory
 /// (vanilla official localization or upstream community mods), isolated by
 /// `game` + `targetLang`, idempotently skipping unchanged sources by `sourceKey` + `contentHash`.
-pub(crate) async fn v1_tm_import(
-    State(st): S,
-    Json(req): Json<TmImportReq>,
-) -> R<Value> {
+pub(crate) async fn v1_tm_import(State(st): S, Json(req): Json<TmImportReq>) -> R<Value> {
     if req.game.trim().is_empty() {
         return Err(ApiError(StatusCode::BAD_REQUEST, "缺少 game 参数".into()));
     }
@@ -2049,9 +2085,10 @@ pub(crate) async fn v1_tm_import(
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        let store = st_bg.db.lock().map_err(|_| {
-            ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into())
-        })?;
+        let store = st_bg
+            .db
+            .lock()
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into()))?;
 
         if let (Some(sk), Some(ch)) = (source_key.as_deref(), content_hash.as_deref())
             && store.tm_import_hash(sk).ok().flatten().as_deref() == Some(ch)
@@ -2143,22 +2180,22 @@ pub(crate) async fn v1_tm_import(
     Ok(Json(result))
 }
 
-pub(crate) async fn v1_job_get(
-    State(st): S,
-    AxumPath(job_id): AxumPath<String>,
-) -> R<Value> {
+pub(crate) async fn v1_job_get(State(st): S, AxumPath(job_id): AxumPath<String>) -> R<Value> {
     let Some(snap) = st.eco_jobs.snapshot(&job_id) else {
-        return Err(ApiError(StatusCode::NOT_FOUND, format!("没有任务 {job_id}")));
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("没有任务 {job_id}"),
+        ));
     };
     Ok(Json(serde_json::to_value(snap).unwrap_or(Value::Null)))
 }
 
-pub(crate) async fn v1_job_cancel(
-    State(st): S,
-    AxumPath(job_id): AxumPath<String>,
-) -> R<Value> {
+pub(crate) async fn v1_job_cancel(State(st): S, AxumPath(job_id): AxumPath<String>) -> R<Value> {
     let Some(cancelling) = st.eco_jobs.cancel(&job_id) else {
-        return Err(ApiError(StatusCode::NOT_FOUND, format!("没有任务 {job_id}")));
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("没有任务 {job_id}"),
+        ));
     };
     Ok(Json(json!({
         "jobId": job_id,
@@ -2171,7 +2208,10 @@ pub(crate) async fn v1_job_events(
     AxumPath(job_id): AxumPath<String>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let Some((initial, rx)) = st.eco_jobs.subscribe(&job_id) else {
-        return Err(ApiError(StatusCode::NOT_FOUND, format!("没有任务 {job_id}")));
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("没有任务 {job_id}"),
+        ));
     };
 
     let init_done = initial.is_terminal();
@@ -2286,8 +2326,14 @@ mod tests {
         assert_eq!(collect_batch_terms(&matcher, &texts, 1).0.len(), 1);
 
         let issues = qa_check_termbase(&matcher, "2000 'cats per day.", "每天 2000 猫咪。");
-        assert!(issues.iter().any(|s| s.starts_with("TermForbidden:")), "{issues:?}");
-        assert!(issues.iter().any(|s| s.starts_with("TermMissing:")), "{issues:?}");
+        assert!(
+            issues.iter().any(|s| s.starts_with("TermForbidden:")),
+            "{issues:?}"
+        );
+        assert!(
+            issues.iter().any(|s| s.starts_with("TermMissing:")),
+            "{issues:?}"
+        );
         assert!(qa_check_termbase(&matcher, "2000 'cats per day.", "每天 2000 开币。").is_empty());
     }
 
@@ -2296,9 +2342,9 @@ mod tests {
         let matcher = Matcher::new(vec![
             Term::new("Holy Nation", "圣国"),
             Term::new("Dust Bandit", "沙尘盗贼"),
-            Term::new("Light", "轻甲"),      // single-word: must NOT be masked
-            Term::new("HUD", "界面"),        // all-caps: must NOT be masked
-            Term::new("old sword", "旧剑"),  // lowercase: must NOT be masked
+            Term::new("Light", "轻甲"), // single-word: must NOT be masked
+            Term::new("HUD", "界面"),   // all-caps: must NOT be masked
+            Term::new("old sword", "旧剑"), // lowercase: must NOT be masked
         ]);
         let src = "A Dust Bandit raided the Holy Nation with Light HUD and old sword.";
         let (masked, slots) = mask_proper_noun_terms(src, &matcher);

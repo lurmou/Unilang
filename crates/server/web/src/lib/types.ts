@@ -17,9 +17,13 @@ export interface ModRow {
 }
 
 export type JobState = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
+export interface JobProgress {
+  done: number; total: number; detail: string;
+}
 export interface Job {
   id: number; label: string; kind: Record<string, unknown> & { kind: string };
-  state: JobState; summary: string; created_at: number; finished_at: number | null; scheduled: boolean;
+  state: JobState; summary: string; progress?: JobProgress | null;
+  created_at: number; finished_at: number | null; scheduled: boolean;
 }
 
 export interface Overview {

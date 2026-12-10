@@ -317,7 +317,10 @@ mod tests {
         let src = "Hey /YOURNAME/, welcome to @city@!";
         let masked = masker.mask(src, MaskStyle::Brackets);
         assert_eq!(masked.spans, vec!["/YOURNAME/", "@city@"]);
-        let fake_zh = masked.text.replace("Hey", "喂").replace("welcome to", "欢迎来到");
+        let fake_zh = masked
+            .text
+            .replace("Hey", "喂")
+            .replace("welcome to", "欢迎来到");
         let restored = Masker::unmask(&fake_zh, &masked, MaskStyle::Brackets).unwrap();
         assert!(restored.contains("/YOURNAME/"));
         assert!(restored.contains("@city@"));

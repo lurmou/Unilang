@@ -244,7 +244,12 @@ async fn import_browse_edit_and_terms() {
     assert!(chars > 0 && todo > 0 && todo < chars, "{chars} {todo}");
     // 建议：没有引擎；术语库已有一条，所以不提示导入官译。
     let (_, adv) = t.get("/api/advice").await;
-    let ids: Vec<&str> = adv["items"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
+    let ids: Vec<&str> = adv["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
     assert!(ids.contains(&"engines"), "{ids:?}");
     assert!(!ids.iter().any(|i| i.starts_with("terms:")), "{ids:?}");
     let (code, s) = t
@@ -257,15 +262,30 @@ async fn import_browse_edit_and_terms() {
     assert_eq!((code, s["maintain_every_min"].as_u64()), (200, Some(0)));
     // 个人模式排除列表：单独接口管理，保存普通设置时不会被清掉。
     let (code, ex) = t
-        .send(reqwest::Method::PUT, "/api/games/barotrauma/exclude", json!({ "root": "C:\\Mods\\A", "exclude": true }))
+        .send(
+            reqwest::Method::PUT,
+            "/api/games/barotrauma/exclude",
+            json!({ "root": "C:\\Mods\\A", "exclude": true }),
+        )
         .await;
-    assert_eq!((code, ex["exclude"][0].as_str()), (200, Some("C:\\Mods\\A")));
+    assert_eq!(
+        (code, ex["exclude"][0].as_str()),
+        (200, Some("C:\\Mods\\A"))
+    );
     let (_, s) = t
-        .send(reqwest::Method::PUT, "/api/settings", json!({ "maintain_every_min": 0, "remote": false, "auto_play": [] }))
+        .send(
+            reqwest::Method::PUT,
+            "/api/settings",
+            json!({ "maintain_every_min": 0, "remote": false, "auto_play": [] }),
+        )
         .await;
     assert_eq!(s["play_exclude"]["barotrauma"][0], "C:\\Mods\\A");
     let (_, ex) = t
-        .send(reqwest::Method::PUT, "/api/games/barotrauma/exclude", json!({ "root": "c:\\mods\\a", "exclude": false }))
+        .send(
+            reqwest::Method::PUT,
+            "/api/games/barotrauma/exclude",
+            json!({ "root": "c:\\mods\\a", "exclude": false }),
+        )
         .await;
     assert!(ex["exclude"].as_array().unwrap().is_empty());
     let (code, _) = t
@@ -372,42 +392,77 @@ async fn serves_embedded_ui_with_security_headers() {
 async fn engines_crud_from_ui() {
     let t = start().await;
     let (_, list) = t.get("/api/engines").await;
-    assert_eq!((list["configured"].as_bool(), list["items"].as_array().unwrap().len()), (Some(false), 0));
+    assert_eq!(
+        (
+            list["configured"].as_bool(),
+            list["items"].as_array().unwrap().len()
+        ),
+        (Some(false), 0)
+    );
 
     for id in ["local", "local2"] {
         let (code, r) = t
-            .send(reqwest::Method::PUT, &format!("/api/engines/{id}"), json!({ "kind": "openai", "base_url": "http://127.0.0.1:9/v1", "model": "m" }))
+            .send(
+                reqwest::Method::PUT,
+                &format!("/api/engines/{id}"),
+                json!({ "kind": "openai", "base_url": "http://127.0.0.1:9/v1", "model": "m" }),
+            )
             .await;
         assert_eq!(code, 200, "{r}");
     }
     let (code, _) = t
-        .send(reqwest::Method::PUT, "/api/engines/local", json!({ "enabled": false, "limit_set": true, "monthly_chars": 1000 }))
+        .send(
+            reqwest::Method::PUT,
+            "/api/engines/local",
+            json!({ "enabled": false, "limit_set": true, "monthly_chars": 1000 }),
+        )
         .await;
     assert_eq!(code, 200);
     let (code, _) = t
-        .send(reqwest::Method::POST, "/api/engines/order", json!({ "ids": ["local2", "local"] }))
+        .send(
+            reqwest::Method::POST,
+            "/api/engines/order",
+            json!({ "ids": ["local2", "local"] }),
+        )
         .await;
     assert_eq!(code, 200);
     let (_, list) = t.get("/api/engines").await;
     let items = list["items"].as_array().unwrap();
     assert_eq!(items[0]["id"], "local2");
-    assert_eq!((items[1]["enabled"].as_bool(), items[1]["limit"].as_u64()), (Some(false), Some(1000)));
+    assert_eq!(
+        (items[1]["enabled"].as_bool(), items[1]["limit"].as_u64()),
+        (Some(false), Some(1000))
+    );
     assert_eq!(items[1]["kind"], "openai");
 
     // 连不上的地址：试一句返回失败原因，列表里记住。
     let (code, r) = t
-        .send(reqwest::Method::POST, "/api/engines/test", json!({ "id": "local2", "text": "Hello" }))
+        .send(
+            reqwest::Method::POST,
+            "/api/engines/test",
+            json!({ "id": "local2", "text": "Hello" }),
+        )
         .await;
     assert_eq!((code, r["ok"].as_bool()), (200, Some(false)), "{r}");
     assert_eq!(r["error"]["code"], "network");
     let (_, list) = t.get("/api/engines").await;
     assert_eq!(list["items"][0]["error"]["label"], "连不上");
 
-    let (code, _) = t.send(reqwest::Method::PUT, "/api/engines/bad%20id", json!({ "kind": "deepl" })).await;
+    let (code, _) = t
+        .send(
+            reqwest::Method::PUT,
+            "/api/engines/bad%20id",
+            json!({ "kind": "deepl" }),
+        )
+        .await;
     assert_eq!(code, 400);
-    let (code, _) = t.send(reqwest::Method::DELETE, "/api/engines/local", json!({})).await;
+    let (code, _) = t
+        .send(reqwest::Method::DELETE, "/api/engines/local", json!({}))
+        .await;
     assert_eq!(code, 200);
-    let (code, _) = t.send(reqwest::Method::DELETE, "/api/engines/local", json!({})).await;
+    let (code, _) = t
+        .send(reqwest::Method::DELETE, "/api/engines/local", json!({}))
+        .await;
     assert_eq!(code, 404);
 }
 
@@ -423,18 +478,46 @@ async fn versions_flow() {
     let m = ov["mods"][0]["id"].as_i64().unwrap();
 
     let other = t.mod_root.parent().unwrap().join("Other/zh.xml");
-    write(&other, "<infotexts language=\"Simplified Chinese\"><a.one>能源核心</a.one></infotexts>");
+    write(
+        &other,
+        "<infotexts language=\"Simplified Chinese\"><a.one>能源核心</a.one></infotexts>",
+    );
     let path = other.parent().unwrap().display().to_string();
-    let (code, p) = t.send(reqwest::Method::POST, &format!("/api/mods/{m}/versions/preview"), json!({ "path": path })).await;
-    assert_eq!((code, p["matched"].as_u64(), p["name"].as_str()), (200, Some(1), Some("Other")), "{p}");
-    let (code, r) = t.send(reqwest::Method::POST, &format!("/api/mods/{m}/versions"), json!({ "path": path, "name": "小王版" })).await;
+    let (code, p) = t
+        .send(
+            reqwest::Method::POST,
+            &format!("/api/mods/{m}/versions/preview"),
+            json!({ "path": path }),
+        )
+        .await;
+    assert_eq!(
+        (code, p["matched"].as_u64(), p["name"].as_str()),
+        (200, Some(1), Some("Other")),
+        "{p}"
+    );
+    let (code, r) = t
+        .send(
+            reqwest::Method::POST,
+            &format!("/api/mods/{m}/versions"),
+            json!({ "path": path, "name": "小王版" }),
+        )
+        .await;
     assert_eq!(code, 200, "{r}");
     let vref = r["ref"].as_str().unwrap().to_owned();
 
     let (_, l) = t.get(&format!("/api/mods/{m}/versions")).await;
     assert_eq!(l["items"][0]["name"], "小王版");
-    let (_, page) = t.get(&format!("/api/mods/{m}/units?limit=10&cols={vref}&cmp={vref}")).await;
-    let one = page["items"].as_array().unwrap().iter().find(|u| u["key"] == "a.one").unwrap();
+    let (_, page) = t
+        .get(&format!(
+            "/api/mods/{m}/units?limit=10&cols={vref}&cmp={vref}"
+        ))
+        .await;
+    let one = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["key"] == "a.one")
+        .unwrap();
     assert_eq!(one["extra"][&vref], "能源核心");
     assert_eq!(one["baseline"], "能源核心", "对照对象换成了小王版");
     let (_, c) = t.get(&format!("/api/mods/{m}/compare?cmp={vref}")).await;
@@ -442,22 +525,49 @@ async fn versions_flow() {
     let (code, _) = t.get(&format!("/api/mods/{m}/units?cmp=v:999")).await;
     assert_eq!(code, 400);
 
-    let (code, a) = t.send(reqwest::Method::POST, &format!("/api/mods/{m}/versions/activate"), json!({ "ref": vref })).await;
+    let (code, a) = t
+        .send(
+            reqwest::Method::POST,
+            &format!("/api/mods/{m}/versions/activate"),
+            json!({ "ref": vref }),
+        )
+        .await;
     assert_eq!((code, a["changed"].as_u64()), (200, Some(1)), "{a}");
-    let (code, u) = t.send(reqwest::Method::POST, &format!("/api/undo/{}", a["batch"]), json!({})).await;
+    let (code, u) = t
+        .send(
+            reqwest::Method::POST,
+            &format!("/api/undo/{}", a["batch"]),
+            json!({}),
+        )
+        .await;
     assert_eq!((code, u["restored"].as_u64()), (200, Some(1)), "{u}");
 
     let vid = vref.trim_start_matches("v:");
-    let (code, _) = t.send(reqwest::Method::PUT, &format!("/api/mods/{m}/versions/{vid}"), json!({ "name": "" })).await;
+    let (code, _) = t
+        .send(
+            reqwest::Method::PUT,
+            &format!("/api/mods/{m}/versions/{vid}"),
+            json!({ "name": "" }),
+        )
+        .await;
     assert_eq!(code, 400);
-    let (code, _) = t.send(reqwest::Method::DELETE, &format!("/api/mods/{m}/versions/{vid}"), json!({})).await;
+    let (code, _) = t
+        .send(
+            reqwest::Method::DELETE,
+            &format!("/api/mods/{m}/versions/{vid}"),
+            json!({}),
+        )
+        .await;
     assert_eq!(code, 200);
 }
 
 /// 本地检测、/models 探测、单/批量测活，以及带 `{0}` / `<color>` 占位符的试翻校验。
 #[tokio::test(flavor = "multi_thread")]
 async fn engines_probe_ping_and_placeholder_test() {
-    use axum::{Json, Router, routing::{get, post}};
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
 
     let mock_app = Router::new()
         .route(
@@ -521,7 +631,11 @@ async fn engines_probe_ping_and_placeholder_test() {
             json!({ "base_url": base_raw }),
         )
         .await;
-    assert_eq!((code, probed["ok"].as_bool()), (200, Some(true)), "{probed}");
+    assert_eq!(
+        (code, probed["ok"].as_bool()),
+        (200, Some(true)),
+        "{probed}"
+    );
     assert_eq!(probed["resolved_base_url"], base_v1);
     assert_eq!(probed["filtered_out"], 1);
     let models = probed["models"].as_array().unwrap();
@@ -537,13 +651,22 @@ async fn engines_probe_ping_and_placeholder_test() {
             json!({ "base_url": format!("http://{mock_addr}"), "models": ["deepseek-chat", "forbidden-model"] }),
         )
         .await;
-    assert_eq!((code, pinged["ok"].as_bool()), (200, Some(true)), "{pinged}");
+    assert_eq!(
+        (code, pinged["ok"].as_bool()),
+        (200, Some(true)),
+        "{pinged}"
+    );
     let results = pinged["results"].as_array().unwrap();
     assert_eq!(results[0]["ok"], true);
     assert!(results[0]["ms"].is_u64());
     assert_eq!(results[1]["ok"], false);
     assert_eq!(results[1]["error"]["code"], "auth");
-    assert!(results[1]["error"]["advice"].as_str().unwrap().contains("401"));
+    assert!(
+        results[1]["error"]["advice"]
+            .as_str()
+            .unwrap()
+            .contains("401")
+    );
 
     // 试翻校验：带 {0} / <color> 占位符
     let (code, tested) = t
@@ -559,7 +682,11 @@ async fn engines_probe_ping_and_placeholder_test() {
             }),
         )
         .await;
-    assert_eq!((code, tested["ok"].as_bool()), (200, Some(true)), "{tested}");
+    assert_eq!(
+        (code, tested["ok"].as_bool()),
+        (200, Some(true)),
+        "{tested}"
+    );
     assert_eq!(tested["placeholders_checked"], 3);
     assert_eq!(tested["placeholders_ok"], true);
     assert_eq!(
@@ -696,7 +823,11 @@ async fn auth_per_ip_ratelimit_and_per_device_sessions() {
     let http = reqwest::Client::new();
 
     // 未登录访问 /api/overview 必须 401
-    let r = http.get(format!("{base}/api/overview")).send().await.unwrap();
+    let r = http
+        .get(format!("{base}/api/overview"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status().as_u16(), 401);
 
     // 攻击者 IP 连续错 10 次触发 429
@@ -749,30 +880,69 @@ async fn auth_per_ip_ratelimit_and_per_device_sessions() {
 
     // 两台设备均可访问 /api/overview
     assert_eq!(
-        http.get(format!("{base}/api/overview")).header("cookie", &c1).send().await.unwrap().status().as_u16(),
+        http.get(format!("{base}/api/overview"))
+            .header("cookie", &c1)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
         200
     );
     assert_eq!(
-        http.get(format!("{base}/api/overview")).header("cookie", &c2).send().await.unwrap().status().as_u16(),
+        http.get(format!("{base}/api/overview"))
+            .header("cookie", &c2)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
         200
     );
 
     // 设备 1 登出后，服务端立刻吊销 c1，但 c2 仍然有效
-    http.post(format!("{base}/api/auth/logout")).header("cookie", &c1).send().await.unwrap();
+    http.post(format!("{base}/api/auth/logout"))
+        .header("cookie", &c1)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(
-        http.get(format!("{base}/api/overview")).header("cookie", &c1).send().await.unwrap().status().as_u16(),
+        http.get(format!("{base}/api/overview"))
+            .header("cookie", &c1)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
         401
     );
     assert_eq!(
-        http.get(format!("{base}/api/overview")).header("cookie", &c2).send().await.unwrap().status().as_u16(),
+        http.get(format!("{base}/api/overview"))
+            .header("cookie", &c2)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
         200
     );
 
     // logout-all 吊销剩余全部设备
-    let r = http.post(format!("{base}/api/auth/logout-all")).header("cookie", &c2).send().await.unwrap();
+    let r = http
+        .post(format!("{base}/api/auth/logout-all"))
+        .header("cookie", &c2)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status().as_u16(), 200);
     assert_eq!(
-        http.get(format!("{base}/api/overview")).header("cookie", &c2).send().await.unwrap().status().as_u16(),
+        http.get(format!("{base}/api/overview"))
+            .header("cookie", &c2)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
         401
     );
 }
@@ -1031,7 +1201,10 @@ async fn units_translate_v1_glossary_exact_short_circuit_and_no_tm_pollution() {
 
     // 3) Verify glossary hits did NOT pollute tm_entry.
     let (_, ov) = t.get("/api/overview").await;
-    assert_eq!(ov["tm_count"], 0, "glossary short-circuit must not write tm_entry");
+    assert_eq!(
+        ov["tm_count"], 0,
+        "glossary short-circuit must not write tm_entry"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1118,7 +1291,10 @@ async fn import_and_export_mod_zip_roundtrip() {
     let mut found_translation = false;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).unwrap();
-        if entry.enclosed_name().is_some_and(|p| p.extension().is_some_and(|e| e == "xml")) {
+        if entry
+            .enclosed_name()
+            .is_some_and(|p| p.extension().is_some_and(|e| e == "xml"))
+        {
             let mut xml = String::new();
             std::io::Read::read_to_string(&mut entry, &mut xml).unwrap();
             if xml.contains("能源核心") {
@@ -1126,7 +1302,10 @@ async fn import_and_export_mod_zip_roundtrip() {
             }
         }
     }
-    assert!(found_translation, "exported zip should contain translated XML");
+    assert!(
+        found_translation,
+        "exported zip should contain translated XML"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

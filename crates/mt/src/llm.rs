@@ -75,10 +75,7 @@ pub fn is_local_base_url(url: &str) -> bool {
 /// 判断 URL 路径部分是否已包含版本段或 `/openai`。
 fn has_version_segment(norm: &str) -> bool {
     let lower = norm.to_ascii_lowercase();
-    let after_scheme = lower
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(&lower);
+    let after_scheme = lower.split_once("://").map(|(_, r)| r).unwrap_or(&lower);
     let Some((_, path)) = after_scheme.split_once('/') else {
         return false;
     };
@@ -90,10 +87,7 @@ fn has_version_segment(norm: &str) -> bool {
         return true;
     }
     if let Some(rest) = last.strip_prefix('v') {
-        return rest
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_digit());
+        return rest.chars().next().is_some_and(|c| c.is_ascii_digit());
     }
     false
 }
@@ -299,7 +293,9 @@ fn parse_models_payload(v: &Value) -> Option<Vec<(String, Option<String>)>> {
     if let Some(arr) = v.get("data").and_then(|x| x.as_array()) {
         let mut out = Vec::new();
         for item in arr {
-            if let Some(id) = item.get("id").and_then(|x| x.as_str())
+            if let Some(id) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                out.push((id.trim().to_owned(), None));
+            } else if let Some(id) = item.get("id").and_then(|x| x.as_str())
                 && !id.trim().is_empty()
             {
                 let owned = item
@@ -315,7 +311,9 @@ fn parse_models_payload(v: &Value) -> Option<Vec<(String, Option<String>)>> {
     if let Some(arr) = v.as_array() {
         let mut out = Vec::new();
         for item in arr {
-            if let Some(id) = item.get("id").and_then(|x| x.as_str())
+            if let Some(id) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                out.push((id.trim().to_owned(), None));
+            } else if let Some(id) = item.get("id").and_then(|x| x.as_str())
                 && !id.trim().is_empty()
             {
                 out.push((id.trim().to_owned(), None));
@@ -371,7 +369,11 @@ pub async fn probe_models(
     if candidates.is_empty() {
         return Err(EngineError::Config("请先填写接口地址（Base URL）".into()));
     }
-    let timeout_secs = if is_local_base_url(raw_trimmed) { 30 } else { 15 };
+    let timeout_secs = if is_local_base_url(raw_trimmed) {
+        30
+    } else {
+        15
+    };
     let http = shared_llm_client();
 
     let mut last_degraded_reason: Option<String> = None;
@@ -418,14 +420,26 @@ pub async fn probe_models(
                 }
                 models.sort_by(|a, b| a.id.cmp(&b.id));
                 let normalized_from = (cand != raw_trimmed).then(|| raw_trimmed.to_owned());
+                let (degraded, warning) = if models.is_empty() {
+                    let msg = if filtered_out > 0 {
+                        format!(
+                            "接口返回了 {filtered_out} 个模型但均被识别为非对话模型，请直接手动输入模型名后点「测活」"
+                        )
+                    } else {
+                        "接口返回的模型列表为空，请直接手动输入模型名后点「测活」验证".into()
+                    };
+                    (true, Some(msg))
+                } else {
+                    (false, None)
+                };
                 return Ok(ProbeModelsResult {
                     resolved_base_url: cand.clone(),
                     normalized_from,
                     models,
                     total_raw,
                     filtered_out,
-                    degraded: false,
-                    warning: None,
+                    degraded,
+                    warning,
                 });
             }
             last_degraded_reason = Some("接口未返回标准模型列表，已自动降级为手动输入".into());
@@ -444,9 +458,9 @@ pub async fn probe_models(
                 let err = classify(resp, &[402]).await;
                 return Err(err);
             }
-            403 | 404 | 405 | 501 => {
+            400 | 403 | 404 | 405 | 501 => {
                 last_degraded_reason = Some(format!(
-                    "该服务商未开放 /models 列表（HTTP {status}），已自动降级，请直接手动输入模型名"
+                    "该服务商未开放 /models 列表（HTTP {status}），已自动降级，请直接手动输入模型名后点「测活」"
                 ));
                 continue;
             }
@@ -490,7 +504,11 @@ pub async fn ping_model(
     if model.trim().is_empty() {
         return Err(EngineError::Config("请先填写或选择模型名".into()));
     }
-    let timeout_secs = if is_local_base_url(raw_trimmed) { 30 } else { 20 };
+    let timeout_secs = if is_local_base_url(raw_trimmed) {
+        30
+    } else {
+        20
+    };
     let http = shared_llm_client();
 
     let mut last_err: Option<EngineError> = None;
@@ -560,7 +578,7 @@ pub async fn ping_model(
 }
 
 /// 提示词版本：改提示词时加一，让旧缓存失效。
-pub const PROMPT_VERSION: u32 = 2;
+pub const PROMPT_VERSION: u32 = 3;
 
 /// 一条精修 / 翻译任务。文本里的占位符已遮罩成 `⟦n⟧`。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -756,7 +774,9 @@ fn salvage_truncated_json(s: &str) -> Option<Out> {
     if items.is_empty() {
         None
     } else {
-        Some(Out { translations: items })
+        Some(Out {
+            translations: items,
+        })
     }
 }
 
@@ -840,7 +860,7 @@ impl OpenAiCompat {
              3. If `candidates` are provided, refine them for accuracy and naturalness; otherwise translate directly.\n\
              4. If `problem` is provided, fix that issue from the previous attempt.\n\
              5. Keep UI labels concise; use noun phrases without trailing periods for item/skill/faction names; preserve line breaks and leading/trailing spaces.\n\
-             6. `nearby` and `related` entries are read-only context for disambiguation; never translate them or merge descriptions into names.\n\
+             6. ONLY translate each item's `source` field. `mod`, `mod_brief`, `key`, `nearby`, and `related` are read-only metadata/context for disambiguation; NEVER translate them, copy them into `text`, or merge descriptions into names.\n\
              7. Return ONLY valid JSON: {{\"translations\":[{{\"id\":\"...\",\"text\":\"...\"}}]}} with exactly one entry per input id and no commentary.",
             lang_name(source_lang),
             lang_name(target_lang)
@@ -851,7 +871,12 @@ impl OpenAiCompat {
         if let Some(g) = &ctx.game {
             p.push_str(&format!("\nGame: {g}"));
         }
-        if let Some(gb) = ctx.game_brief.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(gb) = ctx
+            .game_brief
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             p.push_str(&format!("\nGame overview: {gb}"));
         }
         p
@@ -860,10 +885,20 @@ impl OpenAiCompat {
     /// 构造 user JSON 载荷：携带每批动态上下文（mod 名、本批命中术语、相似译例）与待译条目。
     pub fn build_user_payload(items: &[Item], ctx: &Context) -> Value {
         let mut obj = serde_json::Map::new();
-        if let Some(m) = ctx.mod_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(m) = ctx
+            .mod_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             obj.insert("mod".into(), json!(m));
         }
-        if let Some(brief) = ctx.mod_brief.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(brief) = ctx
+            .mod_brief
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             obj.insert("mod_brief".into(), json!(brief));
         }
         if !ctx.terms.is_empty() {
@@ -893,8 +928,8 @@ impl OpenAiCompat {
             ctx,
             self.custom_prompt.as_deref(),
         );
-        let user = serde_json::to_string(&Self::build_user_payload(items, ctx))
-            .expect("序列化不会失败");
+        let user =
+            serde_json::to_string(&Self::build_user_payload(items, ctx)).expect("序列化不会失败");
         (sys, user)
     }
 
@@ -993,9 +1028,7 @@ impl OpenAiCompat {
             .as_str()
             .filter(|s| !s.trim().is_empty())
         {
-            return Err(EngineError::Refused(
-                refusal.chars().take(200).collect(),
-            ));
+            return Err(EngineError::Refused(refusal.chars().take(200).collect()));
         }
         let content = v["choices"][0]["message"]["content"]
             .as_str()
@@ -1044,8 +1077,12 @@ impl OpenAiCompat {
         instruction: Option<&str>,
     ) -> Result<(AssistResult, TokenUsage), EngineError> {
         let task = match mode {
-            "polish" => "对「当前译文」进行润色，使其更符合游戏本地化表达；给出 1~2 个更自然的版本。",
-            "explain" => "简明扼要地解释原文中的游戏语境、俚语、双关或难点（2~4 句话），再给出 1~2 个推荐译法。",
+            "polish" => {
+                "对「当前译文」进行润色，使其更符合游戏本地化表达；给出 1~2 个更自然的版本。"
+            }
+            "explain" => {
+                "简明扼要地解释原文中的游戏语境、俚语、双关或难点（2~4 句话），再给出 1~2 个推荐译法。"
+            }
             _ => "给出 3 种不同风格的候选译法（如：准确直译、地道自然、简洁干练），供校对挑选。",
         };
         let mut sys = format!(
@@ -1058,13 +1095,23 @@ impl OpenAiCompat {
         if let Some(g) = &ctx.game {
             sys.push_str(&format!("\n游戏：{g}"));
         }
-        if let Some(gb) = ctx.game_brief.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(gb) = ctx
+            .game_brief
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             sys.push_str(&format!("\n游戏官方背景：{gb}"));
         }
         if let Some(m) = &ctx.mod_name {
             sys.push_str(&format!("，Mod：{m}"));
         }
-        if let Some(brief) = ctx.mod_brief.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(brief) = ctx
+            .mod_brief
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             sys.push_str(&format!("\nMod 背景与风格说明：{brief}"));
         }
         if !ctx.terms.is_empty() {
@@ -1198,20 +1245,30 @@ impl OpenAiCompat {
         let mut sys = format!(
             "你是资深游戏本地化审校专家（{source_lang} → {target_lang}）。\n\
              请结合下方游戏背景、Mod 背景与术语表，审阅这批已译条目。\n\
-             只挑出**确实存在明显问题**的条目（严重机翻腔/生硬、明显误译或漏译、违反术语表、与游戏/Mod 世界观或口吻明显冲突）。\n\
+             只挑出**确实存在明显问题**的条目（严重机翻腔/生硬、明显误译或漏译、误把 mod 名或 key 当成原文翻译、违反术语表、与游戏/Mod 世界观或口吻明显冲突）。\n\
              译文准确自然的条目绝对不要列出；如果整批都没问题，返回空数组 {{\"flags\":[]}}。\n\
              只返回一个 JSON 对象：{{\"flags\":[{{\"id\":条目数字ID,\"reason\":\"简短问题点（15字内）\",\"suggestion\":\"建议译文\"}}]}}"
         );
         if let Some(g) = &ctx.game {
             sys.push_str(&format!("\n游戏：{g}"));
         }
-        if let Some(gb) = ctx.game_brief.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(gb) = ctx
+            .game_brief
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             sys.push_str(&format!("\n游戏官方背景：{gb}"));
         }
         if let Some(m) = &ctx.mod_name {
             sys.push_str(&format!("，Mod：{m}"));
         }
-        if let Some(brief) = ctx.mod_brief.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(brief) = ctx
+            .mod_brief
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             sys.push_str(&format!("\nMod 背景与风格说明：{brief}"));
         }
         if !ctx.terms.is_empty() {
@@ -1735,7 +1792,9 @@ mod tests {
             .respond_with(ResponseTemplate::new(404))
             .mount(&s)
             .await;
-        let r = probe_models(&format!("{}/v1", s.uri()), None, None).await.unwrap();
+        let r = probe_models(&format!("{}/v1", s.uri()), None, None)
+            .await
+            .unwrap();
         assert!(r.degraded);
         assert!(r.models.is_empty());
         assert!(r.warning.is_some());
@@ -1749,7 +1808,9 @@ mod tests {
             .respond_with(reply("OK"))
             .mount(&s)
             .await;
-        let (ms, resolved) = ping_model(&s.uri(), "gpt-4o-mini", Some("sk"), None).await.unwrap();
+        let (ms, resolved) = ping_model(&s.uri(), "gpt-4o-mini", Some("sk"), None)
+            .await
+            .unwrap();
         assert!(ms < 5000);
         assert_eq!(resolved, format!("{}/v1", s.uri()));
     }
@@ -1780,15 +1841,16 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .and(wiremock::matchers::body_string_contains("\"max_tokens\""))
-            .respond_with(
-                ResponseTemplate::new(400)
-                    .set_body_string("Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead."),
-            )
+            .respond_with(ResponseTemplate::new(400).set_body_string(
+                "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead.",
+            ))
             .mount(&s)
             .await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .and(wiremock::matchers::body_string_contains("\"max_completion_tokens\":16"))
+            .and(wiremock::matchers::body_string_contains(
+                "\"max_completion_tokens\":16",
+            ))
             .respond_with(reply("HP: {0}"))
             .mount(&s)
             .await;

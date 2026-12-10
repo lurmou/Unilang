@@ -307,10 +307,7 @@ const BUILTIN: &[(&str, &str)] = &[
         "barotrauma.toml",
         include_str!("../../../profiles/barotrauma.toml"),
     ),
-    (
-        "kenshi.toml",
-        include_str!("../../../profiles/kenshi.toml"),
-    ),
+    ("kenshi.toml", include_str!("../../../profiles/kenshi.toml")),
     (
         "minecraft.toml",
         include_str!("../../../profiles/minecraft.toml"),

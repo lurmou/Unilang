@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { api, downloadModZip, pickPath } from '../lib/api';
-  import { app, go, submit, toast } from '../lib/app.svelte';
+  import { activeGameLabel, app, go, setActiveGame, submit, toast, workspaceMods } from '../lib/app.svelte';
   import { originLabel, t, tr, unitStateLabel } from '../lib/i18n.svelte';
   import Icon from '../lib/Icon.svelte';
   import StatusPill from '../lib/StatusPill.svelte';
@@ -20,12 +20,17 @@
 
   let { modId }: { modId?: number } = $props();
 
-  // ── mod 列表 ──
+  // ── mod 列表（按当前激活的游戏工作台筛选）──
   let modQuery = $state('');
+  const wsMods = $derived(workspaceMods());
+  const wsLabel = $derived(activeGameLabel());
   const mods = $derived(
-    (app.overview?.mods ?? []).filter((m) => !modQuery.trim() || m.name.toLowerCase().includes(modQuery.trim().toLowerCase())),
+    wsMods.filter((m) => !modQuery.trim() || m.name.toLowerCase().includes(modQuery.trim().toLowerCase())),
   );
   const mod = $derived(app.overview?.mods.find((m) => m.id === modId));
+  const selectMods = $derived(
+    mod && !wsMods.some((m) => m.id === mod.id) ? [mod, ...wsMods] : wsMods,
+  );
 
   // ── 筛选与按 Mod 记忆进度 ──
   const ACTIVE: UnitState[] = ['untranslated', 'draft', 'translated', 'reviewed', 'final', 'needs_review'];
@@ -1759,8 +1764,14 @@
 <div class="ed" class:compact class:bottom={layout === 'bottom'} class:nomods={!modsOpen} class:mob-editing={mobileEdit}>
   {#if modsOpen}
     <aside class="mods">
+      {#if app.activeGame !== 'all'}
+        <div class="ws-bar row">
+          <span class="ws-tag grow">{wsLabel} · {wsMods.length}</span>
+          <button class="ws-clr" onclick={() => setActiveGame('all')} title={tr('切换到全部游戏工作台', 'Show all games')}>{t('common.all')}</button>
+        </div>
+      {/if}
       <div class="pad row">
-        <input class="input grow" bind:value={modQuery} placeholder={tr('搜索 mod…', 'Search mods…')} aria-label={tr('搜索 mod', 'Search mods')} />
+        <input class="input grow" bind:value={modQuery} placeholder={wsLabel ? tr(`搜索 ${wsLabel} mod…`, `Search ${wsLabel} mods…`) : tr('搜索 mod…', 'Search mods…')} aria-label={tr('搜索 mod', 'Search mods')} />
         <button class="ib sm box" onclick={() => (modsOpen = false)} title={tr('收起左侧 Mod 列表', 'Collapse mod list')} aria-label={tr('收起 Mod 列表', 'Collapse mod list')}><Icon name="panel-close" size={14} /></button>
       </div>
       {#each mods as m (m.id)}
@@ -1789,7 +1800,7 @@
         {#if !modsOpen}
           <button class="ib sm box" onclick={() => (modsOpen = true)} title="展开 Mod 列表" aria-label="展开 Mod 列表"><Icon name="panel-left" size={14} /></button>
           <select class="cmpsel" value={String(modId)} onchange={(e) => (location.hash = '#/mod/' + (e.currentTarget as HTMLSelectElement).value)} aria-label="切换 Mod">
-            {#each app.overview?.mods ?? [] as m (m.id)}<option value={String(m.id)}>{m.name}</option>{/each}
+            {#each selectMods as m (m.id)}<option value={String(m.id)}>{m.name}</option>{/each}
           </select>
         {/if}
         {#each filters as f}
@@ -2649,6 +2660,10 @@
   .seg .btn:last-child { border-radius: 0 6px 6px 0; }
   .chip.excl { border-style: dashed; }
   .mods { border-right: 1px solid var(--border); overflow: auto; background: var(--panel); }
+  .ws-bar { padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--accent-bg); font-size: 12px; gap: 6px; }
+  .ws-tag { color: var(--accent); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ws-clr { border: 1px solid var(--border); background: var(--panel); color: var(--muted); border-radius: 5px; padding: 1px 7px; font-size: 11px; cursor: pointer; }
+  .ws-clr:hover { color: var(--text); border-color: var(--accent); }
   .pad { padding: 8px; }
   .m { display: block; padding: 9px 12px; border-bottom: 1px solid var(--border); color: inherit; text-decoration: none; }
   .m:hover { background: var(--panel2); }

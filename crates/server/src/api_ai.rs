@@ -98,13 +98,18 @@ fn build_unit_ai_context(
             examples.push((best.hit.source, best.hit.target));
         }
     }
-    let related_snippets: Vec<String> = related_for_unit(s, mod_id, &m.game_id, unit_id, &view.key)?
-        .into_iter()
-        .take(2)
-        .map(|(u, er)| {
-            unilang_ops::translate::format_related_snippet(er.label, &u.source, u.text.as_deref())
-        })
-        .collect();
+    let related_snippets: Vec<String> =
+        related_for_unit(s, mod_id, &m.game_id, unit_id, &view.key)?
+            .into_iter()
+            .take(2)
+            .map(|(u, er)| {
+                unilang_ops::translate::format_related_snippet(
+                    er.label,
+                    &u.source,
+                    u.text.as_deref(),
+                )
+            })
+            .collect();
     let game_brief = s.game_brief(&m.game_id)?;
     let mod_brief = s.mod_brief(mod_id)?;
     Ok(UnitAiContext {
@@ -198,10 +203,9 @@ pub(crate) async fn unit_prompt(
             &ctx,
             picked.as_ref().and_then(|e| e.system_prompt.as_deref()),
         );
-        let user = serde_json::to_string_pretty(&unilang_mt::llm::OpenAiCompat::build_user_payload(
-            &[item],
-            &ctx,
-        ))
+        let user = serde_json::to_string_pretty(
+            &unilang_mt::llm::OpenAiCompat::build_user_payload(&[item], &ctx),
+        )
         .unwrap_or_else(|_| "{}".into());
         let est_tokens = estimate_tokens(&sys) + estimate_tokens(&user);
         Ok(json!({
@@ -246,7 +250,10 @@ pub(crate) struct ConcordanceQuery {
     limit: Option<usize>,
 }
 
-pub(crate) async fn concordance_search(State(st): S, Query(q): Query<ConcordanceQuery>) -> R<Value> {
+pub(crate) async fn concordance_search(
+    State(st): S,
+    Query(q): Query<ConcordanceQuery>,
+) -> R<Value> {
     let v = db_read(&st, move |s, _| {
         let hits = s.search_concordance(&q.q, q.mod_id, q.limit.unwrap_or(30))?;
         let items: Vec<Value> = hits
@@ -421,19 +428,16 @@ pub(crate) async fn mod_terms_ai_extract(
             )
         })?;
         let l = unilang_ops::terms::Langs::new(&sl, &tl);
-        let existing: std::collections::HashSet<String> = unilang_ops::terms::list(
-            s,
-            &unilang_ops::terms::Scope::Mod(id),
-            &l,
-        )?
-        .into_iter()
-        .chain(unilang_ops::terms::list(
-            s,
-            &unilang_ops::terms::Scope::Game(m.game_id.clone()),
-            &l,
-        )?)
-        .map(|r| r.term.source.to_lowercase())
-        .collect();
+        let existing: std::collections::HashSet<String> =
+            unilang_ops::terms::list(s, &unilang_ops::terms::Scope::Mod(id), &l)?
+                .into_iter()
+                .chain(unilang_ops::terms::list(
+                    s,
+                    &unilang_ops::terms::Scope::Game(m.game_id.clone()),
+                    &l,
+                )?)
+                .map(|r| r.term.source.to_lowercase())
+                .collect();
         Ok((picked, m.game_id, m.name, sl, tl, samples, existing))
     })
     .await?;
@@ -544,7 +548,12 @@ pub(crate) async fn mod_brief_fetch_steam(
     let want_wid = body.and_then(|Json(b)| b.workshop_id);
     let wid = db_read(&st, move |s, _| {
         s.get_mod(id)?.ok_or_else(|| not_found("mod"))?;
-        let found = want_wid.or_else(|| s.mod_source(id).ok().flatten().and_then(|ms| ms.workshop_id));
+        let found = want_wid.or_else(|| {
+            s.mod_source(id)
+                .ok()
+                .flatten()
+                .and_then(|ms| ms.workshop_id)
+        });
         found.ok_or_else(|| {
             ApiError(
                 StatusCode::BAD_REQUEST,
@@ -553,13 +562,24 @@ pub(crate) async fn mod_brief_fetch_steam(
         })
     })
     .await?;
-    let list = unilang_sync::webapi::published_file_details(unilang_sync::webapi::DEFAULT_BASE, &[wid])
-        .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("拉取 Steam 工坊简介失败：{e}")))?;
+    let list =
+        unilang_sync::webapi::published_file_details(unilang_sync::webapi::DEFAULT_BASE, &[wid])
+            .await
+            .map_err(|e| {
+                ApiError(
+                    StatusCode::BAD_GATEWAY,
+                    format!("拉取 Steam 工坊简介失败：{e}"),
+                )
+            })?;
     let item = list
         .into_iter()
         .find(|d| d.id == wid && d.found)
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("Steam 创意工坊条目 #{wid} 不存在或未公开")))?;
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                format!("Steam 创意工坊条目 #{wid} 不存在或未公开"),
+            )
+        })?;
     let title = item.title.unwrap_or_default();
     let desc = item
         .description
@@ -607,12 +627,20 @@ pub(crate) async fn game_brief_fetch_steam(
         .ok_or_else(|| {
             ApiError(
                 StatusCode::BAD_REQUEST,
-                format!("游戏 `{game_id}` 没有配置 Steam AppID，请手动输入 AppID 或直接编写游戏背景"),
+                format!(
+                    "游戏 `{game_id}` 没有配置 Steam AppID，请手动输入 AppID 或直接编写游戏背景"
+                ),
             )
         })?;
-    let brief = unilang_sync::webapi::store_app_brief(unilang_sync::webapi::DEFAULT_STORE_BASE, appid)
-        .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("拉取 Steam 商店官方简介失败：{e}")))?;
+    let brief =
+        unilang_sync::webapi::store_app_brief(unilang_sync::webapi::DEFAULT_STORE_BASE, appid)
+            .await
+            .map_err(|e| {
+                ApiError(
+                    StatusCode::BAD_GATEWAY,
+                    format!("拉取 Steam 商店官方简介失败：{e}"),
+                )
+            })?;
     Ok(Json(json!({ "appid": appid, "brief": brief })))
 }
 
@@ -631,19 +659,16 @@ pub(crate) async fn mod_terms_frequent(State(st): S, AxPath(id): AxPath<i64>) ->
             })
             .unwrap_or_else(|| ("en".into(), "zh-Hans".into()));
         let l = unilang_ops::terms::Langs::new(&sl, &tl);
-        let existing: std::collections::HashSet<String> = unilang_ops::terms::list(
-            s,
-            &unilang_ops::terms::Scope::Mod(id),
-            &l,
-        )?
-        .into_iter()
-        .chain(unilang_ops::terms::list(
-            s,
-            &unilang_ops::terms::Scope::Game(m.game_id.clone()),
-            &l,
-        )?)
-        .map(|r| r.term.source.to_lowercase())
-        .collect();
+        let existing: std::collections::HashSet<String> =
+            unilang_ops::terms::list(s, &unilang_ops::terms::Scope::Mod(id), &l)?
+                .into_iter()
+                .chain(unilang_ops::terms::list(
+                    s,
+                    &unilang_ops::terms::Scope::Game(m.game_id.clone()),
+                    &l,
+                )?)
+                .map(|r| r.term.source.to_lowercase())
+                .collect();
 
         let page = s.browse_units(
             id,
@@ -677,10 +702,7 @@ pub(crate) async fn mod_terms_frequent(State(st): S, AxPath(id): AxPath<i64>) ->
                 entry.2 = Some(t.to_owned());
             }
         }
-        let mut list: Vec<_> = counts
-            .into_values()
-            .filter(|(_, c, _)| *c >= 2)
-            .collect();
+        let mut list: Vec<_> = counts.into_values().filter(|(_, c, _)| *c >= 2).collect();
         list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.len().cmp(&b.0.len())));
         list.truncate(50);
         let terms: Vec<Value> = list
@@ -706,10 +728,7 @@ pub(crate) struct DetectFolderBody {
 }
 
 /// 拖入文件夹后自动识别所属游戏配置与可翻译文件数。
-pub(crate) async fn detect_mod_folder(
-    State(st): S,
-    Json(b): Json<DetectFolderBody>,
-) -> R<Value> {
+pub(crate) async fn detect_mod_folder(State(st): S, Json(b): Json<DetectFolderBody>) -> R<Value> {
     let raw = b.path.trim().trim_matches('"').to_owned();
     let reg = st.reg.clone();
     let v = tokio::task::spawn_blocking(move || {
@@ -787,10 +806,7 @@ fn placeholders_broken(masker: &unilang_mt::Masker, source: &str, target: &str) 
 /// `POST /api/qa/rescan`: 零 Token 存量体检 + TM 排毒。
 /// 按 Mod 分片短锁扫描，跳过 `locked` / `reviewed` / `final`，默认仅对近零误报硬伤
 /// （`TermForbidden`、占位符损坏、整句未译/异常复读）标 `doubt = true`。
-pub(crate) async fn qa_rescan(
-    State(st): S,
-    Json(req): Json<QaRescanBody>,
-) -> R<Value> {
+pub(crate) async fn qa_rescan(State(st): S, Json(req): Json<QaRescanBody>) -> R<Value> {
     let st_bg = st.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
         let filter_game = req
@@ -807,9 +823,10 @@ pub(crate) async fn qa_rescan(
             .map(unilang_core::lang::canonical);
 
         let target_mods: Vec<(i64, String, String)> = {
-            let store = st_bg.db.lock().map_err(|_| {
-                ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into())
-            })?;
+            let store = st_bg
+                .db
+                .lock()
+                .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into()))?;
             if let Some(mid) = req.mod_id {
                 let m = store
                     .get_mod(mid)
@@ -980,9 +997,7 @@ pub(crate) async fn qa_rescan(
                         placeholders_broken(&masker, &row.source, &row.target)
                             || unilang_termbase::check(&matcher, &row.source, &row.target)
                                 .iter()
-                                .any(|v| {
-                                    matches!(v, unilang_termbase::Violation::Forbidden { .. })
-                                })
+                                .any(|v| matches!(v, unilang_termbase::Violation::Forbidden { .. }))
                     })
                     .map(|row| row.id)
                     .collect();

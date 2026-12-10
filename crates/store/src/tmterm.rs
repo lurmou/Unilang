@@ -236,18 +236,20 @@ impl Store {
         game_id: &str,
         keep_target: &str,
     ) -> Result<usize> {
-        Ok(self.conn.prepare_cached(
-            "DELETE FROM tm_entry
+        Ok(self
+            .conn
+            .prepare_cached(
+                "DELETE FROM tm_entry
              WHERE norm_hash = ?1 AND source_lang = ?2 AND target_lang = ?3
                AND game_id = ?4 AND target != ?5 AND quality = 'translated'",
-        )?
-        .execute(params![
-            norm_hash,
-            source_lang,
-            target_lang,
-            game_id,
-            keep_target
-        ])?)
+            )?
+            .execute(params![
+                norm_hash,
+                source_lang,
+                target_lang,
+                game_id,
+                keep_target
+            ])?)
     }
 
     /// 批量将未锁定且非 `reviewed`/`final` 的译文标为 `doubt = 1`（返回实际变更条数）。
@@ -484,11 +486,11 @@ impl Store {
 
     /// 一个范围里有多少条术语（不分语言）。
     pub fn term_count(&self, scope: &str) -> Result<u64> {
-        let n: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM term WHERE scope = ?1", [scope], |r| {
-                r.get(0)
-            })?;
+        let n: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM term WHERE scope = ?1", [scope], |r| {
+                    r.get(0)
+                })?;
         Ok(n as u64)
     }
 

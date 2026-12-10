@@ -480,8 +480,8 @@ impl Store {
             .unwrap_or_else(|_| path.to_path_buf())
             .to_string_lossy()
             .into_owned();
-        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
         conn.pragma_update(None, "query_only", "ON")?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
@@ -523,9 +523,9 @@ impl Store {
         let units: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM unit", [], |r| r.get(0))?;
-        let translations: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM translation", [], |r| r.get(0))?;
+        let translations: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM translation", [], |r| r.get(0))?;
         Ok((mods, units, translations))
     }
 
@@ -599,7 +599,8 @@ impl Store {
                 supported,
             });
         }
-        if version > 0 && version < supported
+        if version > 0
+            && version < supported
             && let Some(p) = db_path
         {
             self.auto_backup_before_migration(p, version, supported);

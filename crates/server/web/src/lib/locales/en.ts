@@ -197,7 +197,7 @@ export const en: Record<MessageKey, string> = {
   'board.importModTitle': 'Import mod from local folder',
   'board.tmRebuild': 'Rebuild TM',
   'board.tmRebuildTitle': 'Rebuild Translation Memory from all existing translations',
-  'board.filterByGame': 'Filter by game',
+  'board.filterByGame': 'Active game workspace',
   'board.totalSummary': '{mods} mods · {chars} chars',
   'board.modFolderPlaceholder': 'Mod folder path',
   'board.pickFolder': 'Pick Mod Folder',
@@ -437,6 +437,11 @@ export const en: Record<MessageKey, string> = {
   'engines.testing': 'Testing…',
   'engines.resetSample': 'Reset Sample',
   'engines.dupModel': 'Add Another Model',
+  'engines.recRegion': 'Region',
+  'engines.recGlobal': 'Global (Default)',
+  'engines.recCn': 'Mainland China',
+  'engines.recHintGlobal': 'Prioritizes services broadly available across most countries. Switch region if you need direct-connect local services.',
+  'engines.recHintCn': 'Prioritizes services directly accessible in Mainland China without a proxy.',
 
   // Editor modals & common controls
   'editor.shortcutsTitle': 'Keyboard Shortcuts (Click to customize)',

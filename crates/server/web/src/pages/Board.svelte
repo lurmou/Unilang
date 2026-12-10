@@ -1,6 +1,6 @@
 <script lang="ts">
   import { api, downloadModZip, pickPath, uploadModZip } from '../lib/api';
-  import { app, go, submit, toast, trackAutoOpenJob } from '../lib/app.svelte';
+  import { app, go, setActiveGame, submit, toast, trackAutoOpenJob, workspaceGames, workspaceMods } from '../lib/app.svelte';
   import { t, type MessageKey } from '../lib/i18n.svelte';
   import Icon from '../lib/Icon.svelte';
   import StatusPill from '../lib/StatusPill.svelte';
@@ -19,33 +19,7 @@
   ];
 
   const allMods = $derived(app.overview?.mods ?? []);
-
-  function readInitialGameFilter(): string {
-    try {
-      const searchGame = new URLSearchParams(window.location.search).get('game');
-      if (searchGame) return searchGame.trim().toLowerCase();
-      const hash = window.location.hash || '';
-      const qIdx = hash.indexOf('?');
-      if (qIdx >= 0) {
-        const hashGame = new URLSearchParams(hash.slice(qIdx + 1)).get('game');
-        if (hashGame) return hashGame.trim().toLowerCase();
-      }
-      return localStorage.getItem('unilang.board.game') || 'all';
-    } catch {
-      return 'all';
-    }
-  }
-
-  let selectedGame = $state<string>(readInitialGameFilter());
-
-  function setGameFilter(gameId: string) {
-    selectedGame = gameId;
-    try {
-      localStorage.setItem('unilang.board.game', gameId);
-    } catch {
-      // ignore storage errors
-    }
-  }
+  const selectedGame = $derived(app.activeGame);
 
   const gameNameMap = $derived.by(() => {
     const map = new Map<string, string>();
@@ -55,38 +29,8 @@
     return map;
   });
 
-  const gameChoices = $derived.by(() => {
-    const counts = new Map<string, number>();
-    for (const m of allMods) {
-      const id = (m.game_id || '').toLowerCase();
-      if (!id) continue;
-      counts.set(id, (counts.get(id) ?? 0) + 1);
-    }
-    return Array.from(counts.entries())
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .map(([id, count]) => ({
-        id,
-        label: gameNameMap.get(id) ?? id,
-        count,
-      }));
-  });
-
-  // If persisted game no longer has any mods, fall back to 'all'.
-  $effect(() => {
-    if (
-      selectedGame !== 'all' &&
-      allMods.length > 0 &&
-      !gameChoices.some((g) => g.id === selectedGame)
-    ) {
-      selectedGame = 'all';
-    }
-  });
-
-  const mods = $derived(
-    selectedGame === 'all'
-      ? allMods
-      : allMods.filter((m) => (m.game_id || '').toLowerCase() === selectedGame),
-  );
+  const gameChoices = $derived(workspaceGames());
+  const mods = $derived(workspaceMods());
   const activeGameId = $derived(
     selectedGame !== 'all'
       ? selectedGame
@@ -143,6 +87,11 @@
 
   let engines = $state<EngineRow[] | null>(null);
   let packs = $state<{ id: string; installed: boolean; error?: string }[]>([]);
+  const visiblePacks = $derived(
+    selectedGame === 'all'
+      ? packs
+      : packs.filter((p) => p.id.toLowerCase() === selectedGame),
+  );
 
   $effect(() => {
     void app.version;
@@ -173,6 +122,9 @@
   let showImport = $state(false);
   let impGame = $state('barotrauma');
   let impRoot = $state('');
+  $effect(() => {
+    if (app.activeGame !== 'all') impGame = app.activeGame;
+  });
   async function doImport() {
     if (!impRoot.trim()) return;
     await submit({ kind: 'import', game: impGame, root: impRoot.trim() });
@@ -227,7 +179,7 @@
     </div>
     <div class="stat">
       <div class="muted">{t('board.statPack')}</div>
-      {#each packs as p}
+      {#each visiblePacks as p}
         <div class="row"><span class="v sm" class:ok={p.installed}>{p.installed ? t('board.installed') : t('board.notInstalled')}</span><span class="muted">{p.id}{p.error ? ': ' + p.error : ''}</span></div>
       {:else}<div class="muted">—</div>{/each}
       <a href="#/play">{t('board.manage')}</a>
@@ -253,7 +205,7 @@
           class:active={selectedGame === 'all'}
           role="tab"
           aria-selected={selectedGame === 'all'}
-          onclick={() => setGameFilter('all')}
+          onclick={() => setActiveGame('all')}
         >{t('common.all')} <span class="gf-cnt">{allMods.length}</span></button>
         {#each gameChoices as g (g.id)}
           <button
@@ -261,7 +213,7 @@
             class:active={selectedGame === g.id}
             role="tab"
             aria-selected={selectedGame === g.id}
-            onclick={() => setGameFilter(g.id)}
+            onclick={() => setActiveGame(g.id)}
           >{g.label} <span class="gf-cnt">{g.count}</span></button>
         {/each}
       </div>

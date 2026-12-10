@@ -335,7 +335,15 @@ fn llm_refines_with_terms_and_retries_problems() {
         )),
     };
     let (mt_e, _) = fake("a", dict);
-    let rep = translate(&mut s, &p, id, &[mt_e], std::slice::from_ref(&llm), &Options::default()).unwrap();
+    let rep = translate(
+        &mut s,
+        &p,
+        id,
+        &[mt_e],
+        std::slice::from_ref(&llm),
+        &Options::default(),
+    )
+    .unwrap();
     assert_eq!(
         (rep.llm_filled, rep.mt_filled, rep.doubtful),
         (3, 0, 0),
@@ -419,7 +427,12 @@ fn llm_falls_back_to_next() {
             kind: Kind::Openai,
             ..cfg(name, None)
         },
-        engine: Rc::new(unilang_mt::llm::OpenAiCompat::new(name, uri, "m".into(), None)),
+        engine: Rc::new(unilang_mt::llm::OpenAiCompat::new(
+            name,
+            uri,
+            "m".into(),
+            None,
+        )),
     };
     let llms = [mk("main", bad.uri()), mk("backup", good.uri())];
     let rep = translate(&mut s, &p, id, &[], &llms, &Options::default()).unwrap();
@@ -618,8 +631,14 @@ fn only_doubt_retranslates_unlocked_doubt_clears_flag_and_purges_conflicting_tm(
     assert_eq!(rep.mt_filled, 1, "{rep:?}");
 
     let tr0 = s.translation(u0.id, "zh-Hans").unwrap().unwrap();
-    assert_eq!(tr0.text.as_deref(), Some(format!("新译:{}", u0.source).as_str()));
-    assert!(!tr0.status.doubt, "doubt should be cleared on clean retranslate");
+    assert_eq!(
+        tr0.text.as_deref(),
+        Some(format!("新译:{}", u0.source).as_str())
+    );
+    assert!(
+        !tr0.status.doubt,
+        "doubt should be cleared on clean retranslate"
+    );
 
     let tr1 = s.translation(u1.id, "zh-Hans").unwrap().unwrap();
     assert_eq!(tr1.text.as_deref(), Some("人工锁定译文"));
@@ -628,4 +647,165 @@ fn only_doubt_retranslates_unlocked_doubt_clears_flag_and_purges_conflicting_tm(
     let hits = s.tm_exact(&nh0, "en", "zh-Hans", &p.id).unwrap();
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert_eq!(hits[0].target, format!("新译:{}", u0.source));
+}
+
+#[test]
+fn sanitize_key_strips_kenshi_mod_filename() {
+    assert_eq!(
+        sanitize_key_for_llm("kenshi", "7:1535793-NPC enjoys more shopping.mod:name"),
+        "race:name"
+    );
+    assert_eq!(
+        sanitize_key_for_llm("kenshi", "2:100-DesertWeapons.mod:description"),
+        "weapon:description"
+    );
+    assert_eq!(
+        sanitize_key_for_llm("kenshi", "999:42-Foo.mod:text0"),
+        "type_999:text0"
+    );
+    assert_eq!(
+        sanitize_key_for_llm("barotrauma", "entityname.bandage"),
+        "entityname.bandage"
+    );
+}
+
+#[test]
+fn sanity_check_catches_low_end_model_failures_without_false_positives() {
+    // 1. Metadata leak
+    assert!(
+        sanity_check(
+            "@raid Skeleton",
+            "NPC enjoys more shopping.mod",
+            "en",
+            "zh-Hans",
+            "NPC enjoys more shopping"
+        )
+        .is_some()
+    );
+    assert!(
+        sanity_check(
+            "@raid Skeleton",
+            "NPC enjoys more shopping",
+            "en",
+            "zh-Hans",
+            "NPC enjoys more shopping"
+        )
+        .is_some()
+    );
+    // 2. Untranslated English echo
+    assert!(
+        sanity_check(
+            "Heavy Desert Armor",
+            "Heavy Desert Armor",
+            "en",
+            "zh-Hans",
+            "TestMod"
+        )
+        .is_some()
+    );
+    // Short all-caps / single code token should NOT be flagged
+    assert!(sanity_check("HP", "HP", "en", "zh-Hans", "TestMod").is_none());
+    // 3. Length explosion & truncation
+    assert!(
+        sanity_check(
+            "@raid Skeleton",
+            &"这是一段模型发散输出的超长解释说明文字".repeat(5),
+            "en",
+            "zh-Hans",
+            "TestMod"
+        )
+        .is_some()
+    );
+    assert!(sanity_check(&"This is a very long description of a legendary katana forged in the ancient Ashlands. ".repeat(2), "好", "en", "zh-Hans", "TestMod").is_some());
+    // 4. Severe repetition
+    assert!(
+        sanity_check(
+            "Hello world",
+            "啊啊啊啊啊啊啊啊",
+            "en",
+            "zh-Hans",
+            "TestMod"
+        )
+        .is_some()
+    );
+    assert!(
+        sanity_check(
+            "Hello world",
+            "你好你好你好你好你好",
+            "en",
+            "zh-Hans",
+            "TestMod"
+        )
+        .is_some()
+    );
+    // Normal valid translations pass cleanly
+    assert!(
+        sanity_check(
+            "@raid Skeleton",
+            "袭击骨人",
+            "en",
+            "zh-Hans",
+            "NPC enjoys more shopping"
+        )
+        .is_none()
+    );
+    assert!(sanity_check("Wait...", "等等……", "en", "zh-Hans", "TestMod").is_none());
+}
+
+#[test]
+fn tm_exact_short_circuits_and_emits_progress() {
+    let (_d, mut s, p, id) = setup();
+    let res = s.resources(id).unwrap();
+    let units = s.units(res[0].id).unwrap();
+    let u0 = &units[0];
+    let nh0 = unilang_tm::norm_hash(&u0.source);
+    let norm0 = unilang_tm::normalize(&u0.source);
+    s.tm_upsert(&unilang_store::TmNew {
+        source_lang: "en",
+        target_lang: "zh-Hans",
+        source: &u0.source,
+        norm: &norm0,
+        norm_hash: &nh0,
+        target: "记忆精确译文",
+        game_id: &p.id,
+        mod_name: Some("DemoMod"),
+        key: Some(&u0.key),
+        quality: "reviewed",
+        origin: "human",
+    })
+    .unwrap();
+
+    let calls = Rc::new(RefCell::new(0usize));
+    let calls_ref = calls.clone();
+    let mt = vec![MtEngine {
+        config: cfg("m1", None),
+        engine: Rc::new(Fake {
+            id: "m1".into(),
+            style: MaskStyle::Brackets,
+            f: Box::new(move |x| {
+                *calls_ref.borrow_mut() += 1;
+                Ok(format!("机翻:{x}"))
+            }),
+            calls: RefCell::new(0),
+        }),
+    }];
+    let events = Arc::new(std::sync::Mutex::new(Vec::<(usize, usize, String)>::new()));
+    let events_ref = events.clone();
+    let opts = Options {
+        on_progress: Some(ProgressHook(Arc::new(move |done, total, detail| {
+            events_ref.lock().unwrap().push((done, total, detail));
+        }))),
+        ..Default::default()
+    };
+    let rep = translate(&mut s, &p, id, &mt, &[], &opts).unwrap();
+    assert_eq!(rep.tm_filled, 1, "{rep:?}");
+    assert_eq!(rep.mt_filled, units.len() - 1, "{rep:?}");
+    assert_eq!(*calls.borrow(), units.len() - 1);
+    let tr0 = s.translation(u0.id, "zh-Hans").unwrap().unwrap();
+    assert_eq!(tr0.text.as_deref(), Some("记忆精确译文"));
+    assert_eq!(tr0.origin.as_deref(), Some("tm"));
+    let prog = events.lock().unwrap();
+    assert!(!prog.is_empty(), "progress hook should fire");
+    assert_eq!(prog.last().unwrap().0, units.len());
+    assert_eq!(prog.last().unwrap().1, units.len());
 }

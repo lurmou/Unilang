@@ -987,7 +987,10 @@ type EnginePick = (Option<Vec<String>>, Option<String>, bool, bool);
 fn select_engines(
     cfg: &unilang_mt::EnginesConfig,
     pick: EnginePick,
-) -> Result<(Vec<ops::translate::MtEngine>, Vec<ops::translate::LlmEngine>)> {
+) -> Result<(
+    Vec<ops::translate::MtEngine>,
+    Vec<ops::translate::LlmEngine>,
+)> {
     let (mt, llm, no_llm, no_mt) = pick;
     let (mt, llm, notes) = ops::env::select_engines(
         cfg,

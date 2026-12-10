@@ -323,10 +323,10 @@ pub async fn serve(
     let store = Store::open(&cfg.db).with_context(|| format!("打开数据库 {}", cfg.db.display()))?;
     let mut read_pool = Vec::with_capacity(4);
     for _ in 0..4 {
-        read_pool.push(Mutex::new(
-            Store::open_readonly(&cfg.db)
-                .with_context(|| format!("打开只读数据库 {}", cfg.db.display()))?,
-        ));
+        read_pool
+            .push(Mutex::new(Store::open_readonly(&cfg.db).with_context(
+                || format!("打开只读数据库 {}", cfg.db.display()),
+            )?));
     }
     let settings_path = cfg.data_dir.join("settings.toml");
     let settings = Settings::load(&settings_path)?;
@@ -411,7 +411,11 @@ pub async fn serve(
             "Unilang 服务已启动：http://{addr}/ (v{}, mode={}, auth={})",
             env!("CARGO_PKG_VERSION"),
             if server_mode { "server" } else { "local" },
-            if password.is_some() { "password" } else { "none" },
+            if password.is_some() {
+                "password"
+            } else {
+                "none"
+            },
         ));
     }
     let idle_notify = Arc::new(tokio::sync::Notify::new());
@@ -433,9 +437,7 @@ pub async fn serve(
                     .map(|j| j.has_active())
                     .unwrap_or(false);
                 if !has_main_job && !st_idle.eco_jobs.has_active() {
-                    diag::log_info(&format!(
-                        "Unilang 无头服务连续 {mins} 分钟空闲，优雅退出"
-                    ));
+                    diag::log_info(&format!("Unilang 无头服务连续 {mins} 分钟空闲，优雅退出"));
                     notify.notify_one();
                     break;
                 }

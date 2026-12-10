@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api } from './lib/api';
-  import { activeJobs, app, doLogin, doLogout, go, start, submit, toast } from './lib/app.svelte';
-  import { i18n, t, toggleLocale, type MessageKey } from './lib/i18n.svelte';
+  import { activeJobs, app, doLogin, doLogout, go, setActiveGame, start, submit, toast, workspaceGames, workspaceMods } from './lib/app.svelte';
+  import { i18n, t, tr, toggleLocale, type MessageKey } from './lib/i18n.svelte';
   import Icon, { type IconName } from './lib/Icon.svelte';
   import { when } from './lib/types';
   import Board from './pages/Board.svelte';
@@ -47,8 +47,21 @@
   const visibleNav = $derived(app.serverMode ? nav.filter((n) => n.page !== 'play') : nav);
 
   const running = $derived(activeJobs());
-  const updates = $derived(app.overview?.mods.filter((m) => m.status === 'has_update').length ?? 0);
+  const wsGames = $derived(workspaceGames());
+  const updates = $derived(workspaceMods().filter((m) => m.status === 'has_update').length);
   const current = $derived(app.route.id ? app.overview?.mods.find((m) => m.id === app.route.id) : undefined);
+
+  function switchWorkspace(gameId: string) {
+    setActiveGame(gameId);
+    if (
+      app.route.page === 'mod' &&
+      current &&
+      gameId !== 'all' &&
+      (current.game_id || '').toLowerCase() !== gameId
+    ) {
+      go('#/mod');
+    }
+  }
 
   let loginPwd = $state('');
   let loginErr = $state('');
@@ -165,6 +178,21 @@
 <div class="shell">
   <header class="top">
     <strong class="brand">Unilang</strong>
+    {#if wsGames.length > 1}
+      <select
+        class="ws-sel"
+        class:active={app.activeGame !== 'all'}
+        value={app.activeGame}
+        onchange={(e) => switchWorkspace((e.currentTarget as HTMLSelectElement).value)}
+        title={t('board.filterByGame')}
+        aria-label={t('board.filterByGame')}
+      >
+        <option value="all">{tr('全部工作台', 'All Games')} ({app.overview?.mods.length ?? 0})</option>
+        {#each wsGames as g (g.id)}
+          <option value={g.id}>{g.label} ({g.count})</option>
+        {/each}
+      </select>
+    {/if}
     {#if current}<span class="muted crumb">· {current.game_id} / {current.name}</span>{/if}
     <span class="grow"></span>
     {#if !app.connected && app.sessionReady}<span class="pill off" title={t('app.reconnecting')}>{t('app.disconnected')}</span>{/if}
@@ -172,7 +200,11 @@
       <button class="pill upd" onclick={() => go('#/')} title={t('app.updatesHint')}>{t('app.updatesCount', { n: updates })}</button>
     {/if}
     {#if running.length > 0}
-      <button class="pill run" onclick={() => go('#/jobs')}>{running[0].label}{running.length > 1 ? ` +${running.length - 1}` : ''}…</button>
+      {@const curJob = running[0]}
+      {@const curPct = curJob.progress && curJob.progress.total > 0 ? Math.min(100, Math.round((curJob.progress.done / curJob.progress.total) * 100)) : null}
+      <button class="pill run" onclick={() => go('#/jobs')} title={curJob.progress?.detail ?? curJob.label}>
+        {curJob.label}{#if curPct !== null}{' · ' + curPct + '%'}{/if}{running.length > 1 ? ` +${running.length - 1}` : '…'}
+      </button>
     {/if}
     <button class="lang-btn" onclick={toggleLocale} title={t('app.switchLangTitle')} aria-label={t('app.switchLangTitle')}>
       {i18n.locale === 'zh' ? 'EN' : '中'}
@@ -262,6 +294,9 @@
   .shell { height: 100%; height: 100dvh; display: flex; flex-direction: column; }
   .top { height: 42px; display: flex; align-items: center; gap: 8px; padding: 0 12px; padding-top: env(safe-area-inset-top); border-bottom: 1px solid var(--border); background: var(--panel); flex: none; }
   .brand { font-size: 15px; }
+  .ws-sel { height: 26px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel2); color: var(--muted); font-size: 12px; cursor: pointer; max-width: 170px; }
+  .ws-sel:hover { color: var(--text); border-color: var(--accent); }
+  .ws-sel.active { background: var(--accent-bg); color: var(--accent); border-color: var(--accent); font-weight: 600; }
   .crumb { max-width: 40vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .top .pill { border: 0; cursor: pointer; }
   .lang-btn { height: 26px; min-width: 30px; padding: 0 7px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel2); color: var(--muted); font-size: 11px; font-weight: 600; cursor: pointer; }

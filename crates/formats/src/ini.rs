@@ -29,9 +29,7 @@ fn parse_doc(text: &str) -> Result<Doc, FormatError> {
     let mut pos = bom_len(text);
     while pos < bytes.len() {
         let line_start = pos;
-        let line_end = text[pos..]
-            .find('\n')
-            .map_or(bytes.len(), |rel| pos + rel);
+        let line_end = text[pos..].find('\n').map_or(bytes.len(), |rel| pos + rel);
         let raw_line = text[line_start..line_end].trim_end_matches('\r');
         let next_pos = if line_end < bytes.len() {
             line_end + 1
@@ -69,18 +67,17 @@ fn parse_doc(text: &str) -> Result<Doc, FormatError> {
         let lead_ws = val_slice.len() - val_slice.trim_start().len();
         let trimmed_val = val_slice.trim();
         let val_abs_start = line_start + eq_rel + 1 + lead_ws;
-        let (range, quoted, value) = if trimmed_val.len() >= 2
-            && trimmed_val.starts_with('"')
-            && trimmed_val.ends_with('"')
-        {
-            let inner_start = val_abs_start + 1;
-            let inner_end = val_abs_start + trimmed_val.len() - 1;
-            let v = text[inner_start..inner_end].replace("\\\"", "\"");
-            (inner_start..inner_end, true, v)
-        } else {
-            let end = val_abs_start + trimmed_val.len();
-            (val_abs_start..end, false, trimmed_val.to_owned())
-        };
+        let (range, quoted, value) =
+            if trimmed_val.len() >= 2 && trimmed_val.starts_with('"') && trimmed_val.ends_with('"')
+            {
+                let inner_start = val_abs_start + 1;
+                let inner_end = val_abs_start + trimmed_val.len() - 1;
+                let v = text[inner_start..inner_end].replace("\\\"", "\"");
+                (inner_start..inner_end, true, v)
+            } else {
+                let end = val_abs_start + trimmed_val.len();
+                (val_abs_start..end, false, trimmed_val.to_owned())
+            };
 
         if seen.insert(full_key.clone()) {
             value_ranges.insert(full_key.clone(), (range, quoted));
@@ -123,7 +120,10 @@ pub(crate) fn write(text: &str, updates: &[(String, String)]) -> Result<WriteOut
     for (k, v) in updates {
         let clean_v = v.replace('\r', "").replace('\n', "\\n");
         if let Some((range, quoted)) = doc.value_ranges.get(k) {
-            if existing.get(k.as_str()).is_some_and(|old| *old == v.as_str()) {
+            if existing
+                .get(k.as_str())
+                .is_some_and(|old| *old == v.as_str())
+            {
                 continue;
             }
             let with = if *quoted {
@@ -183,7 +183,8 @@ mod tests {
 
     #[test]
     fn roundtrip_sections_and_comments() {
-        let src = "; Global\ntitle = Main Menu\n\n[Items]\nsword = Iron Sword\nshield = \"Oak Shield\"\n";
+        let src =
+            "; Global\ntitle = Main Menu\n\n[Items]\nsword = Iron Sword\nshield = \"Oak Shield\"\n";
         let p = parse(src).unwrap();
         assert_eq!(p.entries.len(), 3);
         assert_eq!(p.entries[0].key, "title");

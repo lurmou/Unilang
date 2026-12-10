@@ -116,7 +116,10 @@ fn collect(path: &Path) -> Result<Vec<PathBuf>> {
             let p = e?.path();
             if p.is_dir() {
                 stack.push(p);
-            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")) {
+            } else if p
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("json"))
+            {
                 out.push(p);
             }
         }
@@ -132,7 +135,9 @@ pub fn import(store: &mut Store, reg: &Registry, mod_id: i64, path: &Path) -> Re
     for r in store.resources(mod_id)? {
         for u in store.units_with_translation(r.id, &r.target_lang)? {
             let text = u.tr.and_then(|t| t.text);
-            units.entry(u.key).or_insert((u.unit_id, u.source, text, r.target_lang.clone()));
+            units
+                .entry(u.key)
+                .or_insert((u.unit_id, u.source, text, r.target_lang.clone()));
         }
     }
     let files = collect(path)?;
@@ -230,9 +235,14 @@ mod tests {
         .unwrap();
         let reg = Registry::builtin().unwrap();
         let mut s = Store::open_in_memory().unwrap();
-        let id = crate::import(&mut s, reg.get("barotrauma").unwrap(), &d.path().join("M"), None)
-            .unwrap()
-            .mod_id;
+        let id = crate::import(
+            &mut s,
+            reg.get("barotrauma").unwrap(),
+            &d.path().join("M"),
+            None,
+        )
+        .unwrap()
+        .mod_id;
         (d, s, reg, id)
     }
 
@@ -248,7 +258,8 @@ mod tests {
         let out = d.path().join("pt");
         let rep = export(&s, m, &out).unwrap();
         assert_eq!(rep.files.len(), 1);
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(&rep.files[0].0).unwrap()).unwrap();
+        let v: Value =
+            serde_json::from_str(&std::fs::read_to_string(&rep.files[0].0).unwrap()).unwrap();
         assert_eq!(v[0]["key"], "a");
         assert_eq!(v[0]["translation"], "潜水服");
         assert_eq!(v[0]["stage"], 1);

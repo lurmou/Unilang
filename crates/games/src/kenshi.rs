@@ -26,7 +26,10 @@ pub fn is_kenshi_running() -> Option<String> {
 }
 
 pub fn patch_path(game_dir: &Path) -> PathBuf {
-    game_dir.join("Mods").join(PATCH_FOLDER).join(PATCH_FILENAME)
+    game_dir
+        .join("Mods")
+        .join(PATCH_FOLDER)
+        .join(PATCH_FILENAME)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -129,6 +132,66 @@ fn is_translatable_name_type(item_type: i32) -> bool {
     )
 }
 
+/// Human-readable semantic label for a Kenshi FCS `item_type` ID.
+pub fn item_type_label(item_type: i32) -> Option<&'static str> {
+    Some(match item_type {
+        0 => "building",
+        1 => "character",
+        2 => "weapon",
+        3 => "armour",
+        4 => "item",
+        7 => "race",
+        10 => "faction",
+        13 => "town",
+        16 => "limb",
+        21 => "research",
+        46 => "container",
+        50 => "weapon_model",
+        51 => "weapon_manufacturer",
+        52 => "squad_template",
+        62 => "dialogue_line",
+        64 => "game_start",
+        71 => "faction_campaign",
+        76 => "animal",
+        77 => "unique_squad",
+        78 => "faction_template",
+        86 => "nest",
+        87 => "belt_item",
+        93 => "dialogue",
+        95 => "biome",
+        97 => "farm",
+        100 => "race_group",
+        101 => "artifact",
+        102 => "map_item",
+        104 => "culture",
+        107 => "crossbow",
+        111 => "limb_replacement",
+        _ => return None,
+    })
+}
+
+/// Strip numeric IDs and `.mod` filenames from a Kenshi unit key so LLMs only
+/// see clean semantic context (e.g. `7:1535793-NPC enjoys more shopping.mod:name` -> `race:name`).
+pub fn sanitize_key_hint(raw_key: &str) -> String {
+    let trimmed = raw_key.trim();
+    if let Some((type_part, rest)) = trimmed.split_once(':')
+        && let Ok(item_type) = type_part.parse::<i32>()
+    {
+        let field = rest
+            .rsplit_once(':')
+            .map(|(_, f)| f.trim())
+            .filter(|f| !f.is_empty());
+        let kind = item_type_label(item_type)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("type_{item_type}"));
+        return match field {
+            Some(f) => format!("{kind}:{f}"),
+            None => kind,
+        };
+    }
+    trimmed.to_owned()
+}
+
 fn is_translatable_prop_key(item_type: i32, key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     if matches!(
@@ -139,8 +202,10 @@ fn is_translatable_prop_key(item_type: i32, key: &str) -> bool {
     }
     if matches!(
         (item_type, lower.as_str()),
-        (0, "building category" | "building group" | "inventory content name")
-            | (13, "unexplored name")
+        (
+            0,
+            "building category" | "building group" | "inventory content name"
+        ) | (13, "unexplored name")
             | (21, "category")
             | (51, "company description")
             | (52, "building name")
@@ -498,10 +563,7 @@ pub fn build_override_records(
 /// Later mods in the list override earlier ones for the same `(item_type,
 /// string_id, field)`. If a later third-party Chinese patch provides CJK text
 /// for an entry, that entry is treated as already translated and skipped.
-pub fn analyze_load_order(
-    mods: &[KenshiModInput],
-    exclude_ids: &[String],
-) -> KenshiOrderAnalysis {
+pub fn analyze_load_order(mods: &[KenshiModInput], exclude_ids: &[String]) -> KenshiOrderAnalysis {
     let mut parsed_by_mod: Vec<(usize, Vec<KenshiStringEntry>)> = Vec::new();
     let mut summaries: Vec<KenshiModSummary> = Vec::with_capacity(mods.len());
     // Effective winner (mod_index, text) for each `(item_type, string_id, field)`.

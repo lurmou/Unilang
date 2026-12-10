@@ -168,7 +168,10 @@ pub fn sync(
                 .flat_map(|v| v.iter().cloned().collect::<Vec<_>>())
                 .filter(|(k, _)| seen.insert(k.clone()))
                 .collect();
-            let covered = keys.iter().filter(|(k, _)| existing.contains_key(k)).count();
+            let covered = keys
+                .iter()
+                .filter(|(k, _)| existing.contains_key(k))
+                .count();
             // 中文主要由谁提供（条数最多的那个包）。
             let mut by: HashMap<&str, usize> = HashMap::new();
             for (k, _) in &keys {

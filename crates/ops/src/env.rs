@@ -166,7 +166,9 @@ pub fn load_engines_or_empty(path: &std::path::Path) -> Result<EnginesConfig> {
 
 /// 先校验再写：写临时文件后改名，写一半不会弄坏原配置。
 pub fn save_engines(path: &std::path::Path, cfg: &EnginesConfig) -> Result<()> {
-    let text = cfg.to_toml().map_err(|e| anyhow::anyhow!("生成配置失败：{e}"))?;
+    let text = cfg
+        .to_toml()
+        .map_err(|e| anyhow::anyhow!("生成配置失败：{e}"))?;
     EnginesConfig::from_toml(&text).map_err(|e| anyhow::anyhow!("{e}"))?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("创建 {}", dir.display()))?;
@@ -308,11 +310,8 @@ pub fn delete_engine(path: &std::path::Path, id: &str) -> Result<bool> {
 /// 按给定顺序重排；没列出的放在后面、保持原顺序。
 pub fn reorder_engines(path: &std::path::Path, ids: &[String]) -> Result<()> {
     let mut cfg = load_engines_or_empty(path)?;
-    cfg.engines.sort_by_key(|e| {
-        ids.iter()
-            .position(|i| *i == e.id)
-            .unwrap_or(usize::MAX)
-    });
+    cfg.engines
+        .sort_by_key(|e| ids.iter().position(|i| *i == e.id).unwrap_or(usize::MAX));
     save_engines(path, &cfg)
 }
 
@@ -407,7 +406,9 @@ pub fn test_engine(
                     }
                     Err(me) => {
                         let shown = match style {
-                            unilang_mt::MaskStyle::XmlTag => unilang_mt::mask::html_unescape(&out[0]),
+                            unilang_mt::MaskStyle::XmlTag => {
+                                unilang_mt::mask::html_unescape(&out[0])
+                            }
                             unilang_mt::MaskStyle::Brackets => out[0].clone(),
                         };
                         return Ok(TestResult {
@@ -475,7 +476,10 @@ mod engine_tests {
         upsert_engine(&p, &off).unwrap();
         assert!(!load_engines(&p).unwrap().get("ollama").unwrap().enabled);
 
-        assert!(merge_engine(None, &inp("x y", Some(Kind::Deepl))).is_err(), "名称不合法");
+        assert!(
+            merge_engine(None, &inp("x y", Some(Kind::Deepl))).is_err(),
+            "名称不合法"
+        );
         assert!(merge_engine(None, &inp("x", None)).is_err(), "新引擎要类型");
         let mut bad = inp("bad", Some(Kind::Openai));
         bad.model = Some("m".into());

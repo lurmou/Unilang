@@ -4,6 +4,22 @@ import { api, initSession, loginApi, logoutApi, subscribe } from './api';
 import { t } from './i18n.svelte';
 import type { Job, Overview } from './types';
 
+function readInitialWorkspaceGame(): string {
+  try {
+    const searchGame = new URLSearchParams(window.location.search).get('game');
+    if (searchGame) return searchGame.trim().toLowerCase();
+    const hash = window.location.hash || '';
+    const qIdx = hash.indexOf('?');
+    if (qIdx >= 0) {
+      const hashGame = new URLSearchParams(hash.slice(qIdx + 1)).get('game');
+      if (hashGame) return hashGame.trim().toLowerCase();
+    }
+    return localStorage.getItem('unilang.workspace.game') || localStorage.getItem('unilang.board.game') || 'all';
+  } catch {
+    return 'all';
+  }
+}
+
 export const app = $state({
   overview: null as Overview | null,
   jobs: [] as Job[],
@@ -13,6 +29,8 @@ export const app = $state({
   /** 每次服务说「数据变了」就加一，页面据此重新加载。 */
   version: 0,
   changedMod: null as number | null,
+  /** 当前激活的游戏工作台：'all' 表示全部游戏，否则为小写 game_id（如 'kenshi'）。 */
+  activeGame: readInitialWorkspaceGame(),
   route: parse(location.hash),
   sessionReady: false,
   authRequired: false,
@@ -20,6 +38,49 @@ export const app = $state({
   serverMode: false,
   canPickPath: true,
 });
+
+export function setActiveGame(gameId: string) {
+  const next = (gameId || 'all').trim().toLowerCase() || 'all';
+  app.activeGame = next;
+  try {
+    localStorage.setItem('unilang.workspace.game', next);
+    localStorage.setItem('unilang.board.game', next);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function workspaceGames(): { id: string; label: string; count: number }[] {
+  const allMods = app.overview?.mods ?? [];
+  const nameMap = new Map<string, string>();
+  for (const g of app.overview?.games ?? []) {
+    nameMap.set(g.id.toLowerCase(), g.name);
+  }
+  const counts = new Map<string, number>();
+  for (const m of allMods) {
+    const id = (m.game_id || '').toLowerCase();
+    if (!id) continue;
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([id, count]) => ({
+      id,
+      label: nameMap.get(id) ?? id,
+      count,
+    }));
+}
+
+export function workspaceMods() {
+  const allMods = app.overview?.mods ?? [];
+  if (app.activeGame === 'all') return allMods;
+  return allMods.filter((m) => (m.game_id || '').toLowerCase() === app.activeGame);
+}
+
+export function activeGameLabel(): string {
+  if (app.activeGame === 'all') return '';
+  return app.overview?.games.find((g) => g.id.toLowerCase() === app.activeGame)?.name ?? app.activeGame;
+}
 
 export interface Route {
   page: 'board' | 'mod' | 'play' | 'terms' | 'engines' | 'jobs' | 'settings';
@@ -59,6 +120,13 @@ export function toast(msg: string) {
 export async function refresh() {
   try {
     app.overview = await api.get<Overview>('/api/overview');
+    if (
+      app.activeGame !== 'all' &&
+      app.overview.mods.length > 0 &&
+      !app.overview.mods.some((m) => (m.game_id || '').toLowerCase() === app.activeGame)
+    ) {
+      setActiveGame('all');
+    }
     app.error = '';
   } catch (e) {
     app.error = (e as Error).message;
