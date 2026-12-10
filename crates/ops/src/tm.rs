@@ -150,9 +150,7 @@ pub fn pretranslate(store: &mut Store, mod_id: i64) -> Result<PretranslateReport
                     && hits.iter().any(|h| h.target != best.target);
                 match status.apply(Event::MachineFill) {
                     Ok(mut next) => {
-                        if short_ambiguous
-                            && let Ok(d) = next.apply(Event::MarkDoubt)
-                        {
+                        if short_ambiguous && let Ok(d) = next.apply(Event::MarkDoubt) {
                             next = d;
                         }
                         s.put_translation(

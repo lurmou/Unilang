@@ -356,6 +356,17 @@ END;
 INSERT INTO translation_fts(rowid, unit_id, text)
 SELECT rowid, unit_id, text FROM translation WHERE text IS NOT NULL AND text != '';
 "#,
+    r#"
+-- 外部参考 TM 批量导入的幂等哈希记录（按 source_key 跳过未变更的官方/社区汉化源）。
+CREATE TABLE tm_import_source (
+    source_key   TEXT PRIMARY KEY,
+    game_id      TEXT NOT NULL,
+    target_lang  TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    entry_count  INTEGER NOT NULL DEFAULT 0,
+    updated_at   INTEGER NOT NULL
+) STRICT;
+"#,
 ];
 
 mod versions;
@@ -469,8 +480,8 @@ impl Store {
             .unwrap_or_else(|_| path.to_path_buf())
             .to_string_lossy()
             .into_owned();
-        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
         conn.pragma_update(None, "query_only", "ON")?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
@@ -512,9 +523,9 @@ impl Store {
         let units: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM unit", [], |r| r.get(0))?;
-        let translations: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM translation", [], |r| r.get(0))?;
+        let translations: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM translation", [], |r| r.get(0))?;
         Ok((mods, units, translations))
     }
 
@@ -588,7 +599,8 @@ impl Store {
                 supported,
             });
         }
-        if version > 0 && version < supported
+        if version > 0
+            && version < supported
             && let Some(p) = db_path
         {
             self.auto_backup_before_migration(p, version, supported);

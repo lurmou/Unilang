@@ -87,7 +87,8 @@ pub fn effective(
 
 type MatcherKey = (String, String, Option<i64>, String, String, String);
 
-fn matcher_cache() -> &'static std::sync::Mutex<std::collections::HashMap<MatcherKey, std::sync::Arc<Matcher>>> {
+fn matcher_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<MatcherKey, std::sync::Arc<Matcher>>> {
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<MatcherKey, std::sync::Arc<Matcher>>>,
     > = std::sync::OnceLock::new();

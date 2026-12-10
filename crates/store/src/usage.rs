@@ -45,7 +45,13 @@ impl Store {
         Ok(())
     }
 
-    pub fn add_tokens(&self, engine: &str, month: &str, prompt: u64, completion: u64) -> Result<()> {
+    pub fn add_tokens(
+        &self,
+        engine: &str,
+        month: &str,
+        prompt: u64,
+        completion: u64,
+    ) -> Result<()> {
         if prompt == 0 && completion == 0 {
             return Ok(());
         }
@@ -101,7 +107,13 @@ mod tests {
         s.add_usage("deepl", "2027-01", 7).unwrap();
         let u = s.usage("deepl", "2026-12").unwrap();
         assert_eq!(
-            (u.chars, u.requests, u.prompt_tokens, u.completion_tokens, u.exhausted),
+            (
+                u.chars,
+                u.requests,
+                u.prompt_tokens,
+                u.completion_tokens,
+                u.exhausted
+            ),
             (150, 2, 2000, 500, false)
         );
         s.mark_exhausted("deepl", "2026-12", "456").unwrap();

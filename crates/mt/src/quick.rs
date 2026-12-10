@@ -70,7 +70,8 @@ fn is_single_word(s: &str) -> bool {
 fn parse_bing_auth(html: &str, host: &str) -> Option<BingAuth> {
     let re_ig = Regex::new(r#"IG:"([A-Za-z0-9]+)""#).ok()?;
     let ig = re_ig.captures(html)?.get(1)?.as_str().to_owned();
-    let re_tok = Regex::new(r#"params_AbusePreventionHelper\s*=\s*\[(\d+)\s*,\s*"([^"]+)""#).ok()?;
+    let re_tok =
+        Regex::new(r#"params_AbusePreventionHelper\s*=\s*\[(\d+)\s*,\s*"([^"]+)""#).ok()?;
     let caps = re_tok.captures(html)?;
     let key = caps.get(1)?.as_str().to_owned();
     let token = caps.get(2)?.as_str().to_owned();
@@ -314,8 +315,16 @@ pub async fn translate(
         "mymemory" => "mymemory",
         _ => "auto",
     };
-    let to_norm = if to.trim().is_empty() { "zh-Hans" } else { to.trim() };
-    let from_norm = if from.trim().is_empty() { "auto" } else { from.trim() };
+    let to_norm = if to.trim().is_empty() {
+        "zh-Hans"
+    } else {
+        to.trim()
+    };
+    let from_norm = if from.trim().is_empty() {
+        "auto"
+    } else {
+        from.trim()
+    };
     let cache_key = (
         prov.to_owned(),
         from_norm.to_owned(),

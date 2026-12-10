@@ -56,6 +56,9 @@ pub enum JobKind {
         /// 显式开启同实体描述/名称上下文（默认 false，仅对适配器声明的游戏生效）。
         #[serde(default)]
         with_related: bool,
+        /// 仅重翻已标 `doubt = true` 且未锁定的机翻/草稿条目（不动已校对/定稿与未译条目）。
+        #[serde(default)]
+        only_doubt: bool,
     },
     Export {
         mod_id: i64,
@@ -176,6 +179,13 @@ pub enum JobState {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct JobProgress {
+    pub done: usize,
+    pub total: usize,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct Job {
     pub id: u64,
     pub label: String,
@@ -183,6 +193,9 @@ pub struct Job {
     pub state: JobState,
     /// 结果摘要（多行文本）或错误信息。
     pub summary: String,
+    /// 运行中任务的实时进度（完成后清空）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
     pub created_at: i64,
     pub finished_at: Option<i64>,
     /// 定时任务发起的为 true。
@@ -205,6 +218,7 @@ impl Jobs {
             kind,
             state: JobState::Queued,
             summary: String::new(),
+            progress: None,
             created_at: now(),
             finished_at: None,
             scheduled,
@@ -222,9 +236,26 @@ impl Jobs {
         if let Some(s) = summary {
             j.summary = s;
         }
-        if matches!(state, JobState::Done | JobState::Failed | JobState::Cancelled) {
+        if matches!(
+            state,
+            JobState::Done | JobState::Failed | JobState::Cancelled
+        ) {
+            j.progress = None;
             j.finished_at = Some(now());
         }
+        Some(j.clone())
+    }
+
+    fn set_progress(&mut self, id: u64, done: usize, total: usize, detail: String) -> Option<Job> {
+        let j = self.list.iter_mut().find(|j| j.id == id)?;
+        if j.state != JobState::Running {
+            return None;
+        }
+        j.progress = Some(JobProgress {
+            done,
+            total,
+            detail,
+        });
         Some(j.clone())
     }
 
@@ -252,6 +283,7 @@ impl Jobs {
 }
 
 /// 推给界面的事件（SSE 的 data）。
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Notice {
@@ -319,8 +351,21 @@ impl Runner {
                     };
                     let cancel_flag = Arc::new(AtomicBool::new(false));
                     *worker_cancel.lock().expect("取消锁") = Some((id, cancel_flag.clone()));
+                    let prog_jobs = worker_jobs.clone();
+                    let prog_events = worker_events.clone();
+                    let on_progress = unilang_ops::translate::ProgressHook(Arc::new(
+                        move |done: usize, total: usize, detail: String| {
+                            if let Some(job) = prog_jobs
+                                .lock()
+                                .expect("任务表锁")
+                                .set_progress(id, done, total, detail)
+                            {
+                                emit(&prog_events, &Notice::Job { job });
+                            }
+                        },
+                    ));
                     let res = match store.as_mut() {
-                        Some(s) => run(s, &reg, &paths, &kind, &cancel_flag),
+                        Some(s) => run(s, &reg, &paths, &kind, &cancel_flag, &on_progress),
                         None => Err(anyhow::anyhow!("数据库不可用")),
                     };
                     *worker_cancel.lock().expect("取消锁") = None;
@@ -360,7 +405,11 @@ impl Runner {
         {
             flag.store(true, Ordering::Relaxed);
             let mut j = self.jobs.lock().expect("任务表锁");
-            let job = j.set(id, JobState::Running, Some("正在安全停止（当前批次完成后退出）…".into()))?;
+            let job = j.set(
+                id,
+                JobState::Running,
+                Some("正在安全停止（当前批次完成后退出）…".into()),
+            )?;
             emit(&self.events, &Notice::Job { job: job.clone() });
             return Some(job);
         }
@@ -414,8 +463,20 @@ fn engines_for(
 }
 
 fn translate_lines(r: &unilang_ops::translate::Report) -> Vec<String> {
+    let mut extras = Vec::new();
+    if r.glossary_filled > 0 {
+        extras.push(format!("术语直填 {}", r.glossary_filled));
+    }
+    if r.tm_filled > 0 {
+        extras.push(format!("记忆复用 {}", r.tm_filled));
+    }
+    let prefix = if extras.is_empty() {
+        String::new()
+    } else {
+        format!("{}，", extras.join("，"))
+    };
     let mut out = vec![format!(
-        "待翻译 {} 条：机翻写入 {}，大模型写入 {}，有疑问 {}，缓存命中 {}",
+        "待翻译 {} 条：{prefix}机翻写入 {}，大模型写入 {}，有疑问 {}，缓存命中 {}",
         r.considered, r.mt_filled, r.llm_filled, r.doubtful, r.cache_hits
     )];
     out.extend(r.sent.iter().map(|(e, n)| format!("{e} 发送 {n} 字符")));
@@ -428,7 +489,10 @@ fn translate_lines(r: &unilang_ops::translate::Report) -> Vec<String> {
         ));
     }
     if r.refused > 0 {
-        out.push(format!("模型安全拒答隔离 {} 条（已记入未完成，其余条目不受影响）", r.refused));
+        out.push(format!(
+            "模型安全拒答隔离 {} 条（已记入未完成，其余条目不受影响）",
+            r.refused
+        ));
     }
     if r.cancelled {
         out.push("任务已手动取消（已完成批次已保存到数据库，下次可继续断点续翻）".into());
@@ -447,6 +511,7 @@ fn run(
     paths: &Paths,
     kind: &JobKind,
     cancel: &Arc<AtomicBool>,
+    on_progress: &unilang_ops::translate::ProgressHook,
 ) -> Result<(String, Option<i64>)> {
     use unilang_ops as ops;
     Ok(match kind {
@@ -515,6 +580,7 @@ fn run(
             no_neighbors,
             no_dedup,
             with_related,
+            only_doubt,
         } => {
             let m = store
                 .get_mod(*mod_id)?
@@ -548,20 +614,16 @@ fn run(
                     related: *with_related,
                 },
                 dedup_source: !*no_dedup,
+                only_doubt: *only_doubt,
                 cancel: Some(cancel.clone()),
+                on_progress: Some(on_progress.clone()),
                 extra_protect,
                 pre_replace: to_rules(&settings.pre_replace),
                 post_replace: to_rules(&settings.post_replace),
                 ..Default::default()
             };
-            let r = ops::translate::translate(
-                store,
-                reg.get(&m.game_id)?,
-                *mod_id,
-                &mt,
-                &llm,
-                &opts,
-            )?;
+            let r =
+                ops::translate::translate(store, reg.get(&m.game_id)?, *mod_id, &mt, &llm, &opts)?;
             notes.extend(translate_lines(&r));
             (lines(notes), Some(*mod_id))
         }
@@ -628,8 +690,7 @@ fn run(
                     .remove(game)
                     .unwrap_or_default(),
             };
-            let r =
-                ops::personal::sync(store, reg.get(game)?, g.as_ref(), &mt, &llm, &opts)?;
+            let r = ops::personal::sync(store, reg.get(game)?, g.as_ref(), &mt, &llm, &opts)?;
             for m in &r.mods {
                 notes.push(format!(
                     "{}：{} 条，已有中文 {}，汉化包 {}，仍缺 {}",
@@ -789,10 +850,14 @@ fn run(
                 .iter()
                 .map(|(p, n)| format!("已写入 {}（{n} 条）", p.display()))
                 .collect();
-            v.push(format!("把 {} 里的文件上传到 ParaTranz 项目即可", dir.display()));
+            v.push(format!(
+                "把 {} 里的文件上传到 ParaTranz 项目即可",
+                dir.display()
+            ));
             (lines(v), None)
         }
         JobKind::TermExtract { mod_id, min } => {
+            (on_progress.0)(0, 0, "正在扫描词频并提取候选术语…".into());
             let r = ops::terms::extract(store, *mod_id, min.unwrap_or(3))?;
             (
                 format!("候选 {} 个，新增 {}（未确认）", r.candidates, r.inserted),
@@ -826,7 +891,11 @@ fn run(
                 .first()
                 .map(|r| (r.source_lang.clone(), r.target_lang.clone()))
                 .unwrap_or_else(|| ("en".into(), "zh-Hans".into()));
-            let game_brief = store.game_brief(&m.game_id).ok().flatten();
+            let game_brief = store
+                .game_brief(&m.game_id)
+                .ok()
+                .flatten()
+                .or_else(|| reg.get(&m.game_id).ok().and_then(|p| p.llm_brief.clone()));
             let mod_brief = store.mod_brief(*mod_id).ok().flatten();
             let langs = ops::terms::Langs::new(&src_lang, &tgt_lang);
             let matcher = ops::terms::matcher(store, &m.game_id, Some(*mod_id), &langs)?;
@@ -854,7 +923,7 @@ fn run(
                     let t = u.text.filter(|s| !s.trim().is_empty())?;
                     Some(unilang_mt::llm::AuditItem {
                         id: u.unit_id,
-                        key: u.key,
+                        key: ops::translate::sanitize_key_for_llm(&m.game_id, &u.key),
                         source: u.source,
                         text: t,
                     })
@@ -873,6 +942,11 @@ fn run(
             let mut total_prompt = 0u64;
             let mut total_comp = 0u64;
             let month = unilang_mt::engines::utc_month_now();
+            (on_progress.0)(
+                0,
+                total,
+                format!("准备巡检 {total} 条（模型：{}）…", picked.id),
+            );
             for chunk in candidates.chunks(20) {
                 if cancel.load(Ordering::Relaxed) {
                     break;
@@ -893,6 +967,7 @@ fn run(
                     mod_brief: mod_brief.clone(),
                     terms: batch_terms,
                     examples: Vec::new(),
+                    ..Default::default()
                 };
                 let (flags, usage) =
                     rt.block_on(client.audit_batch(chunk, &src_lang, &tgt_lang, &ctx))?;
@@ -900,15 +975,15 @@ fn run(
                 total_comp += usage.completion;
                 for f in flags {
                     let _ = ops::edit::set_doubt(store, f.id, true, "ai-audit");
-                    let existing = store
-                        .unit_note(f.id)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
+                    let existing = store.unit_note(f.id).ok().flatten().unwrap_or_default();
                     let line = if f.suggestion.trim().is_empty() {
                         format!("[AI巡检] {}", f.reason.trim())
                     } else {
-                        format!("[AI巡检] {} → 建议：{}", f.reason.trim(), f.suggestion.trim())
+                        format!(
+                            "[AI巡检] {} → 建议：{}",
+                            f.reason.trim(),
+                            f.suggestion.trim()
+                        )
                     };
                     let next_note = if existing.trim().is_empty() {
                         line
@@ -921,6 +996,11 @@ fn run(
                     flagged += 1;
                 }
                 audited += chunk.len();
+                (on_progress.0)(
+                    audited,
+                    total,
+                    format!("已巡检 {audited}/{total} 条，已标出 {flagged} 条疑点"),
+                );
             }
             if total_prompt > 0 || total_comp > 0 {
                 let _ = store.add_tokens(&picked.id, &month, total_prompt, total_comp);

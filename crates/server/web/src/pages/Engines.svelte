@@ -17,9 +17,7 @@
   import {
     DEFAULT_TEST_SAMPLE,
     KIND_NAME,
-    LLM_PRESETS,
     LLM_SERVICES,
-    MT_PRESETS,
     PRESETS,
     PROMPT_PRESETS,
     advise,
@@ -27,7 +25,9 @@
     localServiceOf,
     nextReset,
     normalizeBaseUrl,
+    presetsFor,
     type Preset,
+    type RecRegion,
   } from '../lib/engines';
 
   type Data = {
@@ -185,6 +185,15 @@
   };
 
   let picking = $state(false);
+  let recRegion = $state<RecRegion>(
+    typeof localStorage !== 'undefined' && localStorage.getItem('unilang.recRegion') === 'cn' ? 'cn' : 'global'
+  );
+  function setRecRegion(r: RecRegion) {
+    recRegion = r;
+    if (typeof localStorage !== 'undefined') localStorage.setItem('unilang.recRegion', r);
+  }
+  const llmPresets = $derived(presetsFor('llm', recRegion));
+  const mtPresets = $derived(presetsFor('mt', recRegion));
   let form = $state<Form | null>(null);
   let sample = $state(DEFAULT_TEST_SAMPLE);
   let testing = $state(false);
@@ -345,36 +354,42 @@
     resetProbeState();
   }
 
+  const trimStr = (v: unknown) => (v == null ? '' : String(v)).trim();
+
   function body(f: Form) {
+    const lim = trimStr(f.limit);
     const b: Record<string, unknown> = {
       enabled: f.enabled,
       limit_set: true,
-      monthly_chars: f.limit.trim() ? Number(f.limit) : null,
+      monthly_chars: lim ? Number(lim) : null,
     };
     if (f.isNew) b.kind = f.kind;
     if (needsRegion(f)) b.region = f.region;
     if (f.kind === 'openai') {
       Object.assign(b, {
-        model: f.model.trim(),
-        base_url: normalizeBaseUrl(f.base_url),
+        model: trimStr(f.model),
+        base_url: normalizeBaseUrl(trimStr(f.base_url)),
         json_mode: f.json_mode,
-        auth_header: f.auth_header.trim(),
-        thinking: f.thinking.trim(),
-        system_prompt: f.system_prompt.trim(),
-        min_interval_ms: Number(f.min_interval_ms.trim()) || 0,
-        max_batch: Number(f.max_batch.trim()) || 0,
+        auth_header: trimStr(f.auth_header),
+        thinking: trimStr(f.thinking),
+        system_prompt: trimStr(f.system_prompt),
+        min_interval_ms: Number(trimStr(f.min_interval_ms)) || 0,
+        max_batch: Number(trimStr(f.max_batch)) || 0,
       });
     }
-    if (f.key.trim()) b.key = f.key.trim();
+    if (trimStr(f.key)) b.key = trimStr(f.key);
     else if (f.isNew && f.reuseFromId) b.reuse_key_from = f.reuseFromId;
-    if (f.secret.trim()) b.secret = f.secret.trim();
+    if (trimStr(f.secret)) b.secret = trimStr(f.secret);
     return b;
   }
 
   const needsRegion = (f: Form) => f.kind === 'microsoft' || f.kind === 'tencent';
   const needsSecret = (f: Form) => f.kind === 'tencent' || f.kind === 'baidu';
   const keyless = (f: Form) => f.kind === 'openai' && isLocal(f.base_url);
-  const limitBad = (f: Form) => !!f.limit.trim() && !(Number(f.limit) >= 0);
+  const limitBad = (f: Form) => {
+    const s = trimStr(f.limit);
+    return !!s && !(Number(s) >= 0);
+  };
   const missing = (f: Form) => {
     if (!/^[A-Za-z0-9_-]{1,40}$/.test(f.id)) return tr('名称只能用字母、数字、- 和 _', 'Name may only contain letters, digits, - and _');
     if (f.kind === 'openai' && (!f.base_url.trim() || !f.model.trim())) return tr('请填接口地址和模型名', 'Base URL and Model are required');
@@ -448,6 +463,31 @@
     if (customMode) return undefined;
     const norm = normalizeBaseUrl(f.base_url);
     return LLM_SERVICES.find((s) => s.base_url === norm);
+  }
+
+  function probeAdvice(err: EngineError, baseUrl: string): string {
+    if (err.advice) {
+      return err.advice;
+    }
+    switch (err.code) {
+      case 'auth':
+        return tr(
+          '拉取 /models 鉴权失败（401/403）：请检查 API Key 或请求头；若该中转站限制了 /models，仍可手动输入模型名并点「测活」。',
+          'Auth failed on /models (401/403). Check your API Key or auth header, or enter the model ID manually and click Ping.',
+        );
+      case 'not_found':
+      case 'client':
+        return tr(
+          '该服务商未提供标准 /models 列表：请直接手动输入模型名，并点击右侧「测活」或下方「试翻校验」。',
+          'Provider does not expose a standard /models list. Enter the model ID manually and click Ping.',
+        );
+      case 'network':
+        return isLocal(baseUrl)
+          ? tr('本地服务未启动或端口不对，请先启动再试。', 'Local service is not running or port is wrong.')
+          : tr('无法连接到接口地址，请检查 Base URL、网络或代理设置；也可先手动输入模型名。', 'Cannot reach Base URL. Check URL, network, or proxy.');
+      default:
+        return advise(err.code, isLocal(baseUrl), err.advice) || err.detail || '';
+    }
   }
 
   async function probeModels(openDropdown = true) {
@@ -669,7 +709,7 @@
     <div class="builtin-banner">
       <div>
         <b>{tr('内置免费机翻已就绪（开箱即用）', 'Built-in free MT is ready out of the box')}</b>
-        <div class="muted small">{tr('无需填写任何 API Key，现在就能直接翻译（Bing 国内直连 / Google / MyMemory）；添加下方免费大模型可获得术语库与上下文润色效果。', 'Works immediately with zero API keys (Bing / Google / MyMemory). Add a free LLM below for glossary & context-aware quality.')}</div>
+        <div class="muted small">{tr('无需填写任何 API Key，现在就能直接翻译（Bing / Google / MyMemory）；添加下方大模型可获得术语库与上下文润色效果。', 'Works immediately with zero API keys (Bing / Google / MyMemory). Add an LLM below for glossary & context-aware quality.')}</div>
       </div>
       <span class="pill ok">{tr('兜底生效中', 'Active fallback')}</span>
     </div>
@@ -704,7 +744,7 @@
         <span class="ord">∞</span>
         <div class="nm">
           <b>{tr('内置免费通道', 'Built-in Free Channel')}</b>
-          <div class="muted tiny">{tr('Bing 网页版（国内直连）→ Google → MyMemory · 免 Key 开箱即用', 'Bing → Google → MyMemory · Zero-config fallback')}</div>
+          <div class="muted tiny">{tr('Bing 网页版 → Google → MyMemory · 免 Key 开箱即用', 'Bing → Google → MyMemory · Zero-config fallback')}</div>
         </div>
         <span class="st">
           <span class="pill {items.some((x) => x.enabled) ? 'info' : 'ok'}">
@@ -804,6 +844,15 @@
 {/snippet}
 
 {#snippet picker()}
+  <div class="rec-bar">
+    <div class="row" style="gap:6px;flex-wrap:wrap">
+      <span class="muted tiny">{t('engines.recRegion')}</span>
+      <button type="button" class="chip" aria-pressed={recRegion === 'global'} onclick={() => setRecRegion('global')}>{t('engines.recGlobal')}</button>
+      <button type="button" class="chip" aria-pressed={recRegion === 'cn'} onclick={() => setRecRegion('cn')}>{t('engines.recCn')}</button>
+    </div>
+    <div class="muted tiny">{recRegion === 'cn' ? t('engines.recHintCn') : t('engines.recHintGlobal')}</div>
+  </div>
+
   <div class="pick-group">
     <div class="row pick-head">
       <span class="pick-title">{t('engines.aiGroup')}</span>
@@ -813,7 +862,7 @@
       </button>
     </div>
     <div class="choose">
-      {#each LLM_PRESETS as p (p.id)}
+      {#each llmPresets as p (p.id)}
         {@render presetCard(p)}
       {/each}
     </div>
@@ -824,7 +873,7 @@
       <span class="pick-title">{t('engines.mtGroup')}</span>
     </div>
     <div class="choose">
-      {#each MT_PRESETS as p (p.id)}
+      {#each mtPresets as p (p.id)}
         {@render presetCard(p)}
       {/each}
     </div>
@@ -1014,7 +1063,7 @@
         {/if}
         {#if probeErr}
           <div class="hint err-box">
-            <b class="bad">{probeErr.label}</b>：{advise(probeErr.code, isLocal(f.base_url), probeErr.advice) || probeErr.detail}
+            <b class="bad">{probeErr.label}</b>：{probeAdvice(probeErr, f.base_url)}
           </div>
         {/if}
 
@@ -1173,9 +1222,10 @@
             {/if}
           </div>
         {:else}
+          {@const tip = advise(result.code ?? '', isLocal(f.base_url), result.advice)}
           <div class="small res">
             <span class="bad">● {result.label}</span>
-            <div class="muted tiny" style="margin-top:2px">{advise(result.code ?? '', isLocal(f.base_url), result.advice) || result.detail}</div>
+            {#if tip}<div class="muted tiny" style="margin-top:2px">{tip}</div>{/if}
             {#if result.detail}<div class="tiny dim" title={result.detail}>{result.detail}</div>{/if}
           </div>
         {/if}
@@ -1230,6 +1280,7 @@
   .link:disabled { opacity: .5; cursor: default; }
   .link.muted { color: var(--muted); } .link.danger { color: var(--danger); }
   .empty-guide { max-width: 820px; margin: 28px auto 0; }
+  .rec-bar { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; margin-bottom: 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
   .pick-group { margin-bottom: 18px; }
   .pick-head { margin-bottom: 8px; flex-wrap: wrap; }
   .pick-title { font-size: 13px; font-weight: 600; color: var(--text); }

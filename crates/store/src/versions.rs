@@ -99,7 +99,10 @@ impl Store {
     }
 
     pub fn delete_version(&self, id: i64) -> Result<bool> {
-        Ok(self.conn.execute("DELETE FROM version WHERE id = ?1", [id])? > 0)
+        Ok(self
+            .conn
+            .execute("DELETE FROM version WHERE id = ?1", [id])?
+            > 0)
     }
 
     /// 一个版本的全部译文：unit_id → 文本。
@@ -141,7 +144,9 @@ mod tests {
         let s = Store::open_in_memory().unwrap();
         s.upsert_game("g", "G").unwrap();
         let m = s.upsert_mod("g", "M", "/m").unwrap();
-        let id = s.add_version(m, "小王版", "import", Some("/x.xml"), Some("1:2")).unwrap();
+        let id = s
+            .add_version(m, "小王版", "import", Some("/x.xml"), Some("1:2"))
+            .unwrap();
         assert_eq!(s.versions(m).unwrap()[0].count, 0);
         assert!(s.rename_version(id, "小王 v2").unwrap());
         assert_eq!(s.version(id).unwrap().unwrap().name, "小王 v2");

@@ -197,10 +197,144 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// 读取某游戏与目标语言下非 `final` 的 TM 条目（用于规则排毒扫描）。
+    pub fn tm_non_final_by_game_lang(
+        &self,
+        game_id: &str,
+        target_lang: &str,
+    ) -> Result<Vec<TmHit>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {TM_COLS} FROM tm_entry e
+             WHERE e.game_id = ?1 AND e.target_lang = ?2 AND e.quality != 'final'
+             ORDER BY e.id"
+        ))?;
+        let rows = st.query_map(params![game_id, target_lang], tm_hit)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 按 ID 批量删除 TM 条目（用于清除命中禁译词或占位符损坏的旧毒译文）。
+    pub fn tm_delete_by_ids(&self, ids: &[i64]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut deleted = 0usize;
+        let mut st = self
+            .conn
+            .prepare_cached("DELETE FROM tm_entry WHERE id = ?1")?;
+        for &id in ids {
+            deleted += st.execute(params![id])?;
+        }
+        Ok(deleted)
+    }
+
+    /// 重翻成功后，清理同原文/游戏/语言下 `quality = 'translated'` 的旧冲突 TM 行，避免毒译文继续污染召回。
+    pub fn tm_purge_lower_conflicts(
+        &self,
+        norm_hash: &str,
+        source_lang: &str,
+        target_lang: &str,
+        game_id: &str,
+        keep_target: &str,
+    ) -> Result<usize> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "DELETE FROM tm_entry
+             WHERE norm_hash = ?1 AND source_lang = ?2 AND target_lang = ?3
+               AND game_id = ?4 AND target != ?5 AND quality = 'translated'",
+            )?
+            .execute(params![
+                norm_hash,
+                source_lang,
+                target_lang,
+                game_id,
+                keep_target
+            ])?)
+    }
+
+    /// 批量将未锁定且非 `reviewed`/`final` 的译文标为 `doubt = 1`（返回实际变更条数）。
+    pub fn batch_mark_doubt(&self, unit_ids: &[i64], lang: &str) -> Result<usize> {
+        if unit_ids.is_empty() {
+            return Ok(0);
+        }
+        let t = now();
+        let mut updated = 0usize;
+        let mut st = self.conn.prepare_cached(
+            "UPDATE translation SET doubt = 1, updated_at = ?1
+             WHERE unit_id = ?2 AND lang = ?3 AND locked = 0
+               AND state NOT IN ('reviewed', 'final') AND doubt = 0",
+        )?;
+        for &uid in unit_ids {
+            updated += st.execute(params![t, uid, lang])?;
+        }
+        Ok(updated)
+    }
+
+    /// 列出某游戏下存在未锁定 `doubt = 1`（`draft` / `translated`）条目的 Mod 及数量。
+    pub fn mods_with_unlocked_doubt(&self, game_id: &str) -> Result<Vec<(i64, String, usize)>> {
+        let mut st = self.conn.prepare(
+            "SELECT m.id, m.name, COUNT(*)
+             FROM translation t
+             JOIN unit u ON u.id = t.unit_id
+             JOIN resource r ON r.id = u.resource_id AND r.target_lang = t.lang
+             JOIN mod m ON m.id = r.mod_id
+             WHERE m.game_id = ?1 AND t.doubt = 1 AND t.locked = 0
+               AND t.state IN ('draft', 'translated')
+             GROUP BY m.id, m.name
+             ORDER BY m.id",
+        )?;
+        let rows = st.query_map(params![game_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? as usize,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn tm_count(&self) -> Result<i64> {
         Ok(self
             .conn
             .query_row("SELECT COUNT(*) FROM tm_entry", [], |r| r.get(0))?)
+    }
+
+    pub fn tm_import_hash(&self, source_key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT content_hash FROM tm_import_source WHERE source_key = ?1")?
+            .query_row(params![source_key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_tm_import_hash(
+        &self,
+        source_key: &str,
+        game_id: &str,
+        target_lang: &str,
+        content_hash: &str,
+        entry_count: usize,
+    ) -> Result<()> {
+        let t = now();
+        self.conn.prepare_cached(
+            "INSERT INTO tm_import_source(source_key, game_id, target_lang, content_hash, entry_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(source_key) DO UPDATE SET
+               game_id = excluded.game_id,
+               target_lang = excluded.target_lang,
+               content_hash = excluded.content_hash,
+               entry_count = excluded.entry_count,
+               updated_at = excluded.updated_at",
+        )?
+        .execute(params![
+            source_key,
+            game_id,
+            target_lang,
+            content_hash,
+            entry_count as i64,
+            t,
+        ])?;
+        Ok(())
     }
 
     /// 能收进 TM 的译文：已翻译 / 已校对 / 定稿；`mod_id` 为 `None` 时取全部。
@@ -329,13 +463,34 @@ impl Store {
         Ok(true)
     }
 
+    /// 若同词已存在且原 `forbidden` 为空，则补齐禁用译法（不覆盖用户已填内容或目标译文）。
+    pub fn term_backfill_forbidden(
+        &self,
+        scope: &str,
+        source_lang: &str,
+        target_lang: &str,
+        t: &Term,
+    ) -> Result<bool> {
+        if t.forbidden.is_empty() {
+            return Ok(false);
+        }
+        let forb = t.forbidden.join(&SEP.to_string());
+        let n = self.conn.execute(
+            "UPDATE term SET forbidden = ?1, updated_at = ?2
+             WHERE scope = ?3 AND source_lang = ?4 AND target_lang = ?5 AND source_key = ?6
+               AND TRIM(forbidden) = ''",
+            params![forb, now(), scope, source_lang, target_lang, source_key(t)],
+        )?;
+        Ok(n > 0)
+    }
+
     /// 一个范围里有多少条术语（不分语言）。
     pub fn term_count(&self, scope: &str) -> Result<u64> {
-        let n: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM term WHERE scope = ?1", [scope], |r| {
-                r.get(0)
-            })?;
+        let n: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM term WHERE scope = ?1", [scope], |r| {
+                    r.get(0)
+                })?;
         Ok(n as u64)
     }
 

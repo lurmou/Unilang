@@ -1,7 +1,7 @@
 //! 给界面用的查询：按 mod 浏览条目（筛选、搜索、分页）、取单条详情。
 
-use rusqlite::{OptionalExtension, params_from_iter};
 use rusqlite::types::Value;
+use rusqlite::{OptionalExtension, params_from_iter};
 use unilang_core::{State, Status};
 
 use crate::{Result, Store, StoreError};
@@ -624,7 +624,13 @@ mod tests {
                 let id = tx.insert_unit(r, i, &format!("item.{i:05}"), src, "h")?;
                 if i == 9_876 {
                     let st = Status::NEW.apply(Event::Import).unwrap();
-                    tx.put_translation(id, "zh", Some("量子通量电容器四型"), st, Some(Origin::Import))?;
+                    tx.put_translation(
+                        id,
+                        "zh",
+                        Some("量子通量电容器四型"),
+                        st,
+                        Some(Origin::Import),
+                    )?;
                 }
             }
             Ok(())
@@ -703,10 +709,8 @@ mod tests {
 
     #[test]
     fn backup_to_creates_valid_snapshot() {
-        let dir = std::env::temp_dir().join(format!(
-            "unilang-store-backup-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("unilang-store-backup-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let db_path = dir.join("main.db");
         let snap_path = dir.join("snap.db");

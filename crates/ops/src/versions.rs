@@ -181,7 +181,8 @@ fn declared_lang(path: &Path) -> Option<String> {
     let mut head = vec![0u8; 1024];
     let n = std::fs::File::open(path).ok()?.read(&mut head).ok()?;
     let text = String::from_utf8_lossy(&head[..n]);
-    let re = regex::Regex::new(r#"(?is)<[A-Za-z][\w.-]*\b[^>]*?\blanguage\s*=\s*"([^"]*)""#).ok()?;
+    let re =
+        regex::Regex::new(r#"(?is)<[A-Za-z][\w.-]*\b[^>]*?\blanguage\s*=\s*"([^"]*)""#).ok()?;
     Some(re.captures(&text)?.get(1)?.as_str().trim().to_owned())
 }
 
@@ -273,14 +274,21 @@ fn current(store: &Store, mod_id: i64) -> Result<HashMap<i64, (String, String, S
                     (t.text.unwrap_or_default(), r.target_lang.clone(), t.status),
                 );
             } else {
-                out.insert(u.unit_id, (String::new(), r.target_lang.clone(), Status::NEW));
+                out.insert(
+                    u.unit_id,
+                    (String::new(), r.target_lang.clone(), Status::NEW),
+                );
             }
         }
     }
     Ok(out)
 }
 
-fn differs(cur: &HashMap<i64, (String, String, Status)>, texts: &HashMap<i64, String>, loose: bool) -> usize {
+fn differs(
+    cur: &HashMap<i64, (String, String, Status)>,
+    texts: &HashMap<i64, String>,
+    loose: bool,
+) -> usize {
     texts
         .iter()
         .filter(|(id, t)| {
@@ -321,7 +329,13 @@ fn clean_name(name: &str) -> Result<String> {
 }
 
 /// 导入一个版本，返回版本 id。
-pub fn import(store: &mut Store, reg: &Registry, mod_id: i64, path: &Path, name: &str) -> Result<i64> {
+pub fn import(
+    store: &mut Store,
+    reg: &Registry,
+    mod_id: i64,
+    path: &Path,
+    name: &str,
+) -> Result<i64> {
     let name = clean_name(name)?;
     let r = read_source(store, reg, mod_id, path)?;
     let full = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -337,8 +351,12 @@ pub fn import(store: &mut Store, reg: &Registry, mod_id: i64, path: &Path, name:
 
 /// 从原来的文件重新读取。
 pub fn reload(store: &mut Store, reg: &Registry, id: i64) -> Result<usize> {
-    let v = store.version(id)?.with_context(|| format!("没有版本 #{id}"))?;
-    let path = v.source_path.context("这个版本不是从文件导入的，不能重新读取")?;
+    let v = store
+        .version(id)?
+        .with_context(|| format!("没有版本 #{id}"))?;
+    let path = v
+        .source_path
+        .context("这个版本不是从文件导入的，不能重新读取")?;
     let r = read_source(store, reg, v.mod_id, Path::new(&path))?;
     let texts: Vec<(i64, String)> = r.texts.into_iter().collect();
     let n = texts.len();
@@ -419,7 +437,11 @@ pub fn list(store: &Store, mod_id: i64, loose: bool) -> Result<Vec<Summary>> {
         let t = store.version_texts(v.id)?;
         out.push(Summary {
             r: Ref::Version(v.id),
-            kind: if v.kind == "snapshot" { "snapshot" } else { "import" },
+            kind: if v.kind == "snapshot" {
+                "snapshot"
+            } else {
+                "import"
+            },
             count: t.len(),
             differs: differs(&cur, &t, loose),
             stale: stale(&v),
@@ -488,7 +510,10 @@ pub fn activate(
         .filter(|(_, c)| !c.0.is_empty())
         .map(|(id, c)| (*id, c.0.clone()))
         .collect();
-    let label: String = format!("我的（换成「{name}」之前）").chars().take(40).collect();
+    let label: String = format!("我的（换成「{name}」之前）")
+        .chars()
+        .take(40)
+        .collect();
     let snapshot = store.with_tx(|s| -> Result<i64> {
         let id = s.add_version(mod_id, &label, "snapshot", None, None)?;
         s.set_version_texts(id, &mine, None)?;
@@ -549,9 +574,14 @@ mod tests {
         .unwrap();
         let reg = Registry::builtin().unwrap();
         let mut s = Store::open_in_memory().unwrap();
-        let id = crate::import(&mut s, reg.get("barotrauma").unwrap(), &d.path().join("M"), None)
-            .unwrap()
-            .mod_id;
+        let id = crate::import(
+            &mut s,
+            reg.get("barotrauma").unwrap(),
+            &d.path().join("M"),
+            None,
+        )
+        .unwrap()
+        .mod_id;
         (d, s, reg, id)
     }
 
@@ -586,7 +616,11 @@ mod tests {
         )
         .unwrap();
         let p = preview(&s, &reg, m, &other).unwrap();
-        assert_eq!((p.recognized, p.matched, p.unknown, p.differs), (3, 2, 1, 1), "{p:?}");
+        assert_eq!(
+            (p.recognized, p.matched, p.unknown, p.differs),
+            (3, 2, 1, 1),
+            "{p:?}"
+        );
         assert_eq!(p.files.len(), 1, "英文文件被跳过");
 
         let v = import(&mut s, &reg, m, &other, "小王版").unwrap();
@@ -609,7 +643,11 @@ mod tests {
 
         rename(&s, m, v, "小王 v2").unwrap();
         assert!(rename(&s, m + 1, v, "x").is_err(), "别的 mod 不能改");
-        std::fs::write(other.join("zh.xml"), "<infotexts><a>潜水衣2</a></infotexts>").unwrap();
+        std::fs::write(
+            other.join("zh.xml"),
+            "<infotexts><a>潜水衣2</a></infotexts>",
+        )
+        .unwrap();
         assert_eq!(reload(&mut s, &reg, v).unwrap(), 1);
         delete(&s, m, v).unwrap();
         assert!(texts(&s, m, &Ref::Version(v)).is_err());
@@ -622,7 +660,11 @@ mod tests {
         std::fs::write(&f, "<infotexts><b>老潜水服</b></infotexts>").unwrap();
         assert_eq!(preview(&s, &reg, m, &f).unwrap().matched, 1);
         let j = d.path().join("pt.json");
-        std::fs::write(&j, r#"[{"key":"c","original":"Bed","translation":"床铺","stage":1}]"#).unwrap();
+        std::fs::write(
+            &j,
+            r#"[{"key":"c","original":"Bed","translation":"床铺","stage":1}]"#,
+        )
+        .unwrap();
         assert_eq!(preview(&s, &reg, m, &j).unwrap().matched, 1);
         assert!(preview(&s, &reg, m, &d.path().join("nope")).is_err());
     }

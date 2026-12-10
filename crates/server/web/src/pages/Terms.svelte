@@ -1,16 +1,26 @@
 <script lang="ts">
   import { api } from '../lib/api';
-  import { app, toast } from '../lib/app.svelte';
+  import { app, toast, workspaceMods } from '../lib/app.svelte';
   import { t, tr } from '../lib/i18n.svelte';
   import Icon from '../lib/Icon.svelte';
   import type { Term } from '../lib/types';
 
   const scopes = $derived([
     { value: 'global', label: t('terms.scopeGlobal') },
-    ...(app.overview?.games ?? []).map((g) => ({ value: 'game:' + g.id, label: t('terms.scopeGame', { name: g.name }) })),
-    ...(app.overview?.mods ?? []).map((m) => ({ value: 'mod:' + m.id, label: t('terms.scopeMod', { name: m.name }) })),
+    ...(app.overview?.games ?? [])
+      .filter((g) => app.activeGame === 'all' || g.id.toLowerCase() === app.activeGame)
+      .map((g) => ({ value: 'game:' + g.id, label: t('terms.scopeGame', { name: g.name }) })),
+    ...workspaceMods().map((m) => ({ value: 'mod:' + m.id, label: t('terms.scopeMod', { name: m.name }) })),
   ]);
-  let scope = $state('global');
+  let scope = $state(app.activeGame !== 'all' ? 'game:' + app.activeGame : 'global');
+  let lastSyncedGame = app.activeGame;
+  $effect(() => {
+    const g = app.activeGame;
+    if (g !== lastSyncedGame) {
+      lastSyncedGame = g;
+      scope = g !== 'all' ? 'game:' + g : 'global';
+    }
+  });
   let items = $state<Term[]>([]);
   let filter = $state('');
   let onlyCandidates = $state(false);

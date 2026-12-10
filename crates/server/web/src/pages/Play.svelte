@@ -28,9 +28,22 @@
   $effect(() => {
     api.get<{ items: GameRow[] }>('/api/games').then((r) => {
       games = r.items;
-      if (!game) game = (r.items.find((g) => g.game_dir) ?? r.items[0])?.id ?? null;
+      if (!game) {
+        const wsMatch = app.activeGame !== 'all' ? r.items.find((g) => g.id.toLowerCase() === app.activeGame) : undefined;
+        game = (wsMatch ?? r.items.find((g) => g.game_dir) ?? r.items[0])?.id ?? null;
+      }
     });
     api.get<Settings>('/api/settings').then((s) => (settings = s)).catch(() => {});
+  });
+  let lastWsGame = app.activeGame;
+  $effect(() => {
+    const g = app.activeGame;
+    if (g !== lastWsGame) {
+      lastWsGame = g;
+      if (g !== 'all' && games.some((x) => x.id.toLowerCase() === g)) {
+        game = g;
+      }
+    }
   });
 
   let gen = 0;

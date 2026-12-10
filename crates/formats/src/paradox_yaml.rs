@@ -70,9 +70,7 @@ fn parse_doc(text: &str) -> Result<Doc, FormatError> {
     let bytes = text.as_bytes();
     while pos < bytes.len() {
         let line_start = pos;
-        let line_end = text[pos..]
-            .find('\n')
-            .map_or(bytes.len(), |rel| pos + rel);
+        let line_end = text[pos..].find('\n').map_or(bytes.len(), |rel| pos + rel);
         let raw_line = text[line_start..line_end].trim_end_matches('\r');
         pos = if line_end < bytes.len() {
             line_end + 1
@@ -173,7 +171,10 @@ pub(crate) fn write(text: &str, updates: &[(String, String)]) -> Result<WriteOut
 
     for (k, v) in updates {
         if let Some(range) = doc.value_ranges.get(k) {
-            if existing.get(k.as_str()).is_some_and(|old| *old == v.as_str()) {
+            if existing
+                .get(k.as_str())
+                .is_some_and(|old| *old == v.as_str())
+            {
                 continue;
             }
             splices.push(Splice {

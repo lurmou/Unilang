@@ -96,7 +96,9 @@ pub async fn store_app_brief(store_base: &str, appid: u32) -> Result<String, Api
             });
         }
     }
-    Err(ApiError::Bad(format!("Steam 商店未找到 appid={appid} 的官方简介")))
+    Err(ApiError::Bad(format!(
+        "Steam 商店未找到 appid={appid} 的官方简介"
+    )))
 }
 
 fn num<T: std::str::FromStr>(v: &Value) -> Option<T> {

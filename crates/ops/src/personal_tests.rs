@@ -128,8 +128,15 @@ fn dry_run_plans_without_writing() {
         },
     )
     .unwrap();
-    assert_eq!(r.mods.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), vec!["Mod B"]);
-    assert!(r.skipped.iter().any(|(n, w)| n == "Mod A" && w == "设为不汉化"));
+    assert_eq!(
+        r.mods.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+        vec!["Mod B"]
+    );
+    assert!(
+        r.skipped
+            .iter()
+            .any(|(n, w)| n == "Mod A" && w == "设为不汉化")
+    );
 }
 
 #[test]

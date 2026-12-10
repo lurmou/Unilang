@@ -948,7 +948,9 @@ mod tests {
         let fac = entity_ref("faction.coalition.shortdescription").unwrap();
         assert_eq!(fac.entity_id, "faction:coalition");
         assert_eq!(fac.role, EntityRole::Description);
-        assert!(related_keys("faction.coalition").contains(&"faction.coalition.description".to_owned()));
+        assert!(
+            related_keys("faction.coalition").contains(&"faction.coalition.description".to_owned())
+        );
 
         // 未声明的普通 UI key 与其他游戏一律返回 None / 空
         assert!(entity_ref("sp.button.start").is_none());

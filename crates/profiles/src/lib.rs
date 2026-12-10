@@ -49,6 +49,8 @@ struct RawProfile {
     resources: Vec<RawRule>,
     #[serde(default)]
     placeholders: RawPlaceholders,
+    #[serde(default)]
+    llm: RawLlm,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +84,13 @@ struct RawPlaceholders {
     patterns: Vec<String>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawLlm {
+    #[serde(default)]
+    brief: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Profile {
     pub id: String,
@@ -92,6 +101,8 @@ pub struct Profile {
     pub rules: Vec<Rule>,
     /// 占位符 / 标签正则：译文中必须与原文一一对应。
     pub placeholders: Vec<Regex>,
+    /// 语言无关的静态英文世界观与概念消歧说明（作为 `LlmContext.game_brief` 默认兜底）。
+    pub llm_brief: Option<String>,
     skip_dirs: Vec<String>,
 }
 
@@ -190,6 +201,11 @@ impl Profile {
             .collect::<Result<_, _>>()?;
         let mut skip_dirs: Vec<String> = DEFAULT_SKIP_DIRS.iter().map(|s| s.to_string()).collect();
         skip_dirs.extend(raw.skip_dirs);
+        let llm_brief = raw
+            .llm
+            .brief
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         Ok(Profile {
             id: raw.id,
             name: raw.name,
@@ -197,6 +213,7 @@ impl Profile {
             binary_adapter: raw.binary_adapter,
             rules,
             placeholders,
+            llm_brief,
             skip_dirs,
         })
     }
@@ -290,10 +307,7 @@ const BUILTIN: &[(&str, &str)] = &[
         "barotrauma.toml",
         include_str!("../../../profiles/barotrauma.toml"),
     ),
-    (
-        "kenshi.toml",
-        include_str!("../../../profiles/kenshi.toml"),
-    ),
+    ("kenshi.toml", include_str!("../../../profiles/kenshi.toml")),
     (
         "minecraft.toml",
         include_str!("../../../profiles/minecraft.toml"),

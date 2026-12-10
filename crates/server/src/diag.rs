@@ -215,7 +215,10 @@ pub fn list_backups(data_dir: &Path) -> Vec<Value> {
 }
 
 /// 手动触发一次紧致快照备份，保留最近 10 份手动备份。
-pub fn create_manual_backup(store: &Store, data_dir: &Path) -> Result<Value, unilang_store::StoreError> {
+pub fn create_manual_backup(
+    store: &Store,
+    data_dir: &Path,
+) -> Result<Value, unilang_store::StoreError> {
     let dir = data_dir.join("backups");
     let ts = now_secs();
     let name = format!("unilang-manual-{ts}.db");

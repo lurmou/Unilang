@@ -3,6 +3,7 @@ name = "unilang-ops"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
@@ -20,7 +21,7 @@ unilang-store = { version = "0.1.0", path = "../store" }
 unilang-sync = { version = "0.1.0", path = "../sync" }
 unilang-termbase = { version = "0.1.0", path = "../termbase" }
 unilang-tm = { version = "0.1.0", path = "../tm" }
-zhconv = "0.4.2"
+zhconv = { version = "0.4.2", default-features = false, features = ["mediawiki"] }
 
 [dev-dependencies]
 async-trait = "0.1.92"

@@ -335,7 +335,13 @@ pub fn changelog(
     section(&mut md, &m.game_id, "修订", &modified, ("原译", "新译"));
     section(&mut md, &m.game_id, "新增", &added, ("原译", "新译"));
     section(&mut md, &m.game_id, "移除", &removed, ("原译", "—"));
-    section(&mut md, &m.game_id, "英文有变化", &src_changed, ("旧英文", "新英文"));
+    section(
+        &mut md,
+        &m.game_id,
+        "英文有变化",
+        &src_changed,
+        ("旧英文", "新英文"),
+    );
     section(&mut md, &m.game_id, "仍缺", &missing, ("原译", "—"));
     Ok((md, stats))
 }

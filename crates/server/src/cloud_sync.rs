@@ -28,7 +28,11 @@ pub(crate) async fn cloud_pull(State(st): S, Query(q): Query<PullQuery>) -> R<Sy
 /// 服务端：接收客户端推送的增量同步包并按 LWW 合并。
 pub(crate) async fn cloud_push(State(st): S, Json(bundle): Json<SyncBundle>) -> R<SyncApplyStats> {
     let stats = db(&st, move |s, _| Ok(s.apply_sync_bundle(&bundle)?)).await?;
-    if stats.units_applied > 0 || stats.notes_applied > 0 || stats.terms_applied > 0 || stats.mods_created > 0 {
+    if stats.units_applied > 0
+        || stats.notes_applied > 0
+        || stats.terms_applied > 0
+        || stats.mods_created > 0
+    {
         st.runner.notify_changed(None);
     }
     Ok(Json(stats))
@@ -64,8 +68,12 @@ fn load_config(data_dir: &Path) -> SyncConfig {
 fn save_config(data_dir: &Path, cfg: &SyncConfig) -> Result<(), ApiError> {
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    std::fs::write(config_path(data_dir), json)
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("保存同步配置失败：{e}")))
+    std::fs::write(config_path(data_dir), json).map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("保存同步配置失败：{e}"),
+        )
+    })
 }
 
 fn normalize_url(raw: &str) -> Result<String, ApiError> {
@@ -123,7 +131,9 @@ pub(crate) async fn sync_login(State(st): S, Json(b): Json<SyncLoginBody>) -> R<
         .filter_map(|v| v.to_str().ok())
         .find_map(|s| {
             let first = s.split(';').next()?.trim();
-            first.starts_with("unilang_session=").then(|| first.to_owned())
+            first
+                .starts_with("unilang_session=")
+                .then(|| first.to_owned())
         })
         .unwrap_or_default();
     let body: Value = resp.json().await.unwrap_or(Value::Null);
@@ -157,7 +167,8 @@ pub(crate) async fn sync_login(State(st): S, Json(b): Json<SyncLoginBody>) -> R<
 /// 退出远端同步账号（不影响任何本机数据）。
 pub(crate) async fn sync_logout(State(st): S) -> R<Value> {
     let cfg = load_config(&st.data_dir);
-    if !cfg.server_url.is_empty() && !cfg.cookie.is_empty()
+    if !cfg.server_url.is_empty()
+        && !cfg.cookie.is_empty()
         && let Ok(client) = http_client()
     {
         let _ = client
@@ -191,7 +202,10 @@ fn attach_auth(req: reqwest::RequestBuilder, cfg: &SyncConfig) -> reqwest::Reque
 pub(crate) async fn sync_now(State(st): S) -> R<Value> {
     let mut cfg = load_config(&st.data_dir);
     if cfg.server_url.is_empty() || (cfg.cookie.is_empty() && cfg.token.is_empty()) {
-        return Err(ApiError(StatusCode::UNAUTHORIZED, "请先登录同步服务端".into()));
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "请先登录同步服务端".into(),
+        ));
     }
     let since = if cfg.last_sync_at > 5 {
         cfg.last_sync_at - 5

@@ -152,13 +152,27 @@ impl Store {
                 let unit_rows: Vec<(i64, i64, String, String, String, i64)> = if since <= 0 {
                     u_stmt
                         .query_map([rid], |r| {
-                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                            ))
                         })?
                         .collect::<std::result::Result<Vec<_>, _>>()?
                 } else {
                     u_stmt
                         .query_map(params![rid, since], |r| {
-                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                            ))
                         })?
                         .collect::<std::result::Result<Vec<_>, _>>()?
                 };

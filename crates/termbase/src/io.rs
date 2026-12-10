@@ -143,10 +143,21 @@ pub fn read_flexible(text: &str) -> Result<Vec<Term>, TermIoError> {
         .map(|h| h.trim_start_matches('\u{feff}').trim().to_ascii_lowercase())
         .collect::<Vec<_>>();
     let find_any = |aliases: &[&str]| headers.iter().position(|h| aliases.iter().any(|a| h == a));
-    let src = find_any(&["source", "src", "原文", "英文", "term", "english", "en", "key"])
-        .ok_or(TermIoError::MissingColumn("source / 原文"))?;
-    let tgt = find_any(&["target", "dst", "tgt", "译文", "中文", "translation", "chinese", "zh"])
-        .ok_or(TermIoError::MissingColumn("target / 译文"))?;
+    let src = find_any(&[
+        "source", "src", "原文", "英文", "term", "english", "en", "key",
+    ])
+    .ok_or(TermIoError::MissingColumn("source / 原文"))?;
+    let tgt = find_any(&[
+        "target",
+        "dst",
+        "tgt",
+        "译文",
+        "中文",
+        "translation",
+        "chinese",
+        "zh",
+    ])
+    .ok_or(TermIoError::MissingColumn("target / 译文"))?;
     let pos = find_any(&["pos", "词性"]);
     let note = find_any(&["note", "info", "comment", "备注", "说明"]);
     let forb = find_any(&["forbidden", "禁用", "不要译成"]);
@@ -194,7 +205,9 @@ fn read_json_glossary(trimmed: &str) -> Result<Vec<Term>, TermIoError> {
     match val {
         serde_json::Value::Array(arr) => {
             for item in arr {
-                let Some(obj) = item.as_object() else { continue };
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
                 let pick = |keys: &[&str]| {
                     keys.iter()
                         .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))

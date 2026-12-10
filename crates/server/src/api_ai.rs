@@ -98,13 +98,18 @@ fn build_unit_ai_context(
             examples.push((best.hit.source, best.hit.target));
         }
     }
-    let related_snippets: Vec<String> = related_for_unit(s, mod_id, &m.game_id, unit_id, &view.key)?
-        .into_iter()
-        .take(2)
-        .map(|(u, er)| {
-            unilang_ops::translate::format_related_snippet(er.label, &u.source, u.text.as_deref())
-        })
-        .collect();
+    let related_snippets: Vec<String> =
+        related_for_unit(s, mod_id, &m.game_id, unit_id, &view.key)?
+            .into_iter()
+            .take(2)
+            .map(|(u, er)| {
+                unilang_ops::translate::format_related_snippet(
+                    er.label,
+                    &u.source,
+                    u.text.as_deref(),
+                )
+            })
+            .collect();
     let game_brief = s.game_brief(&m.game_id)?;
     let mod_brief = s.mod_brief(mod_id)?;
     Ok(UnitAiContext {
@@ -173,11 +178,12 @@ pub(crate) async fn unit_prompt(
 
         let ctx = unilang_mt::llm::Context {
             game: Some(uctx.game_id),
-            game_brief: uctx.game_brief,
+            game_brief: uctx.game_brief.or_else(|| profile.llm_brief.clone()),
             mod_name: Some(uctx.mod_name),
             mod_brief: uctx.mod_brief,
             terms: uctx.terms,
             examples: uctx.examples,
+            ..Default::default()
         };
         let related_count = uctx.related_snippets.len();
         let item = unilang_mt::llm::Item {
@@ -197,10 +203,9 @@ pub(crate) async fn unit_prompt(
             &ctx,
             picked.as_ref().and_then(|e| e.system_prompt.as_deref()),
         );
-        let user = serde_json::to_string_pretty(&unilang_mt::llm::OpenAiCompat::build_user_payload(
-            &[item],
-            &ctx,
-        ))
+        let user = serde_json::to_string_pretty(
+            &unilang_mt::llm::OpenAiCompat::build_user_payload(&[item], &ctx),
+        )
         .unwrap_or_else(|_| "{}".into());
         let est_tokens = estimate_tokens(&sys) + estimate_tokens(&user);
         Ok(json!({
@@ -245,7 +250,10 @@ pub(crate) struct ConcordanceQuery {
     limit: Option<usize>,
 }
 
-pub(crate) async fn concordance_search(State(st): S, Query(q): Query<ConcordanceQuery>) -> R<Value> {
+pub(crate) async fn concordance_search(
+    State(st): S,
+    Query(q): Query<ConcordanceQuery>,
+) -> R<Value> {
     let v = db_read(&st, move |s, _| {
         let hits = s.search_concordance(&q.q, q.mod_id, q.limit.unwrap_or(30))?;
         let items: Vec<Value> = hits
@@ -285,7 +293,7 @@ pub(crate) async fn unit_assist(
 ) -> R<Value> {
     let engines_path = st.engines_path.clone();
     let want_engine = b.engine_id.clone();
-    let prep = db_read(&st, move |s, _| {
+    let prep = db_read(&st, move |s, app| {
         let uctx = build_unit_ai_context(s, id, 20, false)?;
         let picked = pick_llm_engine(&engines_path, want_engine.as_deref()).ok_or_else(|| {
             ApiError(
@@ -295,13 +303,19 @@ pub(crate) async fn unit_assist(
         })?;
         let sl = unilang_core::lang::canonical(&uctx.source_lang);
         let tl = unilang_core::lang::canonical(&uctx.target_lang);
+        let default_game_brief = app
+            .reg
+            .get(&uctx.game_id)
+            .ok()
+            .and_then(|p| p.llm_brief.clone());
         let ctx = unilang_mt::llm::Context {
             game: Some(uctx.game_id),
-            game_brief: uctx.game_brief,
+            game_brief: uctx.game_brief.or(default_game_brief),
             mod_name: Some(uctx.mod_name),
             mod_brief: uctx.mod_brief,
             terms: uctx.terms,
             examples: Vec::new(),
+            ..Default::default()
         };
         Ok((picked, uctx.view.source, sl, tl, ctx, uctx.related_snippets))
     })
@@ -414,19 +428,16 @@ pub(crate) async fn mod_terms_ai_extract(
             )
         })?;
         let l = unilang_ops::terms::Langs::new(&sl, &tl);
-        let existing: std::collections::HashSet<String> = unilang_ops::terms::list(
-            s,
-            &unilang_ops::terms::Scope::Mod(id),
-            &l,
-        )?
-        .into_iter()
-        .chain(unilang_ops::terms::list(
-            s,
-            &unilang_ops::terms::Scope::Game(m.game_id.clone()),
-            &l,
-        )?)
-        .map(|r| r.term.source.to_lowercase())
-        .collect();
+        let existing: std::collections::HashSet<String> =
+            unilang_ops::terms::list(s, &unilang_ops::terms::Scope::Mod(id), &l)?
+                .into_iter()
+                .chain(unilang_ops::terms::list(
+                    s,
+                    &unilang_ops::terms::Scope::Game(m.game_id.clone()),
+                    &l,
+                )?)
+                .map(|r| r.term.source.to_lowercase())
+                .collect();
         Ok((picked, m.game_id, m.name, sl, tl, samples, existing))
     })
     .await?;
@@ -487,6 +498,12 @@ pub(crate) async fn mod_brief_get(State(st): S, AxPath(id): AxPath<i64>) -> R<Va
         let m = s.get_mod(id)?.ok_or_else(|| not_found("mod"))?;
         let brief = s.mod_brief(id)?.unwrap_or_default();
         let game_brief = s.game_brief(&m.game_id)?.unwrap_or_default();
+        let default_game_brief = app
+            .reg
+            .get(&m.game_id)
+            .ok()
+            .and_then(|p| p.llm_brief.clone())
+            .unwrap_or_default();
         let workshop_id = s.mod_source(id)?.and_then(|ms| ms.workshop_id);
         let steam_appid = app.reg.get(&m.game_id).ok().and_then(|p| p.steam_appid);
         Ok(json!({
@@ -494,6 +511,7 @@ pub(crate) async fn mod_brief_get(State(st): S, AxPath(id): AxPath<i64>) -> R<Va
             "workshop_id": workshop_id,
             "game_id": m.game_id,
             "game_brief": game_brief,
+            "default_game_brief": default_game_brief,
             "steam_appid": steam_appid,
         }))
     })
@@ -530,7 +548,12 @@ pub(crate) async fn mod_brief_fetch_steam(
     let want_wid = body.and_then(|Json(b)| b.workshop_id);
     let wid = db_read(&st, move |s, _| {
         s.get_mod(id)?.ok_or_else(|| not_found("mod"))?;
-        let found = want_wid.or_else(|| s.mod_source(id).ok().flatten().and_then(|ms| ms.workshop_id));
+        let found = want_wid.or_else(|| {
+            s.mod_source(id)
+                .ok()
+                .flatten()
+                .and_then(|ms| ms.workshop_id)
+        });
         found.ok_or_else(|| {
             ApiError(
                 StatusCode::BAD_REQUEST,
@@ -539,13 +562,24 @@ pub(crate) async fn mod_brief_fetch_steam(
         })
     })
     .await?;
-    let list = unilang_sync::webapi::published_file_details(unilang_sync::webapi::DEFAULT_BASE, &[wid])
-        .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("拉取 Steam 工坊简介失败：{e}")))?;
+    let list =
+        unilang_sync::webapi::published_file_details(unilang_sync::webapi::DEFAULT_BASE, &[wid])
+            .await
+            .map_err(|e| {
+                ApiError(
+                    StatusCode::BAD_GATEWAY,
+                    format!("拉取 Steam 工坊简介失败：{e}"),
+                )
+            })?;
     let item = list
         .into_iter()
         .find(|d| d.id == wid && d.found)
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("Steam 创意工坊条目 #{wid} 不存在或未公开")))?;
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                format!("Steam 创意工坊条目 #{wid} 不存在或未公开"),
+            )
+        })?;
     let title = item.title.unwrap_or_default();
     let desc = item
         .description
@@ -593,12 +627,20 @@ pub(crate) async fn game_brief_fetch_steam(
         .ok_or_else(|| {
             ApiError(
                 StatusCode::BAD_REQUEST,
-                format!("游戏 `{game_id}` 没有配置 Steam AppID，请手动输入 AppID 或直接编写游戏背景"),
+                format!(
+                    "游戏 `{game_id}` 没有配置 Steam AppID，请手动输入 AppID 或直接编写游戏背景"
+                ),
             )
         })?;
-    let brief = unilang_sync::webapi::store_app_brief(unilang_sync::webapi::DEFAULT_STORE_BASE, appid)
-        .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("拉取 Steam 商店官方简介失败：{e}")))?;
+    let brief =
+        unilang_sync::webapi::store_app_brief(unilang_sync::webapi::DEFAULT_STORE_BASE, appid)
+            .await
+            .map_err(|e| {
+                ApiError(
+                    StatusCode::BAD_GATEWAY,
+                    format!("拉取 Steam 商店官方简介失败：{e}"),
+                )
+            })?;
     Ok(Json(json!({ "appid": appid, "brief": brief })))
 }
 
@@ -617,19 +659,16 @@ pub(crate) async fn mod_terms_frequent(State(st): S, AxPath(id): AxPath<i64>) ->
             })
             .unwrap_or_else(|| ("en".into(), "zh-Hans".into()));
         let l = unilang_ops::terms::Langs::new(&sl, &tl);
-        let existing: std::collections::HashSet<String> = unilang_ops::terms::list(
-            s,
-            &unilang_ops::terms::Scope::Mod(id),
-            &l,
-        )?
-        .into_iter()
-        .chain(unilang_ops::terms::list(
-            s,
-            &unilang_ops::terms::Scope::Game(m.game_id.clone()),
-            &l,
-        )?)
-        .map(|r| r.term.source.to_lowercase())
-        .collect();
+        let existing: std::collections::HashSet<String> =
+            unilang_ops::terms::list(s, &unilang_ops::terms::Scope::Mod(id), &l)?
+                .into_iter()
+                .chain(unilang_ops::terms::list(
+                    s,
+                    &unilang_ops::terms::Scope::Game(m.game_id.clone()),
+                    &l,
+                )?)
+                .map(|r| r.term.source.to_lowercase())
+                .collect();
 
         let page = s.browse_units(
             id,
@@ -663,10 +702,7 @@ pub(crate) async fn mod_terms_frequent(State(st): S, AxPath(id): AxPath<i64>) ->
                 entry.2 = Some(t.to_owned());
             }
         }
-        let mut list: Vec<_> = counts
-            .into_values()
-            .filter(|(_, c, _)| *c >= 2)
-            .collect();
+        let mut list: Vec<_> = counts.into_values().filter(|(_, c, _)| *c >= 2).collect();
         list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.len().cmp(&b.0.len())));
         list.truncate(50);
         let terms: Vec<Value> = list
@@ -692,10 +728,7 @@ pub(crate) struct DetectFolderBody {
 }
 
 /// 拖入文件夹后自动识别所属游戏配置与可翻译文件数。
-pub(crate) async fn detect_mod_folder(
-    State(st): S,
-    Json(b): Json<DetectFolderBody>,
-) -> R<Value> {
+pub(crate) async fn detect_mod_folder(State(st): S, Json(b): Json<DetectFolderBody>) -> R<Value> {
     let raw = b.path.trim().trim_matches('"').to_owned();
     let reg = st.reg.clone();
     let v = tokio::task::spawn_blocking(move || {
@@ -733,4 +766,382 @@ pub(crate) async fn detect_mod_folder(
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     Ok(Json(v))
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct QaRescanBody {
+    #[serde(default)]
+    mod_id: Option<i64>,
+    #[serde(default)]
+    game_id: Option<String>,
+    #[serde(default)]
+    target_lang: Option<String>,
+    #[serde(default)]
+    include_term_missing: bool,
+    #[serde(default = "default_true")]
+    purge_tm: bool,
+}
+
+fn placeholders_broken(masker: &unilang_mt::Masker, source: &str, target: &str) -> bool {
+    let masked = masker.mask(source, unilang_mt::MaskStyle::Brackets);
+    if masked.spans.is_empty() {
+        return false;
+    }
+    let mut need: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for sp in &masked.spans {
+        *need.entry(sp.as_str()).or_insert(0) += 1;
+    }
+    for (raw, cnt) in need {
+        if target.matches(raw).count() != cnt {
+            return true;
+        }
+    }
+    false
+}
+
+/// `POST /api/qa/rescan`: 零 Token 存量体检 + TM 排毒。
+/// 按 Mod 分片短锁扫描，跳过 `locked` / `reviewed` / `final`，默认仅对近零误报硬伤
+/// （`TermForbidden`、占位符损坏、整句未译/异常复读）标 `doubt = true`。
+pub(crate) async fn qa_rescan(State(st): S, Json(req): Json<QaRescanBody>) -> R<Value> {
+    let st_bg = st.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let filter_game = req
+            .game_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let filter_lang = req
+            .target_lang
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(unilang_core::lang::canonical);
+
+        let target_mods: Vec<(i64, String, String)> = {
+            let store = st_bg
+                .db
+                .lock()
+                .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into()))?;
+            if let Some(mid) = req.mod_id {
+                let m = store
+                    .get_mod(mid)
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                    .ok_or_else(|| not_found("mod"))?;
+                vec![(m.id, m.name, m.game_id)]
+            } else {
+                store
+                    .mods()
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                    .into_iter()
+                    .filter(|m| {
+                        filter_game
+                            .as_deref()
+                            .is_none_or(|g| m.game_id.eq_ignore_ascii_case(g))
+                    })
+                    .map(|m| (m.id, m.name, m.game_id))
+                    .collect()
+            }
+        };
+
+        let mut scanned_units = 0usize;
+        let mut flagged_units = 0usize;
+        let mut by_mod: Vec<Value> = Vec::new();
+        let mut game_langs: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+
+        for (mid, mname, game_id) in &target_mods {
+            let extra_patterns = st_bg
+                .settings
+                .lock()
+                .map(|s| s.protect_patterns.clone())
+                .unwrap_or_default();
+            let base_patterns = st_bg
+                .reg
+                .get(game_id)
+                .map(|p| p.placeholders.as_slice())
+                .unwrap_or(&[]);
+            let masker = unilang_mt::Masker::with_extra(base_patterns, &extra_patterns);
+
+            // 短锁 1：读该 Mod 的资源、条目与缓存术语匹配器。
+            let res_batches = {
+                let store = st_bg.db.lock().map_err(|_| {
+                    ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into())
+                })?;
+                let resources = store
+                    .resources(*mid)
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                let mut batches = Vec::new();
+                for r in resources {
+                    let tl = unilang_core::lang::canonical(&r.target_lang);
+                    if filter_lang.as_deref().is_some_and(|want| want != tl) {
+                        continue;
+                    }
+                    let langs = unilang_ops::terms::Langs::new(&r.source_lang, &r.target_lang);
+                    let matcher = unilang_ops::terms::matcher(&store, game_id, Some(*mid), &langs)
+                        .unwrap_or_else(|_| {
+                            std::sync::Arc::new(unilang_termbase::Matcher::new(Vec::new()))
+                        });
+                    let units = store
+                        .units_with_translation(r.id, &r.target_lang)
+                        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                    batches.push((r.target_lang, tl, matcher, units));
+                }
+                batches
+            };
+
+            // 放锁后纯内存执行规则检查。
+            let mut mod_flagged = 0usize;
+            let mut to_mark: Vec<(String, Vec<i64>)> = Vec::new();
+            for (raw_lang, canon_lang, matcher, units) in res_batches {
+                game_langs.insert((game_id.to_ascii_lowercase(), canon_lang.clone()));
+                let mut ids = Vec::new();
+                for u in units {
+                    let Some(tr) = u.tr else { continue };
+                    if tr.status.locked
+                        || matches!(
+                            tr.status.state,
+                            unilang_core::State::Reviewed | unilang_core::State::Final
+                        )
+                    {
+                        continue;
+                    }
+                    let Some(txt) = tr.text.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    scanned_units += 1;
+
+                    let bad_ph = placeholders_broken(&masker, &u.source, txt);
+                    let term_hits = unilang_termbase::check(&matcher, &u.source, txt);
+                    let bad_term = term_hits.iter().any(|v| match v {
+                        unilang_termbase::Violation::Forbidden { .. } => true,
+                        unilang_termbase::Violation::Missing { .. } => req.include_term_missing,
+                    });
+                    let bad_qa =
+                        crate::ecosystem::qa_check_translation(&u.source, txt, &canon_lang)
+                            .is_some();
+
+                    if bad_ph || bad_term || bad_qa {
+                        ids.push(u.unit_id);
+                    }
+                }
+                if !ids.is_empty() {
+                    mod_flagged += ids.len();
+                    to_mark.push((raw_lang, ids));
+                }
+            }
+
+            // 短锁 2：仅将命中的条目批量标 doubt = 1。
+            if !to_mark.is_empty() {
+                let mut store = st_bg.db.lock().map_err(|_| {
+                    ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into())
+                })?;
+                let _ = store.with_tx(|s| -> anyhow::Result<()> {
+                    for (lang, ids) in &to_mark {
+                        let _ = s.batch_mark_doubt(ids, lang)?;
+                    }
+                    Ok(())
+                });
+                flagged_units += mod_flagged;
+                by_mod.push(json!({
+                    "modId": mid,
+                    "modName": mname,
+                    "flagged": mod_flagged,
+                }));
+            }
+        }
+
+        if game_langs.is_empty()
+            && let Some(g) = filter_game.clone()
+        {
+            let tl = filter_lang.unwrap_or_else(|| "zh-Hans".into());
+            game_langs.insert((g, tl));
+        }
+
+        let mut tm_purged = 0usize;
+        if req.purge_tm {
+            let extra_patterns = st_bg
+                .settings
+                .lock()
+                .map(|s| s.protect_patterns.clone())
+                .unwrap_or_default();
+            for (gid, tl) in game_langs {
+                let base_patterns = st_bg
+                    .reg
+                    .get(&gid)
+                    .map(|p| p.placeholders.as_slice())
+                    .unwrap_or(&[]);
+                let masker = unilang_mt::Masker::with_extra(base_patterns, &extra_patterns);
+                let (tm_rows, matcher) = {
+                    let store = st_bg.db.lock().map_err(|_| {
+                        ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into())
+                    })?;
+                    let rows = store
+                        .tm_non_final_by_game_lang(&gid, &tl)
+                        .unwrap_or_default();
+                    let langs = unilang_ops::terms::Langs::new("en", &tl);
+                    let matcher = unilang_ops::terms::matcher(&store, &gid, None, &langs)
+                        .unwrap_or_else(|_| {
+                            std::sync::Arc::new(unilang_termbase::Matcher::new(Vec::new()))
+                        });
+                    (rows, matcher)
+                };
+                let poison_ids: Vec<i64> = tm_rows
+                    .into_iter()
+                    .filter(|row| {
+                        placeholders_broken(&masker, &row.source, &row.target)
+                            || unilang_termbase::check(&matcher, &row.source, &row.target)
+                                .iter()
+                                .any(|v| matches!(v, unilang_termbase::Violation::Forbidden { .. }))
+                    })
+                    .map(|row| row.id)
+                    .collect();
+                if !poison_ids.is_empty() {
+                    let mut store = st_bg.db.lock().map_err(|_| {
+                        ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁损坏".into())
+                    })?;
+                    let n = store
+                        .with_tx(|s| s.tm_delete_by_ids(&poison_ids))
+                        .unwrap_or(0);
+                    tm_purged += n;
+                }
+            }
+        }
+
+        if flagged_units > 0 || tm_purged > 0 {
+            st_bg.runner.notify_changed(req.mod_id);
+        }
+
+        Ok(json!({
+            "scannedMods": target_mods.len(),
+            "scannedUnits": scanned_units,
+            "flaggedUnits": flagged_units,
+            "tmPurged": tm_purged,
+            "byMod": by_mod,
+        }))
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(res))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ModTranslateBody {
+    #[serde(default)]
+    only_doubt: bool,
+    #[serde(default)]
+    only: Option<Vec<i64>>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    mt: Option<Vec<String>>,
+    #[serde(default)]
+    llm: Option<String>,
+    #[serde(default)]
+    no_llm: bool,
+    #[serde(default)]
+    no_mt: bool,
+    #[serde(default)]
+    no_terms: bool,
+    #[serde(default)]
+    no_examples: bool,
+    #[serde(default)]
+    no_neighbors: bool,
+    #[serde(default)]
+    no_dedup: bool,
+    #[serde(default)]
+    with_related: bool,
+}
+
+/// `POST /api/mods/{id}/translate`: 提交单 Mod 异步翻译任务（支持 `only_doubt: true` 仅重翻疑点）。
+pub(crate) async fn mod_translate_submit(
+    State(st): S,
+    AxPath(id): AxPath<i64>,
+    body: Option<Json<ModTranslateBody>>,
+) -> R<Value> {
+    let b = body.map(|Json(v)| v).unwrap_or_default();
+    db_read(&st, move |s, _| {
+        s.get_mod(id)?.ok_or_else(|| not_found("mod"))?;
+        Ok(())
+    })
+    .await?;
+    let job = st.runner.submit(
+        crate::jobs::JobKind::Translate {
+            mod_id: id,
+            limit: b.limit,
+            mt: b.mt,
+            llm: b.llm,
+            no_llm: b.no_llm,
+            no_mt: b.no_mt,
+            only: b.only,
+            no_terms: b.no_terms,
+            no_examples: b.no_examples,
+            no_neighbors: b.no_neighbors,
+            no_dedup: b.no_dedup,
+            with_related: b.with_related,
+            only_doubt: b.only_doubt,
+        },
+        false,
+    );
+    Ok(Json(json!(job)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct GameRetranslateDoubtBody {
+    #[serde(default)]
+    llm: Option<String>,
+    #[serde(default)]
+    mt: Option<Vec<String>>,
+    #[serde(default)]
+    no_llm: bool,
+    #[serde(default)]
+    no_mt: bool,
+}
+
+/// `POST /api/games/{game_id}/retranslate-doubt`: 遍历该游戏下存在未锁定 `doubt` 条目的 Mod，
+/// 依次入队 `only_doubt: true` 翻译任务。
+pub(crate) async fn game_retranslate_doubt(
+    State(st): S,
+    AxPath(game_id): AxPath<String>,
+    body: Option<Json<GameRetranslateDoubtBody>>,
+) -> R<Value> {
+    let gid = game_id.trim().to_ascii_lowercase();
+    let b = body.map(|Json(v)| v).unwrap_or_default();
+    let gid_q = gid.clone();
+    let mods = db_read(&st, move |s, _| Ok(s.mods_with_unlocked_doubt(&gid_q)?)).await?;
+    let mut job_ids = Vec::with_capacity(mods.len());
+    let mut doubt_units = 0usize;
+    for (mod_id, _name, cnt) in &mods {
+        doubt_units += *cnt;
+        let job = st.runner.submit(
+            crate::jobs::JobKind::Translate {
+                mod_id: *mod_id,
+                limit: None,
+                mt: b.mt.clone(),
+                llm: b.llm.clone(),
+                no_llm: b.no_llm,
+                no_mt: b.no_mt,
+                only: None,
+                no_terms: false,
+                no_examples: false,
+                no_neighbors: false,
+                no_dedup: false,
+                with_related: false,
+                only_doubt: true,
+            },
+            false,
+        );
+        job_ids.push(job.id);
+    }
+    Ok(Json(json!({
+        "gameId": gid,
+        "queuedMods": mods.len(),
+        "doubtUnits": doubt_units,
+        "jobIds": job_ids,
+    })))
 }

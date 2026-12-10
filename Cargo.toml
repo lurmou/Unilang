@@ -6,6 +6,7 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
+license = "MIT"
 
 # 开发构建瘦身：依赖不带调试信息、本项目只带行号表、不开增量缓存。
 # 清理前构建目录约 9 GB；需要断点调试时临时改回 `debug = true`。

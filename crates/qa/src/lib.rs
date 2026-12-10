@@ -133,8 +133,10 @@ fn fmt_diff(src: &BTreeMap<String, usize>, tgt: &BTreeMap<String, usize>) -> Str
 }
 
 fn is_invisible_or_ctrl(c: char) -> bool {
-    matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{00AD}')
-        || ((c as u32) < 0x20 && !matches!(c, '\n' | '\r' | '\t'))
+    matches!(
+        c,
+        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{00AD}'
+    ) || ((c as u32) < 0x20 && !matches!(c, '\n' | '\r' | '\t'))
 }
 
 /// 安全自动修整译文中的无害格式问题：
@@ -305,7 +307,11 @@ fn find_foreign_residual(source: &str, target: &str, pats: &[Regex]) -> Option<S
     };
     for raw in cleaned.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '-') {
         let letters = raw.chars().filter(|c| c.is_ascii_alphabetic()).count();
-        let all_upper = letters > 0 && raw.chars().filter(|c| c.is_ascii_alphabetic()).all(|c| c.is_ascii_uppercase());
+        let all_upper = letters > 0
+            && raw
+                .chars()
+                .filter(|c| c.is_ascii_alphabetic())
+                .all(|c| c.is_ascii_uppercase());
         if letters >= 2 && !all_upper {
             run.push(raw);
             if let Some(hit) = check_run(&run) {
@@ -570,7 +576,11 @@ mod tests {
         let pats = vec![Regex::new(r"\{[a-z]+\}").unwrap()];
         let src = vec![
             e("rep", "Run away now!", 1),
-            e("res", "Warning: the reactor core is overheating right now.", 2),
+            e(
+                "res",
+                "Warning: the reactor core is overheating right now.",
+                2,
+            ),
             e("inv", "Oxygen tank", 3),
             e("spc", "Damage: ", 4),
             e("ok", "Enable HUD Mk-IV {name}", 5),

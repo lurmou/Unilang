@@ -25,3 +25,6 @@ mirror_root_attrs = { language = "Simplified Chinese", translatedname = "中文(
 [placeholders]
 # [name] 形式的变量（小写；全大写如 [ASM] 视为普通文本）、‖color:..‖ 颜色标签、字面 \n
 patterns = ['\[[a-z][a-z0-9_]*\]', '‖color:[^‖]+‖', '‖end‖', '\\n']
+
+[llm]
+brief = "Barotrauma is a 2D co-op sci-fi submarine simulator set beneath Europa's ice. 'Ballast' is a submarine diving tank; 'Hull' is outer ship plating; 'Husk' is a parasitic infection; 'Affliction' is a medical/status condition; 'Clown' refers to the Honkmother cult; 'Coalition' and 'Separatists' are rival factions. Keep UI labels concise and technical."

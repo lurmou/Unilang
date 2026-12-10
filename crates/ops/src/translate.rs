@@ -139,6 +139,16 @@ pub fn apply_rules(text: &str, rules: &[ReplaceRule]) -> String {
     apply_compiled_rules(text, &compiled)
 }
 
+/// 翻译进度回调包装（保留 `Options` 的 `Debug + Clone` 能力）。
+#[derive(Clone)]
+pub struct ProgressHook(pub Arc<dyn Fn(usize, usize, String) + Send + Sync>);
+
+impl std::fmt::Debug for ProgressHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProgressHook(..)")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// 每批条数（会再按各引擎上限切分）。
@@ -161,6 +171,10 @@ pub struct Options {
     pub pre_replace: Vec<ReplaceRule>,
     /// 译后替换规则（还原占位符后、写库前作用于译文）。
     pub post_replace: Vec<ReplaceRule>,
+    /// 仅重翻已标 `doubt = true` 且未锁定的 `draft` / `translated` 条目（不动已校对/定稿/未译条目）。
+    pub only_doubt: bool,
+    /// 可选进度回调：`(已完成条数, 总待处理条数, 阶段摘要)`。
+    pub on_progress: Option<ProgressHook>,
 }
 
 /// 大模型上下文开关。全开最准，关掉能省输入字数。
@@ -236,6 +250,8 @@ impl Default for Options {
             extra_protect: Vec::new(),
             pre_replace: Vec::new(),
             post_replace: Vec::new(),
+            only_doubt: false,
+            on_progress: None,
         }
     }
 }
@@ -245,6 +261,7 @@ pub struct Report {
     pub considered: usize,
     pub chars: u64,
     pub glossary_filled: usize,
+    pub tm_filled: usize,
     pub mt_filled: usize,
     pub llm_filled: usize,
     /// 写入了，但没通过术语检查，已标「有疑问」。
@@ -286,13 +303,158 @@ struct Pending {
     related: Vec<String>,
 }
 
-/// 一条候选：来源引擎、`⟦n⟧` 风格的遮罩译文、还原后的译文、术语问题。
+/// 一条候选：来源引擎、`⟦n⟧` 风格的遮罩译文、还原后的译文、术语问题与译后自检异常。
 #[derive(Clone)]
 struct Candidate {
     engine: String,
     bracketed: String,
     text: String,
     violations: Vec<Violation>,
+    sanity_issue: Option<String>,
+}
+
+impl Candidate {
+    fn is_clean(&self) -> bool {
+        self.violations.is_empty() && self.sanity_issue.is_none()
+    }
+}
+
+/// 净化送给大模型的 `key` 提示：剥离 `.mod` 文件名与数字 ID，避免低端模型误把文件名当原文翻译。
+pub fn sanitize_key_for_llm(game_id: &str, raw_key: &str) -> String {
+    if game_id.eq_ignore_ascii_case("kenshi") {
+        return unilang_games::kenshi::sanitize_key_hint(raw_key);
+    }
+    raw_key.trim().to_owned()
+}
+
+fn is_cjk(c: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&c)
+}
+
+fn has_severe_repetition(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() < 8 {
+        return false;
+    }
+    let mut run = 1usize;
+    for w in chars.windows(2) {
+        if w[0] == w[1]
+            && !matches!(
+                w[0],
+                '.' | '-'
+                    | '='
+                    | '*'
+                    | '_'
+                    | ' '
+                    | '…'
+                    | '—'
+                    | '~'
+                    | '!'
+                    | '?'
+                    | '！'
+                    | '？'
+                    | '。'
+            )
+        {
+            run += 1;
+            if run >= 8 {
+                return true;
+            }
+        } else {
+            run = 1;
+        }
+    }
+    for pat_len in 2..=6 {
+        if chars.len() < pat_len * 5 {
+            continue;
+        }
+        let mut i = 0;
+        while i + pat_len * 5 <= chars.len() {
+            let pat = &chars[i..i + pat_len];
+            if pat
+                .iter()
+                .all(|c| c.is_whitespace() || c.is_ascii_punctuation())
+            {
+                i += 1;
+                continue;
+            }
+            let mut reps = 1usize;
+            while i + (reps + 1) * pat_len <= chars.len()
+                && &chars[i + reps * pat_len..i + (reps + 1) * pat_len] == pat
+            {
+                reps += 1;
+                if reps >= 5 {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+/// 面向机翻与轻量/低端大模型的低误报译后自检：拦截元数据泄露、漏翻照抄、长度暴涨/截断、复读退化。
+pub fn sanity_check(
+    source: &str,
+    target: &str,
+    source_lang: &str,
+    target_lang: &str,
+    mod_name: &str,
+) -> Option<String> {
+    let src = source.trim();
+    let tgt = target.trim();
+    if src.is_empty() || tgt.is_empty() {
+        return None;
+    }
+    let src_low = src.to_ascii_lowercase();
+    let tgt_low = tgt.to_ascii_lowercase();
+
+    // 1. 元数据泄露：译文冒出 `.mod` 文件名，或原文未含 mod 名但译文原样输出了 mod 名。
+    if tgt_low.contains(".mod") && !src_low.contains(".mod") {
+        return Some("译文误包含了 .mod 文件名，请只翻译 source 原文".into());
+    }
+    let mod_trim = mod_name.trim();
+    if mod_trim.chars().count() >= 4
+        && tgt.eq_ignore_ascii_case(mod_trim)
+        && !src_low.contains(&mod_trim.to_ascii_lowercase())
+    {
+        return Some("译文误输出了 Mod 名称，请只翻译 source 原文".into());
+    }
+
+    let is_zh = target_lang.to_ascii_lowercase().starts_with("zh");
+    let cjk_count = tgt.chars().filter(|&c| is_cjk(c)).count();
+
+    // 2. 疑似漏翻 / 原文照抄（目标为中文且原文含多个普通英文单词）
+    if is_zh && source_lang != target_lang && cjk_count == 0 && tgt.eq_ignore_ascii_case(src) {
+        let normal_en_words = src
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .filter(|w| w.len() >= 2 && !w.chars().all(|c| c.is_ascii_uppercase()))
+            .count();
+        let ascii_letters = src.chars().filter(|c| c.is_ascii_alphabetic()).count();
+        if normal_en_words >= 2 && ascii_letters >= 6 {
+            return Some("译文与英文原文完全一致（疑似漏翻），请翻译成中文".into());
+        }
+    }
+
+    // 3. 长度异常比：极短词条发散成长段说明，或长句被截断
+    if is_zh {
+        let src_words = src.split_whitespace().count();
+        let src_chars = src.chars().count();
+        let tgt_chars = tgt.chars().count();
+        if src_words <= 3 && src_chars <= 25 && cjk_count > 60 {
+            return Some("极短原文译出了过长内容（疑似发散或混入说明），请简洁直译 source".into());
+        }
+        if src_chars >= 60 && tgt_chars < 3 {
+            return Some("长句译文过短（疑似截断），请完整翻译 source".into());
+        }
+    }
+
+    // 4. 严重复读 / 模型退化
+    if has_severe_repetition(tgt) {
+        return Some("译文出现严重重复或退化，请重新自然翻译".into());
+    }
+
+    None
 }
 
 fn describe(v: &[Violation]) -> String {
@@ -422,7 +584,10 @@ async fn run_mt(
     } else {
         for chunk in groups.chunks(e.engine.max_batch().max(1)) {
             let batch = Batch {
-                texts: chunk.iter().map(|(rep_j, _)| masked[*rep_j].text.clone()).collect(),
+                texts: chunk
+                    .iter()
+                    .map(|(rep_j, _)| masked[*rep_j].text.clone())
+                    .collect(),
                 source_lang: cx.sl.clone(),
                 target_lang: cx.tl.clone(),
             };
@@ -450,11 +615,14 @@ async fn run_mt(
         match Masker::unmask(r, &masked[j], style) {
             Ok(text) => {
                 let violations = unilang_termbase::check(cx.matcher, &items[i].source, &text);
+                let sanity_issue =
+                    sanity_check(&items[i].source, &text, &cx.sl, &cx.tl, cx.mod_name);
                 cands[i] = Some(Candidate {
                     engine: id.into(),
                     bracketed: to_brackets(r, style),
                     text,
                     violations,
+                    sanity_issue,
                 });
             }
             Err(err) => rep
@@ -491,9 +659,7 @@ fn llm_context(items: &[Pending], cx: &Ctx<'_>) -> Result<Context> {
                 game_id: cx.game,
                 key: None,
             };
-            if let Some(best) = tm::lookup(cx.store, q, 75, 1)?.into_iter().next()
-                && best.score < 100
-            {
+            if let Some(best) = tm::lookup(cx.store, q, 75, 1)?.into_iter().next() {
                 ctx.examples.push((best.hit.source, best.hit.target));
             }
         }
@@ -657,24 +823,33 @@ async fn run_llm(
         .unwrap_or_else(|| l.engine.max_batch().max(1));
 
     for round in 0..2 {
-        if opts.cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if opts
+            .cancel
+            .as_deref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
             break;
         }
         let mut retry = Vec::new();
         for chunk in todo.chunks(batch_size) {
-            if opts.cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if opts
+                .cancel
+                .as_deref()
+                .is_some_and(|c| c.load(Ordering::Relaxed))
+            {
                 break;
             }
             // (下标, 请求, 缓存键)
             let reqs: Vec<(usize, Item, String)> = chunk
                 .iter()
                 .map(|&i| {
+                    let clean_key = sanitize_key_for_llm(cx.game, &items[i].key);
                     let item = Item {
                         id: i.to_string(),
                         source: masked[i].text.clone(),
                         candidates: mt[i].iter().map(|c| c.bracketed.clone()).collect(),
                         problem: problems.get(&i).cloned(),
-                        key: Some(items[i].key.clone()),
+                        key: (!clean_key.is_empty()).then_some(clean_key.clone()),
                         nearby: if cx.context.neighbors {
                             items[i].nearby.clone()
                         } else {
@@ -695,6 +870,7 @@ async fn run_llm(
                         &cx.context.tag(),
                         cx.game_brief.unwrap_or(""),
                         cx.mod_brief.unwrap_or(""),
+                        &clean_key,
                         &item.source,
                         &item.candidates.join("\u{1e}"),
                         item.problem.as_deref().unwrap_or(""),
@@ -744,7 +920,8 @@ async fn run_llm(
                     Ok((m, ref_map, tok)) => {
                         let chars: u64 = ask.iter().map(|r| r.source.chars().count() as u64).sum();
                         cx.store.add_usage(id, cx.month, chars)?;
-                        cx.store.add_tokens(id, cx.month, tok.prompt, tok.completion)?;
+                        cx.store
+                            .add_tokens(id, cx.month, tok.prompt, tok.completion)?;
                         rep.prompt_tokens += tok.prompt;
                         rep.completion_tokens += tok.completion;
                         *rep.sent.entry(id.into()).or_insert(0) += chars;
@@ -767,6 +944,7 @@ async fn run_llm(
                     }
                 }
             }
+            let mut chunk_unmasked: Vec<(usize, String)> = Vec::new();
             for &i in chunk {
                 if let Some(why) = refused_here.get(&i) {
                     rep.refused += 1;
@@ -783,11 +961,21 @@ async fn run_llm(
                     Ok(text) => {
                         let violations =
                             unilang_termbase::check(cx.matcher, &items[i].source, &text);
+                        let sanity_issue =
+                            sanity_check(&items[i].source, &text, &cx.sl, &cx.tl, cx.mod_name);
+                        chunk_unmasked.push((i, text.clone()));
+                        let mut reasons: Vec<String> = Vec::new();
                         if !violations.is_empty() {
-                            problems.insert(i, describe(&violations));
+                            reasons.push(describe(&violations));
+                        }
+                        if let Some(ref s) = sanity_issue {
+                            reasons.push(s.clone());
+                        }
+                        if !reasons.is_empty() {
+                            problems.insert(i, reasons.join("；"));
                             retry.push(i);
                         }
-                        let better = out.get(&i).is_none_or(|old| !old.violations.is_empty());
+                        let better = out.get(&i).is_none_or(|old| !old.is_clean());
                         if better {
                             out.insert(
                                 i,
@@ -796,6 +984,7 @@ async fn run_llm(
                                     bracketed: t.clone(),
                                     text,
                                     violations,
+                                    sanity_issue,
                                 },
                             );
                         }
@@ -803,6 +992,35 @@ async fn run_llm(
                     Err(err) => {
                         problems.insert(i, format!("{err}；占位符 ⟦n⟧ 必须全部原样保留"));
                         retry.push(i);
+                    }
+                }
+            }
+            // 批内串行/复读拦截：同批 ≥3 条不同原文返回了完全相同的译文，触发定向重试。
+            let mut by_text: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (idx, txt) in &chunk_unmasked {
+                let tr = txt.trim();
+                if !tr.is_empty() {
+                    by_text.entry(tr).or_default().push(*idx);
+                }
+            }
+            for group in by_text.values() {
+                if group.len() < 3 {
+                    continue;
+                }
+                let distinct_sources: HashSet<&str> =
+                    group.iter().map(|&idx| items[idx].source.trim()).collect();
+                if distinct_sources.len() >= 3 {
+                    let msg = "同批多条不同原文返回了完全相同的译文（疑似串行），请严格按各自 source 独立翻译";
+                    for &idx in group {
+                        if let Some(c) = out.get_mut(&idx)
+                            && c.sanity_issue.is_none()
+                        {
+                            c.sanity_issue = Some(msg.into());
+                        }
+                        if !retry.contains(&idx) {
+                            problems.insert(idx, msg.into());
+                            retry.push(idx);
+                        }
                     }
                 }
             }
@@ -821,8 +1039,7 @@ async fn run_llm(
 fn pick(llm: Option<&Candidate>, mt: Option<&Candidate>) -> Option<(Candidate, Origin)> {
     let l = llm.cloned().map(|c| (c, Origin::Llm));
     let t = mt.cloned().map(|c| (c, Origin::Mt));
-    let ok =
-        |x: &Option<(Candidate, Origin)>| x.as_ref().is_some_and(|(c, _)| c.violations.is_empty());
+    let ok = |x: &Option<(Candidate, Origin)>| x.as_ref().is_some_and(|(c, _)| c.is_clean());
     if ok(&l) {
         l
     } else if ok(&t) {
@@ -844,7 +1061,9 @@ pub fn translate(
     let m = store
         .get_mod(mod_id)?
         .with_context(|| format!("没有 id 为 {mod_id} 的 mod"))?;
-    let game_brief = store.game_brief(&m.game_id)?;
+    let game_brief = store
+        .game_brief(&m.game_id)?
+        .or_else(|| profile.llm_brief.clone());
     let mod_brief = store.mod_brief(mod_id)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -878,13 +1097,16 @@ pub fn translate(
                 }
                 if let Some(er) = unilang_games::entity_ref(&m.game_id, &u.key) {
                     let tr_text = u.tr.and_then(|t| t.text);
-                    entity_index.entry(er.entity_id).or_default().push(EntityPeer {
-                        unit_id: u.unit_id,
-                        role: er.role,
-                        label: er.label,
-                        source: u.source,
-                        translation: tr_text,
-                    });
+                    entity_index
+                        .entry(er.entity_id)
+                        .or_default()
+                        .push(EntityPeer {
+                            unit_id: u.unit_id,
+                            role: er.role,
+                            label: er.label,
+                            source: u.source,
+                            translation: tr_text,
+                        });
                 }
             }
         }
@@ -894,7 +1116,11 @@ pub fn translate(
         if budget == 0 {
             break;
         }
-        if opts.cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if opts
+            .cancel
+            .as_deref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
             rep.cancelled = true;
             break;
         }
@@ -928,18 +1154,22 @@ pub fn translate(
                     Some(t) => (t.status, t.text.clone()),
                     None => (Status::NEW, None),
                 };
-                let open = matches!(status.state, State::Untranslated | State::NeedsReview)
-                    && !status.locked;
+                let open = if opts.only_doubt {
+                    status.doubt
+                        && matches!(status.state, State::Draft | State::Translated)
+                        && !status.locked
+                } else {
+                    matches!(status.state, State::Untranslated | State::NeedsReview)
+                        && !status.locked
+                };
                 let picked = opts.only.as_ref().is_none_or(|o| o.contains(&u.unit_id));
                 (open && picked && !u.source.trim().is_empty()).then(|| {
                     let related = if opts.context.related {
                         unilang_games::entity_ref(&m.game_id, &u.key)
                             .and_then(|me| {
                                 let peers = entity_index.get(&me.entity_id)?;
-                                let mut picked_peers: Vec<_> = peers
-                                    .iter()
-                                    .filter(|p| p.unit_id != u.unit_id)
-                                    .collect();
+                                let mut picked_peers: Vec<_> =
+                                    peers.iter().filter(|p| p.unit_id != u.unit_id).collect();
                                 // 翻名称优先看描述；翻描述优先看名称；附属字段先看名称再看描述。
                                 picked_peers.sort_by_key(|p| {
                                     use unilang_games::EntityRole::*;
@@ -1004,6 +1234,15 @@ pub fn translate(
             continue;
         }
 
+        let total_for_res = pending.len();
+        let mut done_for_res = 0usize;
+        let emit_progress = |done: usize, total: usize, detail: String| {
+            if let Some(hook) = &opts.on_progress {
+                (hook.0)(done, total, detail);
+            }
+        };
+        emit_progress(0, total_for_res, format!("准备翻译 {total_for_res} 条…"));
+
         // 第 3.5 层：已批准术语表整条精确直出短路（与 `v1_units_translate` 共用同一套规则与 `Matcher::exact`）。
         let mut glossary_hits: Vec<(Pending, String)> = Vec::new();
         let mut remaining: Vec<Pending> = Vec::with_capacity(pending.len());
@@ -1050,13 +1289,104 @@ pub fn translate(
                 }
                 Ok(())
             })?;
+            done_for_res += glossary_hits.len();
+            emit_progress(
+                done_for_res,
+                total_for_res,
+                format!(
+                    "术语直填 {} 条，剩余 {} 条…",
+                    glossary_hits.len(),
+                    remaining.len()
+                ),
+            );
+        }
+        // 第 3.6 层：翻译记忆 ≥100% 精确命中自动复用（零配置省额度防幻觉；仅普通批量翻译生效，重翻疑难条时不拦截）。
+        if !opts.only_doubt && !remaining.is_empty() {
+            let mut tm_hits: Vec<(Pending, String)> = Vec::new();
+            let mut after_tm: Vec<Pending> = Vec::with_capacity(remaining.len());
+            for p in remaining {
+                let q = Query {
+                    source: &p.source,
+                    source_lang: &r.source_lang,
+                    target_lang: &r.target_lang,
+                    game_id: &m.game_id,
+                    key: Some(&p.key),
+                };
+                let matched = tm::lookup(store, q, 100, 1)?
+                    .into_iter()
+                    .next()
+                    .filter(|b| {
+                        b.score >= 100
+                            && !b.hit.target.trim().is_empty()
+                            && unilang_termbase::check(&matcher, &p.source, &b.hit.target)
+                                .is_empty()
+                            && sanity_check(
+                                &p.source,
+                                &b.hit.target,
+                                &r.source_lang,
+                                &r.target_lang,
+                                &m.name,
+                            )
+                            .is_none()
+                    });
+                if let Some(best) = matched {
+                    tm_hits.push((p, best.hit.target));
+                } else {
+                    after_tm.push(p);
+                }
+            }
+            if !tm_hits.is_empty() {
+                store.with_tx(|s| -> Result<()> {
+                    for (p, tgt) in &tm_hits {
+                        let replaced = apply_compiled_rules(tgt, &post_compiled);
+                        let final_text = if replaced.trim().is_empty() {
+                            tgt.clone()
+                        } else {
+                            replaced
+                        };
+                        let next = p.status.apply(Event::MachineFill)?;
+                        s.put_translation(
+                            p.unit_id,
+                            &r.target_lang,
+                            Some(&final_text),
+                            next,
+                            Some(Origin::Tm),
+                        )?;
+                        s.log_event(EventRec {
+                            unit_id: Some(p.unit_id),
+                            lang: Some(&r.target_lang),
+                            kind: "tm_fill",
+                            actor: "tm",
+                            old_text: p.old.as_deref(),
+                            new_text: Some(&final_text),
+                        })?;
+                        rep.tm_filled += 1;
+                    }
+                    Ok(())
+                })?;
+                done_for_res += tm_hits.len();
+                emit_progress(
+                    done_for_res,
+                    total_for_res,
+                    format!(
+                        "记忆库复用 {} 条，剩余 {} 条…",
+                        tm_hits.len(),
+                        after_tm.len()
+                    ),
+                );
+            }
+            remaining = after_tm;
         }
         if remaining.is_empty() {
             continue;
         }
 
         for chunk in remaining.chunks(opts.batch.max(1)) {
-            if opts.cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if opts
+                .cancel
+                .as_deref()
+                .is_some_and(|c| c.load(Ordering::Relaxed))
+            {
                 rep.cancelled = true;
                 break;
             }
@@ -1085,8 +1415,9 @@ pub fn translate(
                     if down.contains(&l.config.id) {
                         continue;
                     }
-                    let rest: Vec<usize> =
-                        (0..chunk.len()).filter(|i| !refined.contains_key(i)).collect();
+                    let rest: Vec<usize> = (0..chunk.len())
+                        .filter(|i| !refined.contains_key(i))
+                        .collect();
                     if rest.is_empty() {
                         break;
                     }
@@ -1118,8 +1449,24 @@ pub fn translate(
                         }
                         continue;
                     };
-                    let mut next = p.status.apply(Event::MachineFill)?;
-                    if !c.violations.is_empty() {
+                    let mut next = if opts.only_doubt
+                        && p.status.state == State::Translated
+                        && !p.status.locked
+                    {
+                        Status {
+                            state: State::Translated,
+                            locked: false,
+                            doubt: false,
+                            has_text: true,
+                        }
+                    } else {
+                        let mut st = p.status.apply(Event::MachineFill)?;
+                        if opts.only_doubt {
+                            st.doubt = false;
+                        }
+                        st
+                    };
+                    if !c.is_clean() {
                         next = next.apply(Event::MarkDoubt)?;
                         rep.doubtful += 1;
                     }
@@ -1136,6 +1483,30 @@ pub fn translate(
                         next,
                         Some(*origin),
                     )?;
+                    if opts.only_doubt && c.is_clean() {
+                        let nh = unilang_tm::norm_hash(&p.source);
+                        let norm = unilang_tm::normalize(&p.source);
+                        let _ = s.tm_purge_lower_conflicts(
+                            &nh,
+                            &r.source_lang,
+                            &r.target_lang,
+                            &m.game_id,
+                            &final_text,
+                        );
+                        let _ = s.tm_upsert(&unilang_store::TmNew {
+                            source_lang: &r.source_lang,
+                            target_lang: &r.target_lang,
+                            source: &p.source,
+                            norm: &norm,
+                            norm_hash: &nh,
+                            target: &final_text,
+                            game_id: &m.game_id,
+                            mod_name: Some(&m.name),
+                            key: Some(&p.key),
+                            quality: "translated",
+                            origin: "retranslate-doubt",
+                        });
+                    }
                     s.log_event(EventRec {
                         unit_id: Some(p.unit_id),
                         lang: Some(&r.target_lang),
@@ -1158,6 +1529,15 @@ pub fn translate(
                 }
                 Ok(())
             })?;
+            done_for_res += chunk.len();
+            emit_progress(
+                done_for_res,
+                total_for_res,
+                format!(
+                    "已处理 {done_for_res}/{total_for_res} 条（机翻 {}，大模型 {}，有疑问 {}）",
+                    rep.mt_filled, rep.llm_filled, rep.doubtful
+                ),
+            );
             if mt.iter().all(|e| down.contains(&e.config.id))
                 && llm.iter().all(|l| down.contains(&l.config.id))
             {
