@@ -1,7 +1,7 @@
 name: Dependabot auto-merge
 
-# zizmor: ignore[dangerous-triggers] no checkout of PR code; only enables auto-merge for Dependabot PRs
-on: pull_request_target
+# No checkout of PR code; only enables auto-merge for Dependabot PRs.
+on: pull_request_target # zizmor: ignore[dangerous-triggers]
 
 permissions:
   contents: write
