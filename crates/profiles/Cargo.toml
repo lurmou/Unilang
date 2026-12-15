@@ -12,4 +12,4 @@ serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
 toml = "1.2.3"
 unilang-formats = { version = "0.2.0", path = "../formats" }
-walkdir = "2.5.1"
+walkdir = "3.1.0"
