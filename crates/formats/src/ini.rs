@@ -155,10 +155,10 @@ pub(crate) fn write(text: &str, updates: &[(String, String)]) -> Result<WriteOut
             // 如 `[A.B]` 里的键编码为 `A.B.key`，叶键也可含 `.`）。
             let existing_sec = k
                 .match_indices('.')
-                .filter(|(i, _)| {
+                .rev()
+                .find(|(i, _)| {
                     *i > 0 && *i + 1 < k.len() && doc.section_ends.contains_key(&k[..*i])
                 })
-                .last()
                 .map(|(i, _)| (k[..i].to_owned(), k[i + 1..].to_owned()));
             match existing_sec {
                 Some((sec, leaf)) => {
