@@ -1337,13 +1337,17 @@ pub(crate) async fn v1_units_translate(
         let mut qa_warnings: Vec<Value> = Vec::new();
         let mut to_persist: Vec<(usize, i64, String, String, String, bool)> = Vec::new();
         let mut saw_rate_limit = false;
+        let mut degraded_to_free_mt = false;
 
         // Phase 2: translate pending entries without holding the DB lock,
         // honoring the engine's `max_batch()` (25 for LLM). For LLM engines,
         // use `OpenAiCompat::refine_with_usage` with fieldType hints, batch-
         // matched glossary terms, truncated-JSON salvage, and post-translation
-        // QA targeted retry.
+        // QA targeted retry. If all configured engines fail (e.g. invalid key,
+        // exhausted quota, timeout), degrade cleanly to built-in free web MT
+        // with CJK proper-noun placeholder locking instead of failing the job.
         if req.options.use_mt && !pending.is_empty() {
+            let cjk_target = is_cjk_target_lang(&target_lang);
             let engines = build_enabled_built_engines(&st_bg.engines_path);
             if !engines.is_empty() {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -1409,18 +1413,41 @@ pub(crate) async fn v1_units_translate(
                                     .iter()
                                     .map(|(_, _, u)| masker.mask(&u.source, style))
                                     .collect();
+                                let term_masked_pairs: Vec<(String, Vec<(String, String)>)> =
+                                    masked
+                                        .iter()
+                                        .map(|m| {
+                                            if cjk_target {
+                                                mask_proper_noun_terms(&m.text, &matcher)
+                                            } else {
+                                                (m.text.clone(), Vec::new())
+                                            }
+                                        })
+                                        .collect();
                                 let batch = Batch {
-                                    texts: masked.iter().map(|m| m.text.clone()).collect(),
+                                    texts: term_masked_pairs
+                                        .iter()
+                                        .map(|(t, _)| t.clone())
+                                        .collect(),
                                     source_lang: "en".into(),
                                     target_lang: target_lang.clone(),
                                 };
                                 match rt.block_on(translate_with_retry(eng.as_ref(), &batch, 2)) {
                                     Ok(out) if out.len() == chunk.len() => {
-                                        for (local_i, (zh, m)) in
-                                            out.into_iter().zip(masked.iter()).enumerate()
+                                        for (local_i, ((zh, m), (_, slots))) in out
+                                            .into_iter()
+                                            .zip(masked.iter())
+                                            .zip(term_masked_pairs.iter())
+                                            .enumerate()
                                         {
+                                            let restored_terms = if !slots.is_empty() {
+                                                unmask_proper_noun_terms(&zh, slots).unwrap_or(zh)
+                                            } else {
+                                                zh
+                                            };
                                             let unmasked =
-                                                Masker::unmask(&zh, m, style).unwrap_or(zh);
+                                                Masker::unmask(&restored_terms, m, style)
+                                                    .unwrap_or(restored_terms);
                                             let warnings = qa_check_termbase(
                                                 &matcher,
                                                 &chunk[local_i].2.source,
@@ -1444,6 +1471,47 @@ pub(crate) async fn v1_units_translate(
                             StatusCode::TOO_MANY_REQUESTS,
                             "翻译引擎触发限流（429），请稍后重试或降低并发".into(),
                         ));
+                    }
+                    // Configured engines all failed (non-429): automatically degrade
+                    // to built-in free web MT with glossary placeholder locking.
+                    if chunk_results.is_empty() {
+                        degraded_to_free_mt = true;
+                        for (local_i, (_, _, u)) in chunk.iter().enumerate() {
+                            let masked = masker.mask(&u.source, MaskStyle::Brackets);
+                            let translated = rt.block_on(async {
+                                if local_i > 0 {
+                                    tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+                                }
+                                if cjk_target {
+                                    let (term_masked, slots) =
+                                        mask_proper_noun_terms(&masked.text, &matcher);
+                                    if !slots.is_empty() {
+                                        if let Some(res) =
+                                            translate_free_with_chunking(&term_masked, &target_lang)
+                                                .await
+                                            && let Some(restored) =
+                                                unmask_proper_noun_terms(&res, &slots)
+                                        {
+                                            return Some(restored);
+                                        }
+                                        tokio::time::sleep(std::time::Duration::from_millis(80))
+                                            .await;
+                                    }
+                                }
+                                translate_free_with_chunking(&masked.text, &target_lang).await
+                            });
+                            if let Some(zh_masked) = translated {
+                                let unmasked =
+                                    Masker::unmask(&zh_masked, &masked, MaskStyle::Brackets)
+                                        .unwrap_or(zh_masked);
+                                let warnings = if !cjk_target {
+                                    qa_check_termbase(&matcher, &u.source, &unmasked)
+                                } else {
+                                    Vec::new()
+                                };
+                                chunk_results.insert(local_i, (unmasked, warnings));
+                            }
+                        }
                     }
                     for (local_i, (idx, uid, u)) in chunk.iter().enumerate() {
                         if let Some((zh, warnings)) = chunk_results.remove(&local_i) {
@@ -1480,7 +1548,6 @@ pub(crate) async fn v1_units_translate(
                     .enable_all()
                     .build()
                     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                let cjk_target = is_cjk_target_lang(&target_lang);
                 for (i, (idx, uid, u)) in pending.iter().enumerate() {
                     let masked = masker.mask(&u.source, MaskStyle::Brackets);
                     let translated = rt.block_on(async {
@@ -1588,6 +1655,7 @@ pub(crate) async fn v1_units_translate(
             "game": game_id,
             "modId": mod_id,
             "modKey": req.mod_key,
+            "degraded": degraded_to_free_mt,
             "modName": mod_name,
             "targetLang": target_lang,
             "reviewUrl": format!("/#/mod/{mod_id}?f=doubt"),
