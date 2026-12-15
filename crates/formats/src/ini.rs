@@ -15,6 +15,9 @@ struct Doc {
     value_ranges: HashMap<String, (Range<usize>, bool)>,
     /// 每个分节的末尾插入位置。
     section_ends: HashMap<String, usize>,
+    /// 第一个分节头的行首位置；全局键必须插在这里之前，
+    /// 否则会被解析进最后一个分节。无分节时为 `None`。
+    first_section_start: Option<usize>,
     file_end: usize,
 }
 
@@ -22,6 +25,7 @@ fn parse_doc(text: &str) -> Result<Doc, FormatError> {
     let mut parsed = Parsed::default();
     let mut value_ranges: HashMap<String, (Range<usize>, bool)> = HashMap::new();
     let mut section_ends: HashMap<String, usize> = HashMap::new();
+    let mut first_section_start: Option<usize> = None;
     let mut seen: HashSet<String> = HashSet::new();
     let mut current_section: Option<String> = None;
 
@@ -44,6 +48,9 @@ fn parse_doc(text: &str) -> Result<Doc, FormatError> {
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() > 2 {
             let sec = trimmed[1..trimmed.len() - 1].trim().to_owned();
+            if first_section_start.is_none() {
+                first_section_start = Some(line_start);
+            }
             section_ends.entry(sec.clone()).or_insert(next_pos);
             current_section = Some(sec);
             continue;
@@ -95,6 +102,7 @@ fn parse_doc(text: &str) -> Result<Doc, FormatError> {
         parsed,
         value_ranges,
         section_ends,
+        first_section_start,
         file_end: text.len(),
     })
 }
@@ -113,7 +121,13 @@ pub(crate) fn write(text: &str, updates: &[(String, String)]) -> Result<WriteOut
         .collect();
 
     let mut splices = Vec::new();
-    let mut inserts_by_sec: HashMap<Option<String>, Vec<(String, String)>> = HashMap::new();
+    // 已有分节内的新增键：分节名 → (叶键, 值)。
+    let mut inserts_by_sec: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    // 文件里还没有的分节：按首次出现顺序分组，写回时在文件末尾新建分节头。
+    // 若把 `Section.key` 原样追加到末尾，重解析会变成 `LastSection.Section.key`。
+    let mut new_sections: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    // 全局键：必须插在第一个分节头之前，追加到末尾会被解析进最后一个分节。
+    let mut global_inserts: Vec<(String, String)> = Vec::new();
     let mut updated = 0usize;
     let mut inserted = 0usize;
 
@@ -137,33 +151,99 @@ pub(crate) fn write(text: &str, updates: &[(String, String)]) -> Result<WriteOut
             });
             updated += 1;
         } else {
-            let (sec, leaf) = match k.split_once('.') {
-                Some((s, l)) if doc.section_ends.contains_key(s) => {
-                    (Some(s.to_owned()), l.to_owned())
+            // 优先匹配已有的最长分节名前缀（分节名本身可含 `.`，
+            // 如 `[A.B]` 里的键编码为 `A.B.key`，叶键也可含 `.`）。
+            let existing_sec = k
+                .match_indices('.')
+                .rev()
+                .find(|(i, _)| {
+                    *i > 0 && *i + 1 < k.len() && doc.section_ends.contains_key(&k[..*i])
+                })
+                .map(|(i, _)| (k[..i].to_owned(), k[i + 1..].to_owned()));
+            match existing_sec {
+                Some((sec, leaf)) => {
+                    inserts_by_sec.entry(sec).or_default().push((leaf, clean_v));
                 }
-                _ => (None, k.clone()),
-            };
-            inserts_by_sec.entry(sec).or_default().push((leaf, clean_v));
+                None => match k.split_once('.') {
+                    // 文件本身是分节结构时，点号键按 `Section.key` 编码理解：
+                    // 分节不存在就新建。文件无任何分节时保持字面键名，
+                    // 兼容 properties 风格的点号全局键（如 `gui.menu`）。
+                    Some((sec, leaf))
+                        if doc.first_section_start.is_some()
+                            && !sec.is_empty()
+                            && !leaf.is_empty() =>
+                    {
+                        match new_sections.iter_mut().find(|(s, _)| s.as_str() == sec) {
+                            Some((_, items)) => items.push((leaf.to_owned(), clean_v)),
+                            None => new_sections
+                                .push((sec.to_owned(), vec![(leaf.to_owned(), clean_v)])),
+                        }
+                    }
+                    _ => global_inserts.push((k.clone(), clean_v)),
+                },
+            }
             inserted += 1;
         }
     }
 
     let nl = newline(text);
-    for (sec, items) in inserts_by_sec {
-        let mut block = String::new();
-        let insert_at = match sec {
-            Some(ref s) => doc.section_ends.get(s).copied().unwrap_or(doc.file_end),
-            None => doc.file_end,
-        };
-        if insert_at > 0 && !text[..insert_at].ends_with('\n') {
-            block.push_str(nl);
-        }
+    // 插入点之前需要补换行的情形：前文非空、不以换行结尾、且不只是 BOM。
+    let needs_leading_nl = |insert_at: usize| {
+        insert_at > 0
+            && !text[..insert_at].ends_with('\n')
+            && &text[..insert_at] != "\u{feff}"
+    };
+    let push_lines = |block: &mut String, items: &[(String, String)]| {
         for (k, v) in items {
-            block.push_str(&k);
+            block.push_str(k);
             block.push('=');
-            block.push_str(&v);
+            block.push_str(v);
             block.push_str(nl);
         }
+    };
+
+    // 新分节的 splice 先入队：它与「最后一个已有分节末尾」的插入点同为文件末尾时，
+    // apply_splices 的稳定排序保证先应用新分节块、再应用已有分节的键，
+    // 最终顺序为已有分节的键在前、新分节头在后。
+    if !new_sections.is_empty() {
+        let mut block = String::new();
+        if needs_leading_nl(doc.file_end) {
+            block.push_str(nl);
+        }
+        for (idx, (sec, items)) in new_sections.iter().enumerate() {
+            if idx > 0 || (!text.is_empty() && !block.ends_with(nl)) {
+                block.push_str(nl);
+            }
+            block.push('[');
+            block.push_str(sec);
+            block.push(']');
+            block.push_str(nl);
+            push_lines(&mut block, items);
+        }
+        splices.push(Splice {
+            range: doc.file_end..doc.file_end,
+            with: block,
+        });
+    }
+    for (sec, items) in &inserts_by_sec {
+        let insert_at = doc.section_ends.get(sec).copied().unwrap_or(doc.file_end);
+        let mut block = String::new();
+        if needs_leading_nl(insert_at) {
+            block.push_str(nl);
+        }
+        push_lines(&mut block, items);
+        splices.push(Splice {
+            range: insert_at..insert_at,
+            with: block,
+        });
+    }
+    if !global_inserts.is_empty() {
+        let insert_at = doc.first_section_start.unwrap_or(doc.file_end);
+        let mut block = String::new();
+        if needs_leading_nl(insert_at) {
+            block.push_str(nl);
+        }
+        push_lines(&mut block, &global_inserts);
         splices.push(Splice {
             range: insert_at..insert_at,
             with: block,
@@ -206,5 +286,101 @@ mod tests {
         assert!(out.text.contains("sword = 铁剑"));
         assert!(out.text.contains("shield = \"橡木盾\""));
         assert!(out.text.contains("bow=长弓"));
+    }
+
+    fn reparsed_keys(text: &str) -> Vec<String> {
+        parse(text)
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|e| e.key)
+            .collect()
+    }
+
+    #[test]
+    fn insert_into_missing_section_creates_section_header() {
+        // 修复前：`Quests.intro=…` 被追加到文件末尾，重解析变成 `Items.Quests.intro`。
+        let src = "[Items]\nsword=Iron Sword\n";
+        let out = write(
+            src,
+            &[
+                ("Quests.intro".into(), "序章".into()),
+                ("NPC.greet".into(), "你好".into()),
+                ("Quests.outro".into(), "终章".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out.inserted, 3);
+        assert_eq!(
+            reparsed_keys(&out.text),
+            ["Items.sword", "Quests.intro", "Quests.outro", "NPC.greet"]
+        );
+        // 同一新分节只建一个分节头，且按首次出现顺序分组。
+        assert_eq!(out.text.matches("[Quests]").count(), 1);
+        assert!(out.text.find("[Quests]") < out.text.find("[NPC]"));
+    }
+
+    #[test]
+    fn insert_global_key_before_first_section() {
+        // 修复前：全局键追加到末尾，重解析变成 `Items.title`。
+        let src = "; comment\n[Items]\nsword=Iron Sword\n";
+        let out = write(src, &[("title".into(), "标题".into())]).unwrap();
+        assert_eq!(reparsed_keys(&out.text), ["title", "Items.sword"]);
+        assert!(out.text.find("title=标题") < out.text.find("[Items]"));
+    }
+
+    #[test]
+    fn insert_global_key_with_bom_and_crlf() {
+        let src = "\u{feff}[Items]\r\nsword=Iron Sword\r\n";
+        let out = write(src, &[("title".into(), "标题".into())]).unwrap();
+        assert_eq!(reparsed_keys(&out.text), ["title", "Items.sword"]);
+        assert!(out.text.starts_with("\u{feff}title=标题\r\n[Items]"));
+    }
+
+    #[test]
+    fn dotted_key_without_any_section_stays_literal() {
+        // 无分节文件按 properties 风格理解，点号键保持字面，不擅自建分节。
+        let src = "title=Main Menu\n";
+        let out = write(src, &[("gui.menu".into(), "菜单".into())]).unwrap();
+        assert_eq!(reparsed_keys(&out.text), ["title", "gui.menu"]);
+        assert!(!out.text.contains("[gui]"));
+    }
+
+    #[test]
+    fn insert_uses_longest_existing_section_prefix() {
+        // 分节名本身含 `.` 时，`A.B.key` 应进 `[A.B]` 而不是 `[A]` 的 `B.key`。
+        let src = "[A]\nx=1\n[A.B]\ny=2\n";
+        let out = write(src, &[("A.B.key".into(), "值".into())]).unwrap();
+        assert_eq!(reparsed_keys(&out.text), ["A.x", "A.B.y", "A.B.key"]);
+        assert!(out.text.find("[A.B]") < out.text.find("key=值"));
+    }
+
+    #[test]
+    fn insert_into_last_section_and_new_section_together() {
+        // 两个插入点同为文件末尾：已有分节的键必须排在新分节头之前。
+        let src = "[Items]\nsword=Iron Sword\n";
+        let out = write(
+            src,
+            &[
+                ("Quests.intro".into(), "序章".into()),
+                ("Items.bow".into(), "长弓".into()),
+                ("title".into(), "标题".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            reparsed_keys(&out.text),
+            ["title", "Items.sword", "Items.bow", "Quests.intro"]
+        );
+    }
+
+    #[test]
+    fn insert_into_missing_section_without_trailing_newline() {
+        let src = "[Items]\nsword=Iron Sword";
+        let out = write(src, &[("Quests.intro".into(), "序章".into())]).unwrap();
+        assert_eq!(
+            reparsed_keys(&out.text),
+            ["Items.sword", "Quests.intro"]
+        );
     }
 }
