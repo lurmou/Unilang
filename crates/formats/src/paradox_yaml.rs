@@ -48,11 +48,25 @@ fn unescape_pdx(raw: &str) -> String {
 
 fn escape_pdx(val: &str) -> String {
     let mut out = String::with_capacity(val.len());
-    for c in val.chars() {
+    let mut chars = val.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
             '"' => out.push_str("\\\""),
-            '\r' => {}
+            // CRLF 归一为一个 \n；孤立 CR 也是换行，不能静默丢弃。
+            '\r' => {
+                if chars.peek() != Some(&'\n') {
+                    out.push_str("\\n");
+                }
+            }
             '\n' => out.push_str("\\n"),
+            // 值模型里 `\n`、`§` 等反斜杠序列原样保留（游戏内换行/颜色码），
+            // 不能无条件把反斜杠翻倍。但反斜杠紧跟 `"`、`\`、真实换行或位于
+            // 值末尾时不翻倍会让闭合引号被转义、或重解析时反斜杠被吞掉，
+            // 故只在这几种形态下写成 `\\`，与 unescape_pdx 互逆。
+            '\\' => match chars.peek() {
+                None | Some('"') | Some('\\') | Some('\n') | Some('\r') => out.push_str("\\\\"),
+                Some(_) => out.push('\\'),
+            },
             other => out.push(other),
         }
     }
@@ -247,5 +261,40 @@ mod tests {
         assert_eq!(reparsed.entries.len(), 3);
         assert_eq!(reparsed.entries[0].value, "红色“激光”");
         assert_eq!(reparsed.entries[2].value, "新科技");
+    }
+
+    #[test]
+    fn write_escapes_backslash_forms_without_touching_game_sequences() {
+        // 逐形态：反斜杠+引号、结尾反斜杠、双反斜杠、双反斜杠+引号必须
+        // 写回后重解析为原值；`\n` 字面序列与普通路径反斜杠保持原样。
+        let cases = [
+            r#"a\"b"#,
+            r"a\",
+            r"a\\b",
+            r#"\\""#,
+            r"a\nb",
+            r"C:\path\to",
+            r#"say "hi""#,
+        ];
+        for (i, value) in cases.iter().enumerate() {
+            let src = "l_english:\n k:0 \"old\"\n";
+            let out = write(src, &[("k".into(), (*value).into())]).unwrap();
+            let reparsed = parse(&out.text)
+                .unwrap_or_else(|e| panic!("形态 {i} {value:?} 写回后无法重解析：{e}"));
+            assert_eq!(&reparsed.entries[0].value, value, "形态 {i}");
+        }
+
+        // 孤立 CR 与 CRLF 都归一为游戏内换行 \n，不静默丢弃。
+        for value in ["a\rb", "a\r\nb", "a\nb"] {
+            let src = "l_english:\n k:0 \"old\"\n";
+            let out = write(src, &[("k".into(), value.into())]).unwrap();
+            assert!(out.text.contains(r#"k:0 "a\nb""#), "{value:?} -> {:?}", out.text);
+        }
+
+        // 新增条目走同一转义路径。
+        let src = "l_english:\n k:0 \"old\"\n";
+        let out = write(src, &[("k2".into(), r#"a\"b"#.into())]).unwrap();
+        let reparsed = parse(&out.text).unwrap();
+        assert_eq!(reparsed.entries[1].value, r#"a\"b"#);
     }
 }
