@@ -8,7 +8,7 @@
 - **Bilingual Web UI (`中文` / `English`)**: Instant language toggle in the header & Settings (auto-detects browser language, persisted in `localStorage`), Kanban board with **per-game filter pills**, full translation editor, side-by-side baseline diff, terminology & TM management.
 - **Multi-Engine & LLM Pipeline**: Supports OpenAI-compatible LLMs (DeepSeek, Gemini, OpenAI, OpenRouter, Ollama, LM Studio, vLLM, etc.) and traditional MT engines; static English system prompt for maximum **Prompt Caching**, per-batch matched glossary injection, truncated JSON salvage, and multi-language post-translation QA with targeted retry.
 - **Local Ecosystem Integration (`units.translate.v1`)**: Game-agnostic HTTP capability API (`POST /api/v1/units/translate`, `POST /api/v1/terms/import`) with automatic app discovery (`%LOCALAPPDATA%\LurmouSuite\apps\unilang.json`) and `--idle-exit-min` headless mode — powers one-click 11-language mod translation in [BEEP Kenshi Mod Manager Plus](https://github.com/lurmou/BEEP-Kenshi-Mod-Manager-Plus).
-- **Built-in Game Profiles**: `barotrauma`, `kenshi`, `minecraft`, `app-json` (declarative TOML profiles).
+- **Built-in Game Profiles**: `barotrauma`, `kenshi`, `minecraft`, `stellaris`, `app-json` (declarative TOML profiles).
 
 ## CLI Quick Start / 命令行用法
 
@@ -82,7 +82,7 @@ cargo run -p unilang-desktop          # 打开窗口；关窗口会缩到托盘�
 
 服务会按 `%APPDATA%\Unilang\settings.toml` 定时维护（默认 30 分钟一次），支持 `--idle-exit-min 15` 无头空闲自动退出（供本地生态应用静默拉起）。
 
-内置配置：`barotrauma`、`kenshi`、`minecraft`、`app-json`（i18next 风格 `locales/en.json`）。
+内置配置：`barotrauma`、`kenshi`、`minecraft`、`stellaris`、`app-json`（i18next 风格 `locales/en.json`）。
 
 ## 自动维护
 
@@ -106,6 +106,6 @@ cargo run -p unilang-desktop          # 打开窗口；关窗口会缩到托盘�
 
 已有中文的 key（游戏本体、mod 自带、别人的汉化包）一律跳过。修改加载列表前会备份到 `%APPDATA%\Unilang\backups`。
 
-内置配置：`barotrauma`、`minecraft`、`app-json`（i18next 风格 `locales/en.json`）。
+内置配置：`barotrauma`、`kenshi`、`minecraft`、`stellaris`、`app-json`（i18next 风格 `locales/en.json`）。
 
 设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
