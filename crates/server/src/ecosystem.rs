@@ -537,9 +537,10 @@ fn run_kenshi_sync_job(
         .ok()
         .flatten()
         .or_else(|| st.reg.get("kenshi").ok().and_then(|p| p.llm_brief.clone()));
-    let matcher = with_kenshi_core_zh_terms(
+    let matcher = with_kenshi_core_terms(
         terms::matcher(&store, "kenshi", None, &Langs::new("en", "zh-Hans"))
             .unwrap_or_else(|_| Arc::new(Matcher::new(Vec::new()))),
+        "zh-Hans",
     );
     type UnitIndex = HashMap<String, (i64, String)>;
     let mut mod_res_cache: HashMap<String, (i64, UnitIndex)> = HashMap::new();
@@ -993,42 +994,106 @@ pub struct UnitsTranslateReq {
     pub options: UnitsTranslateOptions,
 }
 
-/// Merge core Kenshi zh-Hans terminology and common mistranslation traps into
-/// a `Matcher` in memory without mutating the SQLite termbase or overriding user terms.
-fn with_kenshi_core_zh_terms(base: Arc<Matcher>) -> Arc<Matcher> {
-    const CORE_TERMS: &[(&str, &str, &[&str])] = &[
+/// Merge core Kenshi terminology and common mistranslation traps for CJK targets
+/// (`zh-Hans`, `zh-Hant`, `ja`, `ko`) into a `Matcher` in memory without mutating
+/// the SQLite termbase or overriding user terms.
+fn with_kenshi_core_terms(base: Arc<Matcher>, target_lang: &str) -> Arc<Matcher> {
+    const ZH_HANS: &[(&str, &str, &[&str])] = &[
         ("cats", "凯特币", &["猫"]),
         ("Skeleton", "骨人", &["骷髅"]),
         ("Beak Thing", "喙嘴兽", &["鸟嘴怪", "长着鸟嘴的家伙"]),
         ("Shek", "沙克", &["谢克"]),
-        ("Mongrel", "蒙格勒", &["杂种镇"]),
+        ("Hiver", "蜂巢族", &["蜂巢人"]),
+        ("Mongrel", "蒙格勒", &["杂种镇", "孟格尔"]),
         ("Meitou", "铭刀", &["梅图"]),
         ("Holy Nation", "圣国", &["神圣国"]),
         ("High Paladin", "高阶圣骑士", &["大帕拉丁"]),
         ("Paladin", "圣骑士", &["帕拉丁"]),
         ("Tengu's Vault", "天狗的地牢", &["天狗宝库"]),
         ("Tengu Vault", "天狗的地牢", &["天狗宝库"]),
-        ("Beep", "哔噗", &[]),
-        ("Foodcube", "食物块", &[]),
-        ("Okran", "奥克兰", &[]),
-        ("Narko", "纳尔科", &[]),
+        ("Beep", "哔噗", &["哔"]),
+        ("Foodcube", "食物块", &["食物方块"]),
+        ("Okran", "奥克兰", &["奥克朗"]),
+        ("Narko", "纳尔科", &["纳科"]),
         ("Tech Hunter", "科技猎人", &[]),
         ("Fog Islands", "雾岛", &[]),
         ("Black Desert", "黑沙漠", &[]),
         ("Lord Phoenix", "凤凰领主", &[]),
-        ("Bonedog", "骨犬", &[]),
+        ("Bonedog", "骨犬", &["骨狗"]),
         ("Crab Raider", "螃蟹掠夺者", &[]),
         ("Starving Bandit", "饥饿强盗", &[]),
         ("Dust Bandit", "沙尘强盗", &[]),
         ("The Hub", "枢纽城", &[]),
     ];
+    const ZH_HANT: &[(&str, &str, &[&str])] = &[
+        ("cats", "凱特幣", &["貓"]),
+        ("Skeleton", "骨人", &["骷髏"]),
+        ("Beak Thing", "喙嘴獸", &["鳥嘴怪"]),
+        ("Shek", "沙克", &["謝克"]),
+        ("Hiver", "蜂巢族", &["蜂巢人"]),
+        ("Mongrel", "蒙格勒", &["雜種鎮", "孟格爾"]),
+        ("Meitou", "銘刀", &["梅圖"]),
+        ("Holy Nation", "聖國", &["神聖國"]),
+        ("High Paladin", "高階聖騎士", &["大帕拉丁"]),
+        ("Paladin", "聖騎士", &["帕拉丁"]),
+        ("United Cities", "聯合城", &[]),
+        ("Tengu's Vault", "天狗的地牢", &["天狗寶庫"]),
+        ("Tengu Vault", "天狗的地牢", &["天狗寶庫"]),
+        ("Beep", "嗶噗", &["嗶"]),
+        ("Foodcube", "食物塊", &["食物方塊"]),
+        ("Okran", "奧克蘭", &[]),
+        ("The Hub", "樞紐城", &[]),
+        ("Fog Islands", "霧島", &[]),
+        ("Black Desert", "黑沙漠", &[]),
+        ("Dust Bandit", "沙塵強盜", &[]),
+    ];
+    const JA: &[(&str, &str, &[&str])] = &[
+        ("cats", "キャット", &["猫", "ネコ"]),
+        ("Skeleton", "スケルトン", &["骸骨", "ガイコツ"]),
+        ("Beak Thing", "ビークシング", &["くちばし"]),
+        ("Shek", "シェク", &[]),
+        ("Hiver", "ハイブ", &["巣箱"]),
+        ("Mongrel", "モングレル", &["雑種"]),
+        ("Meitou", "メイトウ", &["銘刀"]),
+        ("Holy Nation", "ホーリーネーション", &[]),
+        ("High Paladin", "ハイパラディン", &[]),
+        ("United Cities", "都市連合", &[]),
+        ("Tengu's Vault", "テングの金庫", &[]),
+        ("Beep", "ビープ", &["ビープ音"]),
+        ("The Hub", "ハブ", &[]),
+        ("Fog Islands", "フォグアイランド", &[]),
+        ("Black Desert", "ブラックデザート", &[]),
+        ("Dust Bandit", "ダスト盗賊", &[]),
+    ];
+    const KO: &[(&str, &str, &[&str])] = &[
+        ("cats", "캣", &["고양이"]),
+        ("Skeleton", "스켈레톤", &["해골"]),
+        ("Beak Thing", "비크 씽", &["부리"]),
+        ("Shek", "셰크", &["쉑"]),
+        ("Hiver", "하이브", &["벌집"]),
+        ("Mongrel", "몽그렐", &["잡종"]),
+        ("Meitou", "메이토", &[]),
+        ("Holy Nation", "홀리 네이션", &[]),
+        ("United Cities", "연합 도시", &[]),
+        ("Beep", "비프", &["삐"]),
+        ("The Hub", "허브", &[]),
+        ("Fog Islands", "안개 섬", &[]),
+        ("Black Desert", "검은 사막", &[]),
+    ];
+    let core: &[(&str, &str, &[&str])] = match target_lang {
+        "zh-Hans" => ZH_HANS,
+        "zh-Hant" => ZH_HANT,
+        "ja" => JA,
+        "ko" => KO,
+        _ => return base,
+    };
     let mut terms = base.terms().to_vec();
     let mut idx_by_lower: HashMap<String, usize> = terms
         .iter()
         .enumerate()
         .map(|(i, t)| (t.source.trim().to_ascii_lowercase(), i))
         .collect();
-    for &(src, dst, forbidden) in CORE_TERMS {
+    for &(src, dst, forbidden) in core {
         let key = src.to_ascii_lowercase();
         if let Some(&idx) = idx_by_lower.get(&key) {
             for &f in forbidden {
@@ -1053,9 +1118,11 @@ fn is_cjk_target_lang(target_lang: &str) -> bool {
     )
 }
 
-/// Conservative proper-noun masker for built-in free web MT on CJK targets:
-/// only masks multi-word capitalized proper nouns (e.g. `Holy Nation`, `Dust Bandit`)
-/// with ASCII tokens `XUT{i}X` so free MT preserves official terminology.
+/// Proper-noun & high-risk term masker for MT / built-in free web MT on CJK targets:
+/// masks multi-word capitalized proper nouns (e.g. `Holy Nation`, `Dust Bandit`) AND
+/// single-word terms that declare explicit `forbidden` mistranslation traps (e.g.
+/// `cats`, `Skeleton`, `Shek`, `Mongrel`, `Meitou`) with ASCII tokens `XUT{i}X` so
+/// machine translation preserves official terminology.
 fn mask_proper_noun_terms(text: &str, matcher: &Matcher) -> (String, Vec<(String, String)>) {
     if matcher.is_empty() || text.trim().is_empty() {
         return (text.to_owned(), Vec::new());
@@ -1079,7 +1146,9 @@ fn mask_proper_noun_terms(text: &str, matcher: &Matcher) -> (String, Vec<(String
             .chars()
             .filter(|c| c.is_ascii_alphabetic())
             .all(|c| c.is_ascii_uppercase());
-        if !is_multi_word || !starts_upper || is_all_caps || term.target.contains("XUT") {
+        let has_forbidden = !term.forbidden.is_empty() && src.chars().count() >= 3;
+        let eligible = (is_multi_word && starts_upper) || has_forbidden;
+        if !eligible || is_all_caps || term.target.contains("XUT") {
             continue;
         }
         let token = format!("XUT{}X", slots.len());
@@ -1116,14 +1185,15 @@ fn unmask_proper_noun_terms(translated: &str, slots: &[(String, String)]) -> Opt
     }
     let mut out = translated.to_owned();
     for (token, target) in slots {
-        if !out.contains(token.as_str()) {
+        let token_upper = token.to_ascii_uppercase();
+        if !out.to_ascii_uppercase().contains(&token_upper) {
             return None;
         }
         let target_starts_cj = target.chars().next().is_some_and(is_zh_ja_char);
         let target_ends_cj = target.chars().last().is_some_and(is_zh_ja_char);
         let mut rebuilt = String::with_capacity(out.len() + target.len());
         let mut search_from = 0usize;
-        while let Some(rel) = out[search_from..].find(token.as_str()) {
+        while let Some(rel) = out[search_from..].to_ascii_uppercase().find(&token_upper) {
             let start = search_from + rel;
             let end = start + token.len();
             let before = &out[search_from..start];
@@ -1148,10 +1218,31 @@ fn unmask_proper_noun_terms(translated: &str, slots: &[(String, String)]) -> Opt
         out = rebuilt;
     }
     // Reject if any stray/mangled XUT token remains.
-    if out.contains("XUT") {
+    if out.to_ascii_uppercase().contains("XUT") {
         return None;
     }
     Some(out)
+}
+
+/// Post-MT safety net for CJK targets: if an unmasked fallback translation still
+/// contains an explicit `forbidden` mistranslation for a term present in `source`,
+/// replace that exact forbidden phrase with the canonical term target.
+fn repair_mt_forbidden_terms(matcher: &Matcher, source: &str, translated: &str) -> String {
+    if matcher.is_empty() || translated.trim().is_empty() {
+        return translated.to_owned();
+    }
+    let mut out = translated.to_owned();
+    for term in matcher.relevant(source) {
+        if term.forbidden.is_empty() || out.contains(&term.target) {
+            continue;
+        }
+        for bad in &term.forbidden {
+            if !bad.is_empty() && out.contains(bad.as_str()) {
+                out = out.replace(bad.as_str(), &term.target);
+            }
+        }
+    }
+    out
 }
 
 fn split_text_chunks(s: &str, max_chars: usize) -> Vec<String> {
@@ -1306,8 +1397,8 @@ pub(crate) async fn v1_units_translate(
             let langs = Langs::new("en", &target_lang);
             let base_matcher = terms::matcher(&store, &game_id, Some(mod_id), &langs)
                 .unwrap_or_else(|_| Arc::new(Matcher::new(Vec::new())));
-            let matcher = if game_id == "kenshi" && target_lang == "zh-Hans" {
-                with_kenshi_core_zh_terms(base_matcher)
+            let matcher = if game_id == "kenshi" {
+                with_kenshi_core_terms(base_matcher, &target_lang)
             } else {
                 base_matcher
             };
@@ -1738,13 +1829,14 @@ pub(crate) async fn v1_units_translate(
                         translate_free_with_chunking(&masked.text, &target_lang).await
                     });
                     if let Some(zh_masked) = translated {
-                        let unmasked = Masker::unmask(&zh_masked, &masked, MaskStyle::Brackets)
+                        let unmasked_raw = Masker::unmask(&zh_masked, &masked, MaskStyle::Brackets)
                             .unwrap_or(zh_masked);
-                        let warnings = if !cjk_target {
-                            qa_check_termbase(&matcher, &u.source, &unmasked)
+                        let unmasked = if cjk_target {
+                            repair_mt_forbidden_terms(&matcher, &u.source, &unmasked_raw)
                         } else {
-                            Vec::new()
+                            unmasked_raw
                         };
+                        let warnings = qa_check_termbase(&matcher, &u.source, &unmasked);
                         let doubt = !warnings.is_empty();
                         if doubt {
                             doubt_count += 1;
