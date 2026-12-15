@@ -1,5 +1,6 @@
 name: Dependabot auto-merge
 
+# zizmor: ignore[dangerous-triggers] no checkout of PR code; only enables auto-merge for Dependabot PRs
 on: pull_request_target
 
 permissions:
@@ -9,7 +10,7 @@ permissions:
 jobs:
   dependabot:
     runs-on: ubuntu-latest
-    if: github.actor == 'dependabot[bot]'
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
     steps:
       - name: Fetch Dependabot metadata
         id: metadata
