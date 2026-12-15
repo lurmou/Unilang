@@ -318,7 +318,14 @@ pub(crate) fn write(text: &str, updates: &[(String, String)]) -> Result<WriteOut
                 }
                 let span = &doc.spans[i];
                 let with = if span.self_closing {
-                    format!("<{key}>{}</{key}>", escape(value))
+                    // 保留自闭合标签上的属性：`<k a="1"/>` → `<k a="1">v</k>`，
+                    // 不能整段换成 `<k>v</k>` 把属性丢掉。
+                    let tag = &text[span.range.clone()];
+                    let open = tag
+                        .strip_suffix("/>")
+                        .expect("自闭合标签以 /> 结尾")
+                        .trim_end();
+                    format!("{open}>{}</{key}>", escape(value))
                 } else {
                     escape(value)
                 };
@@ -460,6 +467,24 @@ mod tests {
         assert_eq!(
             out.text,
             "<infotexts language=\"Simplified Chinese\">\n  <k>v</k>\n</infotexts>"
+        );
+    }
+
+    #[test]
+    fn self_closing_update_preserves_attributes() {
+        let src = "<r>\n  <a.empty lang=\"en\" note=\"x &amp; y\"/>\n  <b.spaced  />\n  <c.plain/>\n</r>\n";
+        let out = write(
+            src,
+            &[
+                ("a.empty".into(), "空".into()),
+                ("b.spaced".into(), "乙".into()),
+                ("c.plain".into(), "丙".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            out.text,
+            "<r>\n  <a.empty lang=\"en\" note=\"x &amp; y\">空</a.empty>\n  <b.spaced>乙</b.spaced>\n  <c.plain>丙</c.plain>\n</r>\n"
         );
     }
 

@@ -12,6 +12,17 @@ pub(crate) struct JsonDoc {
     /// 与 `parsed.entries` 一一对应：字符串字面量（含引号）的区间。
     spans: Vec<Range<usize>>,
     objects: Vec<JObj>,
+    /// 每个值节点的路径与种类（含数字/布尔/null/数组等非条目节点），
+    /// 插入新 key 前据此判断目标路径是否已被占用，避免生成重复 key。
+    nodes: Vec<(Vec<String>, NodeKind)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeKind {
+    Object,
+    Array,
+    /// 字符串、数字、布尔、null：不能在其下插入成员。
+    Leaf,
 }
 
 struct JObj {
@@ -45,6 +56,7 @@ struct P<'a> {
     parsed: Parsed,
     spans: Vec<Range<usize>>,
     objects: Vec<JObj>,
+    nodes: Vec<(Vec<String>, NodeKind)>,
     seen: HashSet<String>,
 }
 
@@ -110,6 +122,12 @@ impl<'a> P<'a> {
     }
 
     fn value(&mut self, path: &mut Vec<String>) -> Result<(), FormatError> {
+        let kind = match self.peek() {
+            Some(b'{') => NodeKind::Object,
+            Some(b'[') => NodeKind::Array,
+            _ => NodeKind::Leaf,
+        };
+        self.nodes.push((path.clone(), kind));
         match self.peek() {
             Some(b'{') => self.object(path),
             Some(b'[') => self.array(path),
@@ -214,6 +232,7 @@ pub(crate) fn parse(text: &str) -> Result<JsonDoc, FormatError> {
         parsed: Parsed::default(),
         spans: Vec::new(),
         objects: Vec::new(),
+        nodes: Vec::new(),
         seen: HashSet::new(),
     };
     p.ws()?;
@@ -227,6 +246,7 @@ pub(crate) fn parse(text: &str) -> Result<JsonDoc, FormatError> {
         parsed: p.parsed,
         spans: p.spans,
         objects: p.objects,
+        nodes: p.nodes,
     })
 }
 
@@ -273,13 +293,41 @@ fn render_member(rest: &[String], value: &str, indent: &str, step: &str, nl: &st
 fn insert_one(text: &str, path: &[String], value: &str) -> Result<String, FormatError> {
     let doc = parse(text)?;
     let key = join_key(path);
-    for e in &doc.parsed.entries {
-        let ep = split_key(&e.key);
-        if path.starts_with(&ep) {
-            return Err(FormatError::PathConflict {
-                key,
-                msg: format!("`{}` 已经是字符串", e.key),
-            });
+    // 同一路径出现多次时以最后一次为准（主流 JSON 解析器的重复 key 语义）。
+    let kind_at = |p: &[String]| {
+        doc.nodes
+            .iter()
+            .rev()
+            .find(|(np, _)| np.as_slice() == p)
+            .map(|(_, k)| *k)
+    };
+    let conflict = |msg: String| FormatError::PathConflict {
+        key: key.clone(),
+        msg,
+    };
+    // 目标路径已被任意节点占用（对象/数组/数字/布尔/null/字符串）：
+    // 再插入会生成重复 key，解析结果不可预测（RFC 8259 §4），必须拒绝。
+    // 字符串叶子本应走更新路径，走到这里同样是冲突。
+    if kind_at(path).is_some() {
+        return Err(conflict(format!("`{key}` 已存在且不是可更新的字符串")));
+    }
+    // 中间段：叶子下不能建成员；数组下只能穿过已存在的下标元素，
+    // 不能凭空新增下标或命名字段（那会退化成在父对象里重复 key）。
+    for i in 1..path.len() {
+        match kind_at(&path[..i]) {
+            Some(NodeKind::Leaf) => {
+                return Err(conflict(format!(
+                    "`{}` 已经是叶子值",
+                    join_key(&path[..i])
+                )));
+            }
+            Some(NodeKind::Array) if kind_at(&path[..=i]).is_none() => {
+                return Err(conflict(format!(
+                    "`{}` 是数组，不能新增元素或字段",
+                    join_key(&path[..i])
+                )));
+            }
+            _ => {}
         }
     }
     let obj = doc
@@ -289,18 +337,6 @@ fn insert_one(text: &str, path: &[String], value: &str) -> Result<String, Format
         .max_by_key(|o| o.path.len())
         .ok_or(FormatError::NoRoot)?;
     let rest = &path[obj.path.len()..];
-    let head = &path[..obj.path.len() + 1];
-    if let Some(e) = doc
-        .parsed
-        .entries
-        .iter()
-        .find(|e| split_key(&e.key).starts_with(head))
-    {
-        return Err(FormatError::PathConflict {
-            key,
-            msg: format!("`{}` 所在节点不是对象", e.key),
-        });
-    }
     let nl = newline(text);
     let step = indent_step(text, &doc);
     let parent = line_indent(text, obj.open);
@@ -491,6 +527,62 @@ mod tests {
             write("{\"a\": \"x\"}", &[("a/b".into(), "v".into())]),
             Err(FormatError::PathConflict { .. })
         ));
+    }
+
+    #[test]
+    fn insert_conflicts_with_non_string_nodes() {
+        // 目标或中间段已被非字符串节点占用时必须报冲突，
+        // 不能在父对象里再插一个同名成员生成重复 key。
+        let cases: &[(&str, &str)] = &[
+            (r#"{"a": 3}"#, "a"),
+            (r#"{"a": 3}"#, "a/b"),
+            (r#"{"a": true}"#, "a/b"),
+            (r#"{"a": null}"#, "a"),
+            (r#"{"a": [1, 2]}"#, "a"),
+            (r#"{"a": [1, 2]}"#, "a/b"),
+            (r#"{"a": [1, 2]}"#, "a/2"),
+            (r#"{"a": [1, 2]}"#, "a/0/b"),
+            (r#"{"a": {"b": 3}}"#, "a"),
+            (r#"{"a": {"b": 3}}"#, "a/b"),
+            (r#"{"a": {"b": 3}}"#, "a/b/c"),
+            (r#"{"a": {}}"#, "a"),
+            (r#"{"a": {"b": {}}}"#, "a/b"),
+            (r#"{"a": "x"}"#, "a/b"),
+        ];
+        for (src, key) in cases {
+            assert!(
+                matches!(
+                    write(src, &[(key.to_string(), "v".into())]),
+                    Err(FormatError::PathConflict { .. })
+                ),
+                "{src} insert {key} 应冲突"
+            );
+        }
+    }
+
+    #[test]
+    fn insert_beside_non_string_nodes_still_works() {
+        // 非字符串节点旁边的正常插入不受影响：同对象新成员、
+        // 新建嵌套路径、数组元素对象内新成员。
+        let out = write(
+            r#"{"a": 3, "arr": [{"x": "p"}]}"#,
+            &[
+                ("b/c".into(), "v".into()),
+                ("arr/0/y".into(), "w".into()),
+            ],
+        )
+        .unwrap();
+        let re = parse(&out.text).unwrap();
+        let kv: Vec<_> = re
+            .parsed
+            .entries
+            .iter()
+            .map(|e| (e.key.as_str(), e.value.as_str()))
+            .collect();
+        assert_eq!(
+            kv,
+            vec![("arr/0/x", "p"), ("arr/0/y", "w"), ("b/c", "v")]
+        );
     }
 
     #[test]
