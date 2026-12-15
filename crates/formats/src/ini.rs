@@ -191,7 +191,7 @@ pub(crate) fn write(text: &str, updates: &[(String, String)]) -> Result<WriteOut
     let needs_leading_nl = |insert_at: usize| {
         insert_at > 0
             && !text[..insert_at].ends_with('\n')
-            && text[..insert_at] != "\u{feff}"
+            && &text[..insert_at] != "\u{feff}"
     };
     let push_lines = |block: &mut String, items: &[(String, String)]| {
         for (k, v) in items {
