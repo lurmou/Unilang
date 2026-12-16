@@ -532,16 +532,28 @@ fn run_kenshi_sync_job(
         .map(|m| (m.id.clone(), (m.name.clone(), m.path.clone())))
         .collect();
     let _ = store.upsert_game("kenshi", "Kenshi");
+    let game_brief = store
+        .game_brief("kenshi")
+        .ok()
+        .flatten()
+        .or_else(|| st.reg.get("kenshi").ok().and_then(|p| p.llm_brief.clone()));
+    let matcher = with_kenshi_core_terms(
+        terms::matcher(&store, "kenshi", None, &Langs::new("en", "zh-Hans"))
+            .unwrap_or_else(|_| Arc::new(Matcher::new(Vec::new()))),
+        "zh-Hans",
+    );
     type UnitIndex = HashMap<String, (i64, String)>;
     let mut mod_res_cache: HashMap<String, (i64, UnitIndex)> = HashMap::new();
     let mut entry_unit_ids: HashMap<String, i64> = HashMap::new();
 
-    // Pass 1: resolve existing main-store translations (human edits > reviewed > translated) then exact TM hits.
+    // Pass 1: resolve existing main-store translations (human edits > reviewed > translated),
+    // exact TM hits, then exact approved glossary hits.
     let mut translated_pairs: Vec<(unilang_games::kenshi::KenshiStringEntry, String)> = Vec::new();
     let mut pending_mt: Vec<unilang_games::kenshi::KenshiStringEntry> = Vec::new();
     let mut done = 0usize;
     let mut from_store = 0usize;
     let mut from_tm = 0usize;
+    let mut from_glossary = 0usize;
 
     for (seq, entry) in analysis.missing.into_iter().enumerate() {
         let unit_key = format!("{}:{}:{:?}", entry.item_type, entry.string_id, entry.field);
@@ -639,149 +651,247 @@ fn run_kenshi_sync_job(
             from_tm += 1;
             continue;
         }
+
+        let field_hint = format!("{:?}", entry.field);
+        if eligible_for_glossary_exact(&entry.text, Some(&field_hint), false)
+            && let Some(term) = matcher.exact(&entry.text)
+        {
+            if uid > 0 {
+                let _ = store.put_translation(
+                    uid,
+                    "zh-Hans",
+                    Some(&term.target),
+                    Status {
+                        state: UState::Translated,
+                        locked: false,
+                        doubt: false,
+                        has_text: true,
+                    },
+                    Some(Origin::Glossary),
+                );
+            }
+            translated_pairs.push((entry, term.target.clone()));
+            done += 1;
+            from_glossary += 1;
+            continue;
+        }
         pending_mt.push(entry);
     }
 
     st.eco_jobs.update(job_id, |s| {
         s.done = done;
         s.message = format!(
-            "主库命中 {from_store} 条 / 记忆命中 {from_tm} 条，准备翻译剩余 {} 条...",
+            "主库命中 {from_store} 条 / 记忆命中 {from_tm} 条 / 术语命中 {from_glossary} 条，准备翻译剩余 {} 条...",
             pending_mt.len()
         );
     });
 
-    // Pass 2: translate remaining strings via configured Unilang engine chain.
+    // Pass 2: translate remaining strings via configured Unilang engine chain
+    // (LLM with game brief + matched glossary + QA retry, MT with CJK proper-noun lock,
+    // and automatic degradation to built-in free web MT on engine failure).
     if req.options.use_mt && !pending_mt.is_empty() {
-        let engines = build_enabled_engines(&st.engines_path);
-        if engines.is_empty() {
-            if translated_pairs.is_empty() {
+        let engines = build_enabled_built_engines(&st.engines_path);
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
                 st.eco_jobs.update(job_id, |s| {
                     s.state = "failed".into();
-                    s.error =
-                        Some("尚未配置或启用任何翻译引擎，请在 Unilang 引擎页配置后再试".into());
-                    s.message = "未配置可用翻译引擎".into();
+                    s.error = Some(err.to_string());
+                    s.message = format!("初始化异步运行时失败：{err}");
                 });
                 return;
             }
-        } else {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(err) => {
-                    st.eco_jobs.update(job_id, |s| {
-                        s.state = "failed".into();
-                        s.error = Some(err.to_string());
-                        s.message = format!("初始化异步运行时失败：{err}");
-                    });
-                    return;
-                }
-            };
+        };
 
-            let extra_patterns = st
-                .settings
-                .lock()
-                .map(|s| s.protect_patterns.clone())
-                .unwrap_or_default();
-            // Single source of truth: pull built-in placeholders from the game's
-            // Profile in `Registry` (`profiles/<game>.toml`) so every new game
-            // automatically inherits placeholder protection without per-game patches.
-            let base_patterns = st
-                .reg
-                .get(&req.game)
-                .map(|p| p.placeholders.as_slice())
-                .unwrap_or(&[]);
-            let masker = Masker::with_extra(base_patterns, &extra_patterns);
+        let extra_patterns = st
+            .settings
+            .lock()
+            .map(|s| s.protect_patterns.clone())
+            .unwrap_or_default();
+        let base_patterns = st
+            .reg
+            .get(&req.game)
+            .map(|p| p.placeholders.as_slice())
+            .unwrap_or(&[]);
+        let masker = Masker::with_extra(base_patterns, &extra_patterns);
+        let chunk_cap = engines
+            .first()
+            .map(|e| e.engine().max_batch())
+            .unwrap_or(20)
+            .max(1);
 
-            let mut engine_idx = 0usize;
-            for chunk in pending_mt.chunks(20) {
-                if cancel.load(Ordering::Relaxed) {
-                    st.eco_jobs.update(job_id, |s| {
-                        s.state = "cancelled".into();
-                        s.done = done;
-                        s.message = format!("已安全取消（已完成 {done}/{total} 条并写入翻译记忆）");
-                    });
-                    return;
-                }
-
-                let current_mod = chunk.first().map(|e| e.mod_id.clone());
+        let mut engine_idx = 0usize;
+        for chunk in pending_mt.chunks(chunk_cap) {
+            if cancel.load(Ordering::Relaxed) {
                 st.eco_jobs.update(job_id, |s| {
+                    s.state = "cancelled".into();
                     s.done = done;
-                    s.current_mod = current_mod.clone();
-                    s.message = format!(
-                        "正在翻译 {} ({done}/{total})...",
-                        current_mod.as_deref().unwrap_or("Kenshi")
-                    );
+                    s.message = format!("已安全取消（已完成 {done}/{total} 条并写入翻译记忆）");
                 });
+                return;
+            }
 
-                let mut translated_batch: Option<Vec<String>> = None;
-                let mut last_err: Option<String> = None;
-                while engine_idx < engines.len() {
-                    let eng = engines[engine_idx].as_ref();
-                    let style = eng.mask_style();
-                    let masked_items: Vec<_> =
-                        chunk.iter().map(|e| masker.mask(&e.text, style)).collect();
-                    let batch = Batch {
-                        texts: masked_items.iter().map(|m| m.text.clone()).collect(),
-                        source_lang: "en".into(),
-                        target_lang: "zh-Hans".into(),
-                    };
-                    match rt.block_on(translate_with_retry(eng, &batch, 3)) {
-                        Ok(out) if out.len() == chunk.len() => {
-                            let restored: Vec<String> = out
-                                .into_iter()
-                                .zip(masked_items.iter())
-                                .map(|(zh, m)| Masker::unmask(&zh, m, style).unwrap_or(zh))
-                                .collect();
-                            translated_batch = Some(restored);
-                            break;
+            let current_mod = chunk.first().map(|e| e.mod_id.clone());
+            st.eco_jobs.update(job_id, |s| {
+                s.done = done;
+                s.current_mod = current_mod.clone();
+                s.message = format!(
+                    "正在翻译 {} ({done}/{total})...",
+                    current_mod.as_deref().unwrap_or("Kenshi")
+                );
+            });
+
+            let stream_chunk: Vec<(usize, i64, StreamUnitIn)> = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    (
+                        i,
+                        0i64,
+                        StreamUnitIn {
+                            key: format!("{}:{}:{:?}", e.item_type, e.string_id, e.field),
+                            source: e.text.clone(),
+                            existing_target: None,
+                            field_type: Some(format!("{:?}", e.field)),
+                            related: Vec::new(),
+                        },
+                    )
+                })
+                .collect();
+
+            let mut chunk_results: HashMap<usize, (String, Vec<String>)> = HashMap::new();
+            while engine_idx < engines.len() {
+                match &engines[engine_idx] {
+                    Built::Llm(llm) => {
+                        let style = llm.mask_style();
+                        let masked: Vec<_> =
+                            chunk.iter().map(|e| masker.mask(&e.text, style)).collect();
+                        let src_refs: Vec<&str> = chunk.iter().map(|e| e.text.as_str()).collect();
+                        let (batch_terms, batch_forbidden) =
+                            collect_batch_terms(&matcher, &src_refs, 24);
+                        let ctx = LlmContext {
+                            game: Some("Kenshi".into()),
+                            game_brief: game_brief.clone(),
+                            mod_name: current_mod.clone(),
+                            terms: batch_terms,
+                            forbidden_terms: batch_forbidden,
+                            ..LlmContext::default()
+                        };
+                        match rt.block_on(refine_chunk_with_qa_and_salvage(
+                            llm,
+                            &stream_chunk,
+                            &masked,
+                            style,
+                            &matcher,
+                            "zh-Hans",
+                            &ctx,
+                        )) {
+                            Ok((accepted, _)) if !accepted.is_empty() => {
+                                chunk_results = accepted;
+                                break;
+                            }
+                            _ => engine_idx += 1,
                         }
-                        Ok(_) => {
-                            last_err = Some("翻译引擎返回条数不匹配".into());
-                            engine_idx += 1;
-                        }
-                        Err(e) => {
-                            last_err = Some(e.to_string());
-                            engine_idx += 1;
+                    }
+                    Built::Mt(eng) => {
+                        let style = eng.mask_style();
+                        let masked: Vec<_> =
+                            chunk.iter().map(|e| masker.mask(&e.text, style)).collect();
+                        let term_masked_pairs: Vec<(String, Vec<(String, String)>)> = masked
+                            .iter()
+                            .map(|m| mask_proper_noun_terms(&m.text, &matcher))
+                            .collect();
+                        let batch = Batch {
+                            texts: term_masked_pairs.iter().map(|(t, _)| t.clone()).collect(),
+                            source_lang: "en".into(),
+                            target_lang: "zh-Hans".into(),
+                        };
+                        match rt.block_on(translate_with_retry(eng.as_ref(), &batch, 2)) {
+                            Ok(out) if out.len() == chunk.len() => {
+                                for (local_i, ((zh, m), (_, slots))) in out
+                                    .into_iter()
+                                    .zip(masked.iter())
+                                    .zip(term_masked_pairs.iter())
+                                    .enumerate()
+                                {
+                                    let restored_terms = if !slots.is_empty() {
+                                        unmask_proper_noun_terms(&zh, slots).unwrap_or(zh)
+                                    } else {
+                                        zh
+                                    };
+                                    let unmasked = Masker::unmask(&restored_terms, m, style)
+                                        .unwrap_or(restored_terms);
+                                    let warnings = qa_check_termbase(
+                                        &matcher,
+                                        &chunk[local_i].text,
+                                        &unmasked,
+                                    );
+                                    chunk_results.insert(local_i, (unmasked, warnings));
+                                }
+                                break;
+                            }
+                            _ => engine_idx += 1,
                         }
                     }
                 }
+            }
 
-                let Some(outputs) = translated_batch else {
-                    st.eco_jobs.update(job_id, |s| {
-                        s.state = "failed".into();
-                        s.done = done;
-                        s.error = last_err.clone();
-                        s.message = format!(
-                            "翻译引擎调用失败：{}",
-                            last_err.as_deref().unwrap_or("未知错误")
-                        );
-                    });
-                    return;
-                };
-
-                for (entry, zh) in chunk.iter().cloned().zip(outputs) {
-                    let norm = normalize(&entry.text);
-                    let hash = norm_hash(&entry.text);
-                    let full_key = format!(
-                        "{}::{}:{}:{:?}",
-                        entry.mod_id, entry.item_type, entry.string_id, entry.field
-                    );
-                    if let Some(&uid) = entry_unit_ids.get(&full_key) {
-                        let _ = store.put_translation(
-                            uid,
-                            "zh-Hans",
-                            Some(&zh),
-                            Status {
-                                state: UState::Translated,
-                                locked: false,
-                                doubt: false,
-                                has_text: true,
-                            },
-                            Some(Origin::Mt),
-                        );
+            // Automatic degradation to built-in free web MT with CJK proper-noun locking
+            // for any entry not covered by configured engines.
+            for (local_i, entry) in chunk.iter().enumerate() {
+                if chunk_results.contains_key(&local_i) {
+                    continue;
+                }
+                let m = masker.mask(&entry.text, MaskStyle::Brackets);
+                let (term_masked, slots) = mask_proper_noun_terms(&m.text, &matcher);
+                let raw = if !slots.is_empty() {
+                    if let Some(res) =
+                        rt.block_on(translate_free_with_chunking(&term_masked, "zh-Hans"))
+                        && let Some(restored) = unmask_proper_noun_terms(&res, &slots)
+                    {
+                        Some(restored)
+                    } else {
+                        rt.block_on(translate_free_with_chunking(&m.text, "zh-Hans"))
                     }
+                } else {
+                    rt.block_on(translate_free_with_chunking(&m.text, "zh-Hans"))
+                };
+                if let Some(zh) = raw {
+                    let unmasked = Masker::unmask(&zh, &m, MaskStyle::Brackets).unwrap_or(zh);
+                    let warnings = qa_check_termbase(&matcher, &entry.text, &unmasked);
+                    chunk_results.insert(local_i, (unmasked, warnings));
+                }
+            }
+
+            for (local_i, entry) in chunk.iter().cloned().enumerate() {
+                let Some((zh, warnings)) = chunk_results.remove(&local_i) else {
+                    continue;
+                };
+                let has_doubt = !warnings.is_empty();
+                let norm = normalize(&entry.text);
+                let hash = norm_hash(&entry.text);
+                let full_key = format!(
+                    "{}::{}:{}:{:?}",
+                    entry.mod_id, entry.item_type, entry.string_id, entry.field
+                );
+                if let Some(&uid) = entry_unit_ids.get(&full_key) {
+                    let _ = store.put_translation(
+                        uid,
+                        "zh-Hans",
+                        Some(&zh),
+                        Status {
+                            state: UState::Translated,
+                            locked: false,
+                            doubt: has_doubt,
+                            has_text: true,
+                        },
+                        Some(Origin::Mt),
+                    );
+                }
+                if !has_doubt {
                     let _ = store.tm_upsert(&TmNew {
                         source_lang: "en",
                         target_lang: "zh-Hans",
@@ -795,9 +905,9 @@ fn run_kenshi_sync_job(
                         quality: "translated",
                         origin: "ecosystem-sync",
                     });
-                    translated_pairs.push((entry, zh));
-                    done += 1;
                 }
+                translated_pairs.push((entry, zh));
+                done += 1;
             }
         }
     }
@@ -884,6 +994,123 @@ pub struct UnitsTranslateReq {
     pub options: UnitsTranslateOptions,
 }
 
+/// Merge core Kenshi terminology and common mistranslation traps for CJK targets
+/// (`zh-Hans`, `zh-Hant`, `ja`, `ko`) into a `Matcher` in memory without mutating
+/// the SQLite termbase or overriding user terms.
+fn with_kenshi_core_terms(base: Arc<Matcher>, target_lang: &str) -> Arc<Matcher> {
+    const ZH_HANS: &[(&str, &str, &[&str])] = &[
+        ("cats", "凯特币", &["猫"]),
+        ("Skeleton", "骨人", &["骷髅"]),
+        ("Beak Thing", "喙嘴兽", &["鸟嘴怪", "长着鸟嘴的家伙"]),
+        ("Shek", "沙克", &["谢克"]),
+        ("Hiver", "蜂巢族", &["蜂巢人"]),
+        ("Mongrel", "蒙格勒", &["杂种镇", "孟格尔"]),
+        ("Meitou", "铭刀", &["梅图"]),
+        ("Holy Nation", "圣国", &["神圣国"]),
+        ("High Paladin", "高阶圣骑士", &["大帕拉丁"]),
+        ("Paladin", "圣骑士", &["帕拉丁"]),
+        ("Tengu's Vault", "天狗的地牢", &["天狗宝库"]),
+        ("Tengu Vault", "天狗的地牢", &["天狗宝库"]),
+        ("Beep", "哔噗", &["哔"]),
+        ("Foodcube", "食物块", &["食物方块"]),
+        ("Okran", "奥克兰", &["奥克朗"]),
+        ("Narko", "纳尔科", &["纳科"]),
+        ("Tech Hunter", "科技猎人", &[]),
+        ("Fog Islands", "雾岛", &[]),
+        ("Black Desert", "黑沙漠", &[]),
+        ("Lord Phoenix", "凤凰领主", &[]),
+        ("Bonedog", "骨犬", &["骨狗"]),
+        ("Crab Raider", "螃蟹掠夺者", &[]),
+        ("Starving Bandit", "饥饿强盗", &[]),
+        ("Dust Bandit", "沙尘强盗", &[]),
+        ("The Hub", "枢纽城", &[]),
+    ];
+    const ZH_HANT: &[(&str, &str, &[&str])] = &[
+        ("cats", "凱特幣", &["貓"]),
+        ("Skeleton", "骨人", &["骷髏"]),
+        ("Beak Thing", "喙嘴獸", &["鳥嘴怪"]),
+        ("Shek", "沙克", &["謝克"]),
+        ("Hiver", "蜂巢族", &["蜂巢人"]),
+        ("Mongrel", "蒙格勒", &["雜種鎮", "孟格爾"]),
+        ("Meitou", "銘刀", &["梅圖"]),
+        ("Holy Nation", "聖國", &["神聖國"]),
+        ("High Paladin", "高階聖騎士", &["大帕拉丁"]),
+        ("Paladin", "聖騎士", &["帕拉丁"]),
+        ("United Cities", "聯合城", &[]),
+        ("Tengu's Vault", "天狗的地牢", &["天狗寶庫"]),
+        ("Tengu Vault", "天狗的地牢", &["天狗寶庫"]),
+        ("Beep", "嗶噗", &["嗶"]),
+        ("Foodcube", "食物塊", &["食物方塊"]),
+        ("Okran", "奧克蘭", &[]),
+        ("The Hub", "樞紐城", &[]),
+        ("Fog Islands", "霧島", &[]),
+        ("Black Desert", "黑沙漠", &[]),
+        ("Dust Bandit", "沙塵強盜", &[]),
+    ];
+    const JA: &[(&str, &str, &[&str])] = &[
+        ("cats", "キャット", &["猫", "ネコ"]),
+        ("Skeleton", "スケルトン", &["骸骨", "ガイコツ"]),
+        ("Beak Thing", "ビークシング", &["くちばし"]),
+        ("Shek", "シェク", &[]),
+        ("Hiver", "ハイブ", &["巣箱"]),
+        ("Mongrel", "モングレル", &["雑種"]),
+        ("Meitou", "メイトウ", &["銘刀"]),
+        ("Holy Nation", "ホーリーネーション", &[]),
+        ("High Paladin", "ハイパラディン", &[]),
+        ("United Cities", "都市連合", &[]),
+        ("Tengu's Vault", "テングの金庫", &[]),
+        ("Beep", "ビープ", &["ビープ音"]),
+        ("The Hub", "ハブ", &[]),
+        ("Fog Islands", "フォグアイランド", &[]),
+        ("Black Desert", "ブラックデザート", &[]),
+        ("Dust Bandit", "ダスト盗賊", &[]),
+    ];
+    const KO: &[(&str, &str, &[&str])] = &[
+        ("cats", "캣", &["고양이"]),
+        ("Skeleton", "스켈레톤", &["해골"]),
+        ("Beak Thing", "비크 씽", &["부리"]),
+        ("Shek", "셰크", &["쉑"]),
+        ("Hiver", "하이브", &["벌집"]),
+        ("Mongrel", "몽그렐", &["잡종"]),
+        ("Meitou", "메이토", &[]),
+        ("Holy Nation", "홀리 네이션", &[]),
+        ("United Cities", "연합 도시", &[]),
+        ("Beep", "비프", &["삐"]),
+        ("The Hub", "허브", &[]),
+        ("Fog Islands", "안개 섬", &[]),
+        ("Black Desert", "검은 사막", &[]),
+    ];
+    let core: &[(&str, &str, &[&str])] = match target_lang {
+        "zh-Hans" => ZH_HANS,
+        "zh-Hant" => ZH_HANT,
+        "ja" => JA,
+        "ko" => KO,
+        _ => return base,
+    };
+    let mut terms = base.terms().to_vec();
+    let mut idx_by_lower: HashMap<String, usize> = terms
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.source.trim().to_ascii_lowercase(), i))
+        .collect();
+    for &(src, dst, forbidden) in core {
+        let key = src.to_ascii_lowercase();
+        if let Some(&idx) = idx_by_lower.get(&key) {
+            for &f in forbidden {
+                if !terms[idx].forbidden.iter().any(|x| x == f) {
+                    terms[idx].forbidden.push(f.to_owned());
+                }
+            }
+        } else {
+            let mut term = Term::new(src, dst);
+            term.forbidden = forbidden.iter().map(|s| (*s).to_owned()).collect();
+            idx_by_lower.insert(key, terms.len());
+            terms.push(term);
+        }
+    }
+    Arc::new(Matcher::new(terms))
+}
+
 fn is_cjk_target_lang(target_lang: &str) -> bool {
     matches!(
         unilang_core::lang::canonical(target_lang).as_str(),
@@ -891,9 +1118,11 @@ fn is_cjk_target_lang(target_lang: &str) -> bool {
     )
 }
 
-/// Conservative proper-noun masker for built-in free web MT on CJK targets:
-/// only masks multi-word capitalized proper nouns (e.g. `Holy Nation`, `Dust Bandit`)
-/// with ASCII tokens `XUT{i}X` so free MT preserves official terminology.
+/// Proper-noun & high-risk term masker for MT / built-in free web MT on CJK targets:
+/// masks multi-word capitalized proper nouns (e.g. `Holy Nation`, `Dust Bandit`) AND
+/// single-word terms that declare explicit `forbidden` mistranslation traps (e.g.
+/// `cats`, `Skeleton`, `Shek`, `Mongrel`, `Meitou`) with ASCII tokens `XUT{i}X` so
+/// machine translation preserves official terminology.
 fn mask_proper_noun_terms(text: &str, matcher: &Matcher) -> (String, Vec<(String, String)>) {
     if matcher.is_empty() || text.trim().is_empty() {
         return (text.to_owned(), Vec::new());
@@ -917,7 +1146,9 @@ fn mask_proper_noun_terms(text: &str, matcher: &Matcher) -> (String, Vec<(String
             .chars()
             .filter(|c| c.is_ascii_alphabetic())
             .all(|c| c.is_ascii_uppercase());
-        if !is_multi_word || !starts_upper || is_all_caps || term.target.contains("XUT") {
+        let has_forbidden = !term.forbidden.is_empty() && src.chars().count() >= 3;
+        let eligible = (is_multi_word && starts_upper) || has_forbidden;
+        if !eligible || is_all_caps || term.target.contains("XUT") {
             continue;
         }
         let token = format!("XUT{}X", slots.len());
@@ -954,14 +1185,15 @@ fn unmask_proper_noun_terms(translated: &str, slots: &[(String, String)]) -> Opt
     }
     let mut out = translated.to_owned();
     for (token, target) in slots {
-        if !out.contains(token.as_str()) {
+        let token_upper = token.to_ascii_uppercase();
+        if !out.to_ascii_uppercase().contains(&token_upper) {
             return None;
         }
         let target_starts_cj = target.chars().next().is_some_and(is_zh_ja_char);
         let target_ends_cj = target.chars().last().is_some_and(is_zh_ja_char);
         let mut rebuilt = String::with_capacity(out.len() + target.len());
         let mut search_from = 0usize;
-        while let Some(rel) = out[search_from..].find(token.as_str()) {
+        while let Some(rel) = out[search_from..].to_ascii_uppercase().find(&token_upper) {
             let start = search_from + rel;
             let end = start + token.len();
             let before = &out[search_from..start];
@@ -986,10 +1218,31 @@ fn unmask_proper_noun_terms(translated: &str, slots: &[(String, String)]) -> Opt
         out = rebuilt;
     }
     // Reject if any stray/mangled XUT token remains.
-    if out.contains("XUT") {
+    if out.to_ascii_uppercase().contains("XUT") {
         return None;
     }
     Some(out)
+}
+
+/// Post-MT safety net for CJK targets: if an unmasked fallback translation still
+/// contains an explicit `forbidden` mistranslation for a term present in `source`,
+/// replace that exact forbidden phrase with the canonical term target.
+fn repair_mt_forbidden_terms(matcher: &Matcher, source: &str, translated: &str) -> String {
+    if matcher.is_empty() || translated.trim().is_empty() {
+        return translated.to_owned();
+    }
+    let mut out = translated.to_owned();
+    for term in matcher.relevant(source) {
+        if term.forbidden.is_empty() || out.contains(&term.target) {
+            continue;
+        }
+        for bad in &term.forbidden {
+            if !bad.is_empty() && out.contains(bad.as_str()) {
+                out = out.replace(bad.as_str(), &term.target);
+            }
+        }
+    }
+    out
 }
 
 fn split_text_chunks(s: &str, max_chars: usize) -> Vec<String> {
@@ -1142,8 +1395,13 @@ pub(crate) async fn v1_units_translate(
                 .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
             let langs = Langs::new("en", &target_lang);
-            let matcher = terms::matcher(&store, &game_id, Some(mod_id), &langs)
+            let base_matcher = terms::matcher(&store, &game_id, Some(mod_id), &langs)
                 .unwrap_or_else(|_| Arc::new(Matcher::new(Vec::new())));
+            let matcher = if game_id == "kenshi" {
+                with_kenshi_core_terms(base_matcher, &target_lang)
+            } else {
+                base_matcher
+            };
 
             let mut existing_units: HashMap<String, (i64, String, i64)> = store
                 .units(res_id)
@@ -1337,13 +1595,17 @@ pub(crate) async fn v1_units_translate(
         let mut qa_warnings: Vec<Value> = Vec::new();
         let mut to_persist: Vec<(usize, i64, String, String, String, bool)> = Vec::new();
         let mut saw_rate_limit = false;
+        let mut degraded_to_free_mt = false;
 
         // Phase 2: translate pending entries without holding the DB lock,
         // honoring the engine's `max_batch()` (25 for LLM). For LLM engines,
         // use `OpenAiCompat::refine_with_usage` with fieldType hints, batch-
         // matched glossary terms, truncated-JSON salvage, and post-translation
-        // QA targeted retry.
+        // QA targeted retry. If all configured engines fail (e.g. invalid key,
+        // exhausted quota, timeout), degrade cleanly to built-in free web MT
+        // with CJK proper-noun placeholder locking instead of failing the job.
         if req.options.use_mt && !pending.is_empty() {
+            let cjk_target = is_cjk_target_lang(&target_lang);
             let engines = build_enabled_built_engines(&st_bg.engines_path);
             if !engines.is_empty() {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -1409,18 +1671,41 @@ pub(crate) async fn v1_units_translate(
                                     .iter()
                                     .map(|(_, _, u)| masker.mask(&u.source, style))
                                     .collect();
+                                let term_masked_pairs: Vec<(String, Vec<(String, String)>)> =
+                                    masked
+                                        .iter()
+                                        .map(|m| {
+                                            if cjk_target {
+                                                mask_proper_noun_terms(&m.text, &matcher)
+                                            } else {
+                                                (m.text.clone(), Vec::new())
+                                            }
+                                        })
+                                        .collect();
                                 let batch = Batch {
-                                    texts: masked.iter().map(|m| m.text.clone()).collect(),
+                                    texts: term_masked_pairs
+                                        .iter()
+                                        .map(|(t, _)| t.clone())
+                                        .collect(),
                                     source_lang: "en".into(),
                                     target_lang: target_lang.clone(),
                                 };
                                 match rt.block_on(translate_with_retry(eng.as_ref(), &batch, 2)) {
                                     Ok(out) if out.len() == chunk.len() => {
-                                        for (local_i, (zh, m)) in
-                                            out.into_iter().zip(masked.iter()).enumerate()
+                                        for (local_i, ((zh, m), (_, slots))) in out
+                                            .into_iter()
+                                            .zip(masked.iter())
+                                            .zip(term_masked_pairs.iter())
+                                            .enumerate()
                                         {
+                                            let restored_terms = if !slots.is_empty() {
+                                                unmask_proper_noun_terms(&zh, slots).unwrap_or(zh)
+                                            } else {
+                                                zh
+                                            };
                                             let unmasked =
-                                                Masker::unmask(&zh, m, style).unwrap_or(zh);
+                                                Masker::unmask(&restored_terms, m, style)
+                                                    .unwrap_or(restored_terms);
                                             let warnings = qa_check_termbase(
                                                 &matcher,
                                                 &chunk[local_i].2.source,
@@ -1444,6 +1729,47 @@ pub(crate) async fn v1_units_translate(
                             StatusCode::TOO_MANY_REQUESTS,
                             "翻译引擎触发限流（429），请稍后重试或降低并发".into(),
                         ));
+                    }
+                    // Configured engines all failed (non-429): automatically degrade
+                    // to built-in free web MT with glossary placeholder locking.
+                    if chunk_results.is_empty() {
+                        degraded_to_free_mt = true;
+                        for (local_i, (_, _, u)) in chunk.iter().enumerate() {
+                            let masked = masker.mask(&u.source, MaskStyle::Brackets);
+                            let translated = rt.block_on(async {
+                                if local_i > 0 {
+                                    tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+                                }
+                                if cjk_target {
+                                    let (term_masked, slots) =
+                                        mask_proper_noun_terms(&masked.text, &matcher);
+                                    if !slots.is_empty() {
+                                        if let Some(res) =
+                                            translate_free_with_chunking(&term_masked, &target_lang)
+                                                .await
+                                            && let Some(restored) =
+                                                unmask_proper_noun_terms(&res, &slots)
+                                        {
+                                            return Some(restored);
+                                        }
+                                        tokio::time::sleep(std::time::Duration::from_millis(80))
+                                            .await;
+                                    }
+                                }
+                                translate_free_with_chunking(&masked.text, &target_lang).await
+                            });
+                            if let Some(zh_masked) = translated {
+                                let unmasked =
+                                    Masker::unmask(&zh_masked, &masked, MaskStyle::Brackets)
+                                        .unwrap_or(zh_masked);
+                                let warnings = if !cjk_target {
+                                    qa_check_termbase(&matcher, &u.source, &unmasked)
+                                } else {
+                                    Vec::new()
+                                };
+                                chunk_results.insert(local_i, (unmasked, warnings));
+                            }
+                        }
                     }
                     for (local_i, (idx, uid, u)) in chunk.iter().enumerate() {
                         if let Some((zh, warnings)) = chunk_results.remove(&local_i) {
@@ -1480,7 +1806,6 @@ pub(crate) async fn v1_units_translate(
                     .enable_all()
                     .build()
                     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                let cjk_target = is_cjk_target_lang(&target_lang);
                 for (i, (idx, uid, u)) in pending.iter().enumerate() {
                     let masked = masker.mask(&u.source, MaskStyle::Brackets);
                     let translated = rt.block_on(async {
@@ -1504,13 +1829,14 @@ pub(crate) async fn v1_units_translate(
                         translate_free_with_chunking(&masked.text, &target_lang).await
                     });
                     if let Some(zh_masked) = translated {
-                        let unmasked = Masker::unmask(&zh_masked, &masked, MaskStyle::Brackets)
+                        let unmasked_raw = Masker::unmask(&zh_masked, &masked, MaskStyle::Brackets)
                             .unwrap_or(zh_masked);
-                        let warnings = if !cjk_target {
-                            qa_check_termbase(&matcher, &u.source, &unmasked)
+                        let unmasked = if cjk_target {
+                            repair_mt_forbidden_terms(&matcher, &u.source, &unmasked_raw)
                         } else {
-                            Vec::new()
+                            unmasked_raw
                         };
+                        let warnings = qa_check_termbase(&matcher, &u.source, &unmasked);
                         let doubt = !warnings.is_empty();
                         if doubt {
                             doubt_count += 1;
@@ -1588,6 +1914,7 @@ pub(crate) async fn v1_units_translate(
             "game": game_id,
             "modId": mod_id,
             "modKey": req.mod_key,
+            "degraded": degraded_to_free_mt,
             "modName": mod_name,
             "targetLang": target_lang,
             "reviewUrl": format!("/#/mod/{mod_id}?f=doubt"),
@@ -1624,13 +1951,6 @@ fn build_enabled_built_engines(engines_path: &Path) -> Vec<Built> {
         .iter()
         .filter(|e| e.enabled)
         .filter_map(|e| e.build().ok())
-        .collect()
-}
-
-fn build_enabled_engines(engines_path: &Path) -> Vec<std::rc::Rc<dyn unilang_mt::Engine>> {
-    build_enabled_built_engines(engines_path)
-        .into_iter()
-        .map(|b| b.engine())
         .collect()
 }
 
