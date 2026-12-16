@@ -639,6 +639,28 @@ impl Store {
         }
     }
 
+    /// 在 savepoint 里执行 `f`：出错只回滚 `f` 的改动，不取消外层事务。
+    ///
+    /// 供 `&self` 的多行写方法自带原子性：调用方包了 `with_tx` 时 savepoint
+    /// 嵌套在其中；没包时 savepoint 本身就是事务边界，RELEASE 即提交。
+    /// 没有这层保护时，逐行 autocommit 的批量写中途失败（约束冲突、磁盘满、
+    /// 进程被杀）会留下半成品，且可能成为「上一次」被后续逻辑当完整快照用。
+    pub(crate) fn atomic<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("SAVEPOINT unilang_atomic")?;
+        match f(self) {
+            Ok(v) => {
+                self.conn.execute_batch("RELEASE unilang_atomic")?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self
+                    .conn
+                    .execute_batch("ROLLBACK TO unilang_atomic; RELEASE unilang_atomic");
+                Err(e)
+            }
+        }
+    }
+
     pub fn upsert_game(&self, id: &str, name: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO game(id, name) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET name = excluded.name",
@@ -1067,5 +1089,42 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM game", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn atomic_rolls_back_only_its_own_writes() {
+        let mut s = Store::open_in_memory().unwrap();
+        // 无外层事务：失败后半成品不留库。
+        let r: Result<()> = s.atomic(|s| {
+            s.upsert_game("g", "G")?;
+            Err(StoreError::Corrupt("boom".into()))
+        });
+        assert!(r.is_err());
+        assert!(s.mods().unwrap().is_empty());
+        let n: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM game", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+        // 嵌在 with_tx 里：内层失败被调用方吞掉后，外层其余改动仍可提交，
+        // 内层改动不跟着进来。
+        s.with_tx(|s| -> Result<()> {
+            s.upsert_game("outer", "Outer")?;
+            let r: Result<()> = s.atomic(|s| {
+                s.upsert_game("inner", "Inner")?;
+                Err(StoreError::Corrupt("boom".into()))
+            });
+            assert!(r.is_err());
+            Ok(())
+        })
+        .unwrap();
+        let games: Vec<String> = {
+            let mut st = s.conn.prepare("SELECT id FROM game ORDER BY id").unwrap();
+            st.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(games, vec!["outer".to_owned()]);
     }
 }

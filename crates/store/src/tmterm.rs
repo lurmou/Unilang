@@ -217,14 +217,16 @@ impl Store {
         if ids.is_empty() {
             return Ok(0);
         }
-        let mut deleted = 0usize;
-        let mut st = self
-            .conn
-            .prepare_cached("DELETE FROM tm_entry WHERE id = ?1")?;
-        for &id in ids {
-            deleted += st.execute(params![id])?;
-        }
-        Ok(deleted)
+        self.atomic(|s| {
+            let mut deleted = 0usize;
+            let mut st = s
+                .conn
+                .prepare_cached("DELETE FROM tm_entry WHERE id = ?1")?;
+            for &id in ids {
+                deleted += st.execute(params![id])?;
+            }
+            Ok(deleted)
+        })
     }
 
     /// 重翻成功后，清理同原文/游戏/语言下 `quality = 'translated'` 的旧冲突 TM 行，避免毒译文继续污染召回。
@@ -258,16 +260,18 @@ impl Store {
             return Ok(0);
         }
         let t = now();
-        let mut updated = 0usize;
-        let mut st = self.conn.prepare_cached(
-            "UPDATE translation SET doubt = 1, updated_at = ?1
-             WHERE unit_id = ?2 AND lang = ?3 AND locked = 0
-               AND state NOT IN ('reviewed', 'final') AND doubt = 0",
-        )?;
-        for &uid in unit_ids {
-            updated += st.execute(params![t, uid, lang])?;
-        }
-        Ok(updated)
+        self.atomic(|s| {
+            let mut updated = 0usize;
+            let mut st = s.conn.prepare_cached(
+                "UPDATE translation SET doubt = 1, updated_at = ?1
+                 WHERE unit_id = ?2 AND lang = ?3 AND locked = 0
+                   AND state NOT IN ('reviewed', 'final') AND doubt = 0",
+            )?;
+            for &uid in unit_ids {
+                updated += st.execute(params![t, uid, lang])?;
+            }
+            Ok(updated)
+        })
     }
 
     /// 列出某游戏下存在未锁定 `doubt = 1`（`draft` / `translated`）条目的 Mod 及数量。
