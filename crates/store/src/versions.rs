@@ -157,6 +157,7 @@ mod tests {
         assert_eq!(s.version(id).unwrap().unwrap().name, "小王 v2");
         assert!(s.version_texts(id).unwrap().is_empty());
         assert!(s.delete_version(id).unwrap());
+        assert!(s.versions(m).unwrap().is_empty());
     }
 
     #[test]
@@ -187,6 +188,5 @@ mod tests {
             s.version(id).unwrap().unwrap().fingerprint.as_deref(),
             Some("fp1")
         );
-        assert!(s.versions(m).unwrap().is_empty());
     }
 }
