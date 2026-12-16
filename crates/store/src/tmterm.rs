@@ -537,21 +537,58 @@ impl Store {
         )? > 0)
     }
 
-    /// 术语库版本：给翻译缓存键用，任一相关术语变化都会变。
+    /// 术语库版本：给翻译缓存键与 Matcher 缓存用，任一相关术语变化都会变。
+    ///
+    /// 按内容哈希而不是 `COUNT + MAX(updated_at)`：`updated_at` 是秒级时间戳，
+    /// 同一秒内的修改（批量导入后立即修正、连续保存两条、删一条加一条）计数与
+    /// 最大时间戳都不变，旧版本串会让 Matcher 缓存与大模型翻译缓存继续用旧术语；
+    /// 同步包直写带的是对方机器的时间戳，也可能小于本作用域现有最大值。
+    /// 内容哈希覆盖全部写入路径（term_put / 删除 / approved / forbidden 补齐 /
+    /// 同步包直写），且同内容在不同机器上版本一致，缓存键可跨机复用。
     pub fn term_version(
         &self,
         scopes: &[&str],
         source_lang: &str,
         target_lang: &str,
     ) -> Result<String> {
+        fn field(acc: &mut String, v: &str) {
+            // 长度前缀使字段边界无歧义，字段内容含分隔符也不会串位。
+            acc.push_str(&v.len().to_string());
+            acc.push(':');
+            acc.push_str(v);
+            acc.push('\u{1f}');
+        }
         let mut acc = String::new();
         for s in scopes {
-            let (n, max): (i64, Option<i64>) = self.conn.query_row(
-                "SELECT COUNT(*), MAX(updated_at) FROM term WHERE scope = ?1 AND source_lang = ?2 AND target_lang = ?3",
-                params![s, source_lang, target_lang],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+            field(&mut acc, s);
+            let mut st = self.conn.prepare_cached(
+                "SELECT source, target, pos, note, forbidden, case_sensitive, approved
+                 FROM term WHERE scope = ?1 AND source_lang = ?2 AND target_lang = ?3
+                 ORDER BY source_key",
             )?;
-            acc.push_str(&format!("{s}:{n}:{};", max.unwrap_or(0)));
+            let rows = st.query_map(params![s, source_lang, target_lang], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })?;
+            for row in rows {
+                let (source, target, pos, note, forbidden, case_sensitive, approved) = row?;
+                field(&mut acc, &source);
+                field(&mut acc, &target);
+                // None 与 Some("") 是不同状态，用前缀区分。
+                field(&mut acc, pos.as_deref().unwrap_or("\u{0}"));
+                field(&mut acc, note.as_deref().unwrap_or("\u{0}"));
+                field(&mut acc, &forbidden);
+                field(&mut acc, &case_sensitive.to_string());
+                field(&mut acc, &approved.to_string());
+                acc.push('\u{1e}');
+            }
         }
         Ok(unilang_core::source_hash(&acc))
     }
@@ -651,5 +688,85 @@ mod tests {
         assert!(!s.terms("global", "en", "zh-Hans").unwrap()[0].term.approved);
         assert!(s.term_delete(id).unwrap());
         assert!(s.terms("global", "en", "zh-Hans").unwrap().is_empty());
+    }
+
+    #[test]
+    fn term_version_is_content_sensitive_within_same_second() {
+        // updated_at 是秒级时间戳：把全部行钉在同一秒，模拟批量导入后立即
+        // 修正等同秒变更。旧实现（COUNT + MAX(updated_at)）对以下形态全部
+        // 不变，Matcher 缓存与大模型翻译缓存会继续用旧术语。
+        let s = Store::open_in_memory().unwrap();
+        let ver = |s: &Store| s.term_version(&["global"], "en", "zh-Hans").unwrap();
+        let pin = |s: &Store| {
+            s.conn
+                .execute("UPDATE term SET updated_at = 1700000000", [])
+                .unwrap();
+        };
+        s.term_put("global", "en", "zh-Hans", &Term::new("Core", "核心"))
+            .unwrap();
+        let id2 = s
+            .term_put("global", "en", "zh-Hans", &Term::new("Hull", "船体"))
+            .unwrap();
+        pin(&s);
+        let v0 = ver(&s);
+        // 健康对照：无变化时版本稳定。
+        assert_eq!(ver(&s), v0);
+
+        // 形态 1：同秒改译文。
+        s.term_put("global", "en", "zh-Hans", &Term::new("Core", "堆芯"))
+            .unwrap();
+        pin(&s);
+        let v1 = ver(&s);
+        assert_ne!(v1, v0, "同秒改译文应改变版本");
+
+        // 形态 2：同秒加禁用译法（backfill 路径）。
+        let mut t = Term::new("Core", "堆芯");
+        t.forbidden = vec!["核心".into()];
+        assert!(
+            s.term_backfill_forbidden("global", "en", "zh-Hans", &t)
+                .unwrap()
+        );
+        pin(&s);
+        let v2 = ver(&s);
+        assert_ne!(v2, v1, "同秒补齐禁用译法应改变版本");
+
+        // 形态 3：同秒取消 approved。
+        assert!(s.term_set_approved(id2, false).unwrap());
+        pin(&s);
+        let v3 = ver(&s);
+        assert_ne!(v3, v2, "同秒取消 approved 应改变版本");
+
+        // 形态 4：同秒删一条加一条（计数不变）。
+        assert!(s.term_delete(id2).unwrap());
+        s.term_put("global", "en", "zh-Hans", &Term::new("Shield", "护盾"))
+            .unwrap();
+        pin(&s);
+        let v4 = ver(&s);
+        assert_ne!(v4, v3, "同秒删+加应改变版本");
+
+        // 形态 5：同步包直写形态——内容变了但 updated_at 小于作用域最大值。
+        s.conn
+            .execute(
+                "UPDATE term SET target = '反应堆芯', updated_at = 1600000000 WHERE source = 'Core'",
+                [],
+            )
+            .unwrap();
+        assert_ne!(ver(&s), v4, "旧时间戳直写改内容应改变版本");
+
+        // 健康对照：改回原内容版本随之回到原值（内容决定版本，与历史无关）。
+        s.conn
+            .execute(
+                "UPDATE term SET target = '堆芯', updated_at = 1700000000 WHERE source = 'Core'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(ver(&s), v4);
+
+        // 健康对照：其他作用域/语言对的变化不影响本版本。
+        s.term_put("game:g", "en", "zh-Hans", &Term::new("Core", "别的作用域"))
+            .unwrap();
+        s.term_put("global", "en", "ja", &Term::new("Core", "別の言語"))
+            .unwrap();
+        assert_eq!(ver(&s), v4);
     }
 }
