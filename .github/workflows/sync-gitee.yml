@@ -57,7 +57,7 @@ jobs:
           mkdir -p /tmp/release-assets
           gh release view "$TAG" --json assets -q '.assets[] | "\(.name)\t\(.url)"' | while IFS=$'\t' read -r name url; do
             echo "Downloading $name..."
-            if ! curl -fSL --retry 3 --max-time 180 -o "/tmp/release-assets/${name}" "https://gh-proxy.org/${url}"; then
+            if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --max-time 180 -o "/tmp/release-assets/${name}" "https://gh-proxy.org/${url}"; then
               echo "Mirror failed for $name, falling back to gh release download..."
               gh release download "$TAG" --pattern "$name" --dir /tmp/release-assets --clobber
             fi
