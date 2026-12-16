@@ -54,17 +54,20 @@ impl Store {
 
     /// 清掉一个资源里「从文件导入、未锁定、未校对」的译文，记一条资源级事件。返回清掉的条数。
     pub fn reset_imported(&self, resource_id: i64, lang: &str, reason: &str) -> Result<usize> {
-        let n = self.conn.execute(
-            "UPDATE translation SET text = NULL, state = 'untranslated', origin = NULL, updated_at = ?3
-             WHERE lang = ?2 AND origin = 'import' AND locked = 0 AND state IN ('translated', 'needs_review')
-               AND unit_id IN (SELECT id FROM unit WHERE resource_id = ?1)",
-            params![resource_id, lang, now()],
-        )?;
-        self.conn.execute(
-            "INSERT INTO event(at, unit_id, lang, kind, actor, old_text, new_text) VALUES (?1, NULL, ?2, ?3, 'layers', ?4, NULL)",
-            params![now(), lang, reason, format!("resource {resource_id}: reset {n}")],
-        )?;
-        Ok(n)
+        // 清译文与记事件必须同进退：只清不记会让审计链断一截。
+        self.atomic(|s| {
+            let n = s.conn.execute(
+                "UPDATE translation SET text = NULL, state = 'untranslated', origin = NULL, updated_at = ?3
+                 WHERE lang = ?2 AND origin = 'import' AND locked = 0 AND state IN ('translated', 'needs_review')
+                   AND unit_id IN (SELECT id FROM unit WHERE resource_id = ?1)",
+                params![resource_id, lang, now()],
+            )?;
+            s.conn.execute(
+                "INSERT INTO event(at, unit_id, lang, kind, actor, old_text, new_text) VALUES (?1, NULL, ?2, ?3, 'layers', ?4, NULL)",
+                params![now(), lang, reason, format!("resource {resource_id}: reset {n}")],
+            )?;
+            Ok(n)
+        })
     }
 
     pub fn put_baseline(&self, unit_id: i64, text: &str) -> Result<()> {
@@ -104,17 +107,20 @@ impl Store {
     }
 
     pub fn replace_orphans(&self, resource_id: i64, orphans: &[(String, String)]) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM baseline_orphan WHERE resource_id = ?1",
-            [resource_id],
-        )?;
-        let mut st = self.conn.prepare_cached(
-            "INSERT OR REPLACE INTO baseline_orphan(resource_id, key, text) VALUES (?1, ?2, ?3)",
-        )?;
-        for (k, t) in orphans {
-            st.execute(params![resource_id, k, t])?;
-        }
-        Ok(())
+        // 先删后插：中途失败不能把旧孤儿表删成半截。
+        self.atomic(|s| {
+            s.conn.execute(
+                "DELETE FROM baseline_orphan WHERE resource_id = ?1",
+                [resource_id],
+            )?;
+            let mut st = s.conn.prepare_cached(
+                "INSERT OR REPLACE INTO baseline_orphan(resource_id, key, text) VALUES (?1, ?2, ?3)",
+            )?;
+            for (k, t) in orphans {
+                st.execute(params![resource_id, k, t])?;
+            }
+            Ok(())
+        })
     }
 
     pub fn orphans(&self, resource_id: i64) -> Result<Vec<(String, String)>> {
@@ -131,18 +137,22 @@ impl Store {
         note: Option<&str>,
         units: &[DeliveryUnit],
     ) -> Result<i64> {
-        self.conn.execute(
-            "INSERT INTO delivery(mod_id, at, note) VALUES (?1, ?2, ?3)",
-            params![mod_id, now(), note],
-        )?;
-        let id = self.conn.last_insert_rowid();
-        let mut st = self
-            .conn
-            .prepare_cached("INSERT INTO delivery_unit(delivery_id, unit_id, key, source, text) VALUES (?1, ?2, ?3, ?4, ?5)")?;
-        for u in units {
-            st.execute(params![id, u.unit_id, u.key, u.source, u.text])?;
-        }
-        Ok(id)
+        // 交稿快照必须整批落库：半成品会成为 last_delivery，
+        // 之后「与上次交稿对照」拿缺条目的快照当完整基线。
+        self.atomic(|s| {
+            s.conn.execute(
+                "INSERT INTO delivery(mod_id, at, note) VALUES (?1, ?2, ?3)",
+                params![mod_id, now(), note],
+            )?;
+            let id = s.conn.last_insert_rowid();
+            let mut st = s
+                .conn
+                .prepare_cached("INSERT INTO delivery_unit(delivery_id, unit_id, key, source, text) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+            for u in units {
+                st.execute(params![id, u.unit_id, u.key, u.source, u.text])?;
+            }
+            Ok(id)
+        })
     }
 
     pub fn last_delivery(&self, mod_id: i64) -> Result<Option<Delivery>> {
@@ -259,5 +269,34 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(unit_id: i64) -> DeliveryUnit {
+        DeliveryUnit {
+            unit_id,
+            key: format!("k{unit_id}"),
+            source: "S".into(),
+            text: Some("译".into()),
+        }
+    }
+
+    #[test]
+    fn failed_delivery_leaves_no_partial_snapshot() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_game("g", "G").unwrap();
+        let m = s.upsert_mod("g", "M", "/m").unwrap();
+        let good = s.add_delivery(m, None, &[unit(1), unit(2)]).unwrap();
+        // 重复 unit_id 在第三行撞主键：整批回滚，
+        // last_delivery 仍是上一份完整快照，而不是两条的半成品。
+        let bad = s.add_delivery(m, None, &[unit(3), unit(4), unit(3)]);
+        assert!(bad.is_err());
+        let last = s.last_delivery(m).unwrap().unwrap();
+        assert_eq!(last.id, good);
+        assert_eq!(last.units.len(), 2);
     }
 }
