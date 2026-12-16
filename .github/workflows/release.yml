@@ -69,24 +69,19 @@ jobs:
           set -euo pipefail
           CLI_SHA=$(awk '{print $1}' dist/unilang.exe.sha256)
           DESK_SHA=$(awk '{print $1}' dist/unilang-desktop.exe.sha256)
-          cat << NOTES > /tmp/release-notes.md
-          ## Unilang ${TAG}
-
-          ### 📦 下载说明 / Which file should I download?
-
-          | 文件名 | 用途 | 如何启动 |
-          |---|---|---|
-          | **\`unilang.exe\`** | **BEEP 管理器插件 / 命令行引擎**（CLI Engine & Web UI） | 直接双击默认启动本地服务并打开浏览器网页版；也可在 BEEP 管理器内点击「一键安装」或「导入本地文件」后台静默接入。 |
-          | **\`unilang-desktop.exe\`** | **独立桌面版**（Standalone Desktop App） | 带独立 Tauri 窗口与系统托盘，适合单独作为桌面软件使用。 |
-          | **\`*.sha256\`** | 完整性校验文件（Checksum） | 供 BEEP 自动校验使用，普通用户无需手动下载。 |
-
-          > 🇨🇳 国内用户如无法打开 GitHub，可前往 Gitee 镜像下载：https://gitee.com/lurmoumu/Unilang/releases
-
-          ### SHA-256
-          - \`unilang.exe\`: \`${CLI_SHA}\`
-          - \`unilang-desktop.exe\`: \`${DESK_SHA}\`
-          NOTES
-
+          {
+            printf '## Unilang %s\n\n' "$TAG"
+            printf '### 📦 下载说明 / Which file should I download?\n\n'
+            printf '| 文件名 | 用途 | 如何启动 |\n'
+            printf '|---|---|---|\n'
+            printf '| **`unilang.exe`** | **BEEP 管理器插件 / 命令行引擎**（CLI Engine & Web UI） | 直接双击默认启动本地服务并打开浏览器网页版；也可在 BEEP 管理器内点击「一键安装」或「导入本地文件」后台静默接入。 |\n'
+            printf '| **`unilang-desktop.exe`** | **独立桌面版**（Standalone Desktop App） | 带独立 Tauri 窗口与系统托盘，适合单独作为桌面软件使用。 |\n'
+            printf '| **`*.sha256`** | 完整性校验文件（Checksum） | 供 BEEP 自动校验使用，普通用户无需手动下载。 |\n\n'
+            printf '> 🇨🇳 国内用户如无法打开 GitHub，可前往 Gitee 镜像下载：https://gitee.com/lurmoumu/Unilang/releases\n\n'
+            printf '### SHA-256\n'
+            printf -- '- `unilang.exe`: `%s`\n' "$CLI_SHA"
+            printf -- '- `unilang-desktop.exe`: `%s`\n' "$DESK_SHA"
+          } > /tmp/release-notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
             gh release edit "$TAG" --notes-file /tmp/release-notes.md
