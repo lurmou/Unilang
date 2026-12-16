@@ -76,19 +76,24 @@ impl Store {
         texts: &[(i64, String)],
         fingerprint: Option<&str>,
     ) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM version_text WHERE version_id = ?1", [id])?;
-        let mut st = self.conn.prepare_cached(
-            "INSERT OR REPLACE INTO version_text(version_id, unit_id, text) VALUES (?1, ?2, ?3)",
-        )?;
-        for (u, t) in texts {
-            st.execute(params![id, u, t])?;
-        }
-        self.conn.execute(
-            "UPDATE version SET updated_at = ?2, fingerprint = COALESCE(?3, fingerprint) WHERE id = ?1",
-            params![id, now(), fingerprint],
-        )?;
-        Ok(())
+        // 先删后插整体替换：中途失败（条目已被删导致外键冲突等）时
+        // 旧版本内容与指纹必须原样保留，不能删成空版本。
+        self.atomic(|s| {
+            s.conn
+                .execute("DELETE FROM version_text WHERE version_id = ?1", [id])?;
+            let mut st = s.conn.prepare_cached(
+                "INSERT OR REPLACE INTO version_text(version_id, unit_id, text) VALUES (?1, ?2, ?3)",
+            )?;
+            for (u, t) in texts {
+                st.execute(params![id, u, t])?;
+            }
+            drop(st);
+            s.conn.execute(
+                "UPDATE version SET updated_at = ?2, fingerprint = COALESCE(?3, fingerprint) WHERE id = ?1",
+                params![id, now(), fingerprint],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn rename_version(&self, id: i64, name: &str) -> Result<bool> {
@@ -153,5 +158,35 @@ mod tests {
         assert!(s.version_texts(id).unwrap().is_empty());
         assert!(s.delete_version(id).unwrap());
         assert!(s.versions(m).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_replace_keeps_old_version_texts() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_game("g", "G").unwrap();
+        let m = s.upsert_mod("g", "M", "/m").unwrap();
+        let r = s
+            .upsert_resource(m, 0, "json", "en.json", "zh.json", "en", "zh")
+            .unwrap();
+        let u = s.insert_unit(r, 0, "a", "A", "h1").unwrap();
+        let id = s.add_version(m, "v", "import", None, Some("fp1")).unwrap();
+        s.set_version_texts(id, &[(u, "甲".into())], Some("fp1"))
+            .unwrap();
+        // 第二条引用不存在的 unit：外键冲突发生在 DELETE 之后，
+        // 旧内容与指纹都应原样保留。
+        let bad = s.set_version_texts(
+            id,
+            &[(u, "乙".into()), (999_999, "丙".into())],
+            Some("fp2"),
+        );
+        assert!(bad.is_err());
+        assert_eq!(
+            s.version_texts(id).unwrap().get(&u).map(String::as_str),
+            Some("甲")
+        );
+        assert_eq!(
+            s.version(id).unwrap().unwrap().fingerprint.as_deref(),
+            Some("fp1")
+        );
     }
 }
