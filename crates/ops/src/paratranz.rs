@@ -1,7 +1,12 @@
 //! ParaTranz 的 JSON 文件：`[{"key","original","translation","stage","context"}]`。
 //!
 //! - 导出：每个原文文件一份 JSON，路径和原文文件一致（扩展名换成 `.json`），可以直接上传；
-//! - 导入：按 key 对回条目，原文对不上的跳过（说明 ParaTranz 上的是旧原文）。
+//!   两个原文文件换完扩展名重名时（如 `English.xml` 与 `English.ini`），后者保留全名
+//!   （`English.ini.json`），不互相覆盖。
+//! - 导入：key 只在单个资源文件内唯一（库里是 `(resource_id, key)` 唯一），同一 mod
+//!   多个文件可以有同名 key，所以对回条目时先用 JSON 文件的相对路径认文件、再用
+//!   `original` 消歧；仍分不清的记为失败跳过，不写到任意一个同名条目上。
+//!   原文对不上的跳过（说明 ParaTranz 上的是旧原文）。
 //!   写入走单条编辑的路径（人工修改、加锁），整次导入是一个撤销批次。
 //!
 //! stage：0 未翻译，1 已翻译，2 有疑问，3 已检查，5 已审核，9 锁定，-1 隐藏。
@@ -45,6 +50,34 @@ pub fn file_name(source_path: &str) -> String {
     }
 }
 
+/// 一个原文文件在 ParaTranz 侧可能叫的两个名字：换扩展名的主名（正常导出名）
+/// 与全名加 `.json`（导出重名时的消歧名）。导入认文件时两个都认。
+fn pt_names(source_path: &str) -> [String; 2] {
+    let p = source_path.replace('\\', "/");
+    [file_name(source_path), format!("{p}.json")]
+}
+
+/// 给导出文件挑一个没被用过的相对路径：先主名，重名（大小写不敏感，
+/// Windows 文件系统上 `English.json` 与 `english.json` 是同一个文件）
+/// 退到全名加 `.json`，再重名加序号。
+fn unique_pt_path(used: &mut std::collections::HashSet<String>, source_path: &str) -> String {
+    let [main, full] = pt_names(source_path);
+    for cand in [main, full] {
+        if used.insert(cand.to_lowercase()) {
+            return cand;
+        }
+    }
+    let [main, _] = pt_names(source_path);
+    let stem = main.strip_suffix(".json").unwrap_or(&main);
+    for n in 2.. {
+        let cand = format!("{stem} ({n}).json");
+        if used.insert(cand.to_lowercase()) {
+            return cand;
+        }
+    }
+    unreachable!()
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExportReport {
     pub files: Vec<(PathBuf, usize)>,
@@ -53,6 +86,7 @@ pub struct ExportReport {
 /// 把一个 mod 导出成 ParaTranz 文件，写到 `out` 目录下。
 pub fn export(store: &Store, mod_id: i64, out: &Path) -> Result<ExportReport> {
     let mut rep = ExportReport::default();
+    let mut used = std::collections::HashSet::new();
     for r in store.resources(mod_id)? {
         let mut items = Vec::new();
         for u in store.units_with_translation(r.id, &r.target_lang)? {
@@ -72,8 +106,10 @@ pub fn export(store: &Store, mod_id: i64, out: &Path) -> Result<ExportReport> {
         if items.is_empty() {
             continue;
         }
-        let path = file_name(&r.source_path)
+        // source_path 来自 mod 结构，`..` 之类片段不能让导出写到 out 外面。
+        let path = unique_pt_path(&mut used, &r.source_path)
             .split('/')
+            .filter(|s| !matches!(*s, "" | "." | ".."))
             .fold(out.to_path_buf(), |a, s| a.join(s));
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("创建 {}", dir.display()))?;
@@ -128,16 +164,28 @@ fn collect(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// 导入时一个候选条目：同 key 可以有多个（不同资源文件），靠文件路径与原文消歧。
+struct Cand {
+    id: i64,
+    source: String,
+    cur: Option<String>,
+    lang: String,
+    pt_names: [String; 2],
+}
+
 /// 从 ParaTranz 导出的 JSON 导入译文。
 pub fn import(store: &mut Store, reg: &Registry, mod_id: i64, path: &Path) -> Result<ImportReport> {
-    // key → (条目 id, 原文, 现在的译文)
-    let mut units = std::collections::HashMap::new();
+    // key → 候选条目（每个资源文件一条）
+    let mut units: std::collections::HashMap<String, Vec<Cand>> = std::collections::HashMap::new();
     for r in store.resources(mod_id)? {
         for u in store.units_with_translation(r.id, &r.target_lang)? {
-            let text = u.tr.and_then(|t| t.text);
-            units
-                .entry(u.key)
-                .or_insert((u.unit_id, u.source, text, r.target_lang.clone()));
+            units.entry(u.key).or_default().push(Cand {
+                id: u.unit_id,
+                source: u.source,
+                cur: u.tr.and_then(|t| t.text),
+                lang: r.target_lang.clone(),
+                pt_names: pt_names(&r.source_path),
+            });
         }
     }
     let files = collect(path)?;
@@ -149,7 +197,19 @@ pub fn import(store: &mut Store, reg: &Registry, mod_id: i64, path: &Path) -> Re
         ..Default::default()
     };
     let batch = store.undo_begin(mod_id, "从 ParaTranz 导入")?;
+    // 本次导入已经改过的条目：重复条目不能把它们的 undo 快照删掉。
+    let mut touched = std::collections::HashSet::new();
     for f in &files {
+        // JSON 文件相对导入目录的路径，用来认它对应哪个资源文件；
+        // 单文件导入只有文件名，认不出目录时靠原文消歧。
+        let rel = if path.is_dir() {
+            f.strip_prefix(path).unwrap_or(f)
+        } else {
+            Path::new(f.file_name().unwrap_or_default())
+        }
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_lowercase();
         let text = std::fs::read_to_string(f).with_context(|| format!("读取 {}", f.display()))?;
         let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
             .with_context(|| format!("{} 不是有效的 JSON", f.display()))?;
@@ -164,34 +224,73 @@ pub fn import(store: &mut Store, reg: &Registry, mod_id: i64, path: &Path) -> Re
             if tr.trim().is_empty() || stage <= 0 {
                 continue;
             }
-            let Some((id, source, cur, lang)) = units.get(key) else {
+            let Some(cands) = units.get_mut(key) else {
                 rep.unknown += 1;
                 continue;
             };
-            if let Some(orig) = it["original"].as_str()
-                && orig != source
-            {
-                rep.stale += 1;
-                continue;
-            }
-            store.undo_snapshot(batch, *id, lang)?;
+            let orig = it["original"].as_str();
+            // 先按文件路径缩小范围（路径对不上任何候选时不缩小，兼容改名/平铺导入），
+            // 再按原文过滤；剩多个就是真分不清，记失败而不是写到任意一个。
+            let by_path: Vec<usize> = (0..cands.len())
+                .filter(|&i| {
+                    cands[i]
+                        .pt_names
+                        .iter()
+                        .any(|n| n.to_lowercase() == rel)
+                })
+                .collect();
+            let pool: Vec<usize> = if by_path.is_empty() {
+                (0..cands.len()).collect()
+            } else {
+                by_path
+            };
+            let matched: Vec<usize> = match orig {
+                Some(o) => pool
+                    .into_iter()
+                    .filter(|&i| cands[i].source == o)
+                    .collect(),
+                None => pool,
+            };
+            let idx = match matched.len() {
+                1 => matched[0],
+                0 => {
+                    rep.stale += 1;
+                    continue;
+                }
+                _ => {
+                    rep.failed.push((
+                        key.to_owned(),
+                        format!(
+                            "多个资源文件有相同 key{}，无法确定译文属于哪个文件；请保留导出时的目录结构再导入",
+                            if orig.is_some() { "且原文相同" } else { "" }
+                        ),
+                    ));
+                    continue;
+                }
+            };
+            let (id, lang) = (cands[idx].id, cands[idx].lang.clone());
+            store.undo_snapshot(batch, id, &lang)?;
             let mut changed = false;
-            if cur.as_deref() != Some(tr) {
-                match edit::set_text(store, reg, *id, tr, "paratranz") {
+            if cands[idx].cur.as_deref() != Some(tr) {
+                match edit::set_text(store, reg, id, tr, "paratranz") {
                     Ok(_) => {
                         rep.updated += 1;
                         changed = true;
+                        // 同一条目在本次导入里再出现时按新译文比较，不重复写/重复计数。
+                        cands[idx].cur = Some(tr.to_owned());
                     }
                     Err(e) => {
-                        store.undo_discard(batch, *id)?;
+                        if !touched.contains(&id) {
+                            store.undo_discard(batch, id)?;
+                        }
                         rep.failed.push((key.to_owned(), format!("{e:#}")));
                         continue;
                     }
                 }
             }
             let r = match stage {
-                2 => edit::set_doubt(store, *id, true, "paratranz").map(|_| true),
-                3 | 5 | 9 => match edit::review(store, *id, "paratranz") {
+                2 => edit::set_doubt(store, id, true, "paratranz").map(|_| true),
+                3 | 5 | 9 => match edit::review(store, id, "paratranz") {
                     Ok(_) => {
                         rep.reviewed += 1;
                         Ok(true)
@@ -205,8 +304,12 @@ pub fn import(store: &mut Store, reg: &Registry, mod_id: i64, path: &Path) -> Re
                 Ok(c) => changed |= c,
                 Err(e) => rep.failed.push((key.to_owned(), format!("{e:#}"))),
             }
-            if !changed {
-                store.undo_discard(batch, *id)?;
+            if changed {
+                touched.insert(id);
+            } else {
+                if !touched.contains(&id) {
+                    store.undo_discard(batch, id)?;
+                }
                 rep.unchanged += 1;
             }
         }
@@ -282,5 +385,206 @@ mod tests {
         assert_eq!(s.counts(m).unwrap().reviewed, 1);
         assert_eq!(s.undo_apply(r.batch.unwrap(), "t").unwrap(), 1);
         assert_eq!(s.counts(m).unwrap().untranslated, 2);
+    }
+
+    /// 两个资源文件都有 key `name`，原文分别为 a_src / b_src。
+    fn setup_two_files(a_src: &str, b_src: &str) -> (tempfile::TempDir, Store, Registry, i64) {
+        let d = tempfile::tempdir().unwrap();
+        for (dir, src) in [("A", a_src), ("B", b_src)] {
+            let p = d.path().join(format!("M/Texts/{dir}"));
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(
+                p.join("English.xml"),
+                format!("<infotexts language=\"English\"><name>{src}</name></infotexts>"),
+            )
+            .unwrap();
+        }
+        let reg = Registry::builtin().unwrap();
+        let mut s = Store::open_in_memory().unwrap();
+        let id = crate::import(
+            &mut s,
+            reg.get("barotrauma").unwrap(),
+            &d.path().join("M"),
+            None,
+        )
+        .unwrap()
+        .mod_id;
+        assert_eq!(s.resources(id).unwrap().len(), 2);
+        (d, s, reg, id)
+    }
+
+    fn text_of(s: &Store, m: i64, source_path: &str, key: &str) -> Option<String> {
+        let r = s
+            .resources(m)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.source_path.replace('\\', "/").ends_with(source_path))
+            .unwrap();
+        s.units_with_translation(r.id, &r.target_lang)
+            .unwrap()
+            .into_iter()
+            .find(|u| u.key == key)
+            .unwrap()
+            .tr
+            .and_then(|t| t.text)
+    }
+
+    #[test]
+    fn import_same_key_different_originals() {
+        // 按目录结构导入：靠文件路径认文件，第二个文件的译文不再被误判 stale。
+        let (d, mut s, reg, m) = setup_two_files("Suit", "Helmet");
+        let out = d.path().join("pt");
+        let rep = export(&s, m, &out).unwrap();
+        assert_eq!(rep.files.len(), 2);
+        let mut files: Vec<PathBuf> = rep.files.iter().map(|(p, _)| p.clone()).collect();
+        files.sort();
+        for (f, orig, tr) in [
+            (&files[0], "Suit", "潜水服"),
+            (&files[1], "Helmet", "头盔"),
+        ] {
+            let v = json!([{ "key": "name", "original": orig, "translation": tr, "stage": 1 }]);
+            std::fs::write(f, v.to_string()).unwrap();
+        }
+        let r = import(&mut s, &reg, m, &out).unwrap();
+        assert_eq!((r.updated, r.stale, r.failed.len()), (2, 0, 0), "{r:?}");
+        assert_eq!(
+            text_of(&s, m, "Texts/A/English.xml", "name").as_deref(),
+            Some("潜水服")
+        );
+        assert_eq!(
+            text_of(&s, m, "Texts/B/English.xml", "name").as_deref(),
+            Some("头盔")
+        );
+
+        // 平铺单文件导入：路径认不出，靠 original 消歧，同样各回各家。
+        let (d, mut s, reg, m) = setup_two_files("Suit", "Helmet");
+        let f = d.path().join("flat.json");
+        let v = json!([
+            { "key": "name", "original": "Helmet", "translation": "头盔", "stage": 1 },
+            { "key": "name", "original": "Suit", "translation": "潜水服", "stage": 1 },
+        ]);
+        std::fs::write(&f, v.to_string()).unwrap();
+        let r = import(&mut s, &reg, m, &f).unwrap();
+        assert_eq!((r.updated, r.stale, r.failed.len()), (2, 0, 0), "{r:?}");
+        assert_eq!(
+            text_of(&s, m, "Texts/A/English.xml", "name").as_deref(),
+            Some("潜水服")
+        );
+        assert_eq!(
+            text_of(&s, m, "Texts/B/English.xml", "name").as_deref(),
+            Some("头盔")
+        );
+    }
+
+    #[test]
+    fn import_same_key_same_original_needs_path() {
+        // key 与原文都相同、又没有目录结构：分不清就记失败，不写到任意一个。
+        let (d, mut s, reg, m) = setup_two_files("Suit", "Suit");
+        let f = d.path().join("flat.json");
+        let v = json!([{ "key": "name", "original": "Suit", "translation": "潜水服", "stage": 1 }]);
+        std::fs::write(&f, v.to_string()).unwrap();
+        let r = import(&mut s, &reg, m, &f).unwrap();
+        assert_eq!((r.updated, r.failed.len()), (0, 1), "{r:?}");
+        assert_eq!(text_of(&s, m, "Texts/A/English.xml", "name"), None);
+        assert_eq!(text_of(&s, m, "Texts/B/English.xml", "name"), None);
+
+        // 保留目录结构则两个文件各写各的（译文还可以不同）。
+        let out = d.path().join("pt");
+        let rep = export(&s, m, &out).unwrap();
+        let mut files: Vec<PathBuf> = rep.files.iter().map(|(p, _)| p.clone()).collect();
+        files.sort();
+        for (f, tr) in [(&files[0], "潜水服"), (&files[1], "潜水衣")] {
+            let v =
+                json!([{ "key": "name", "original": "Suit", "translation": tr, "stage": 1 }]);
+            std::fs::write(f, v.to_string()).unwrap();
+        }
+        let r = import(&mut s, &reg, m, &out).unwrap();
+        assert_eq!((r.updated, r.failed.len()), (2, 0), "{r:?}");
+        assert_eq!(
+            text_of(&s, m, "Texts/A/English.xml", "name").as_deref(),
+            Some("潜水服")
+        );
+        assert_eq!(
+            text_of(&s, m, "Texts/B/English.xml", "name").as_deref(),
+            Some("潜水衣")
+        );
+    }
+
+    #[test]
+    fn import_duplicate_entries_count_once_and_keep_undo() {
+        let (d, mut s, reg, m) = setup();
+        let f = d.path().join("dup.json");
+        let v = json!([
+            { "key": "b", "original": "Old suit", "translation": "旧潜水服", "stage": 1 },
+            { "key": "b", "original": "Old suit", "translation": "旧潜水服", "stage": 1 },
+        ]);
+        std::fs::write(&f, v.to_string()).unwrap();
+        let r = import(&mut s, &reg, m, &f).unwrap();
+        assert_eq!((r.updated, r.unchanged), (1, 1), "{r:?}");
+        assert_eq!(s.undo_apply(r.batch.unwrap(), "t").unwrap(), 1);
+        assert_eq!(s.counts(m).unwrap().untranslated, 2);
+
+        // 先 review 改了状态、随后重复条目同文：undo 快照不能被重复条目删掉。
+        let (d, mut s, reg, m) = setup();
+        let f = d.path().join("dup2.json");
+        let v = json!([
+            { "key": "a", "original": "Suit", "translation": "潜水服", "stage": 3 },
+            { "key": "a", "original": "Suit", "translation": "潜水服", "stage": 1 },
+        ]);
+        std::fs::write(&f, v.to_string()).unwrap();
+        let r = import(&mut s, &reg, m, &f).unwrap();
+        assert_eq!(r.reviewed, 1, "{r:?}");
+        assert_eq!(s.counts(m).unwrap().reviewed, 1);
+        assert_eq!(s.undo_apply(r.batch.unwrap(), "t").unwrap(), 1);
+        assert_eq!(s.counts(m).unwrap().reviewed, 0);
+    }
+
+    #[test]
+    fn export_same_stem_different_ext_does_not_overwrite() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_game("g", "G").unwrap();
+        let m = s.upsert_mod("g", "M", "root").unwrap();
+        for (path, key, src) in [
+            ("Texts/English.xml", "a", "Suit"),
+            ("Texts/English.ini", "b", "Helmet"),
+            ("Texts/english.XML", "c", "Bed"),
+        ] {
+            let r = s
+                .upsert_resource(m, 0, "xml", path, path, "en", "zh-Hans")
+                .unwrap();
+            s.insert_unit(r, 0, key, src, "h").unwrap();
+        }
+        let out = d.path().join("pt");
+        let rep = export(&s, m, &out).unwrap();
+        assert_eq!(rep.files.len(), 3);
+        let mut names: Vec<String> = rep
+            .files
+            .iter()
+            .map(|(p, _)| {
+                p.strip_prefix(&out)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "Texts/English.json",
+                "Texts/English.xml.json",
+                "Texts/english (2).json"
+            ]
+        );
+        // 三份内容都在，没有被覆盖掉的。
+        let mut keys = Vec::new();
+        for (p, _) in &rep.files {
+            let v: Value =
+                serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+            keys.push(v[0]["key"].as_str().unwrap().to_owned());
+        }
+        keys.sort();
+        assert_eq!(keys, ["a", "b", "c"]);
     }
 }
