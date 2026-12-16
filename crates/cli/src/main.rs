@@ -23,7 +23,7 @@ struct Cli {
     #[arg(long, global = true, env = "UNILANG_ENGINES")]
     engines: Option<PathBuf>,
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -387,7 +387,19 @@ fn print_check(files: &[FileFindings], limit: usize) -> (usize, usize) {
 
 fn run(cli: Cli) -> Result<ExitCode> {
     let reg = registry(cli.profiles.as_deref())?;
-    match cli.cmd {
+    let cmd = cli.cmd.unwrap_or_else(|| Cmd::Serve {
+        host: std::env::var("UNILANG_HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
+        port: std::env::var("UNILANG_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(unilang_server::DEFAULT_PORT),
+        password: std::env::var("UNILANG_PASSWORD").ok().filter(|s| !s.is_empty()),
+        idle_exit_min: std::env::var("UNILANG_IDLE_EXIT_MIN")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok()),
+        open: true,
+    });
+    match cmd {
         Cmd::Profiles => {
             for p in reg.all() {
                 let appid = p
