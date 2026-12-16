@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and release (e.g. v0.2.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@53b83947a5a98c8f1131a75500081a534d80c2dd # v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: crates/server/web/package-lock.json
+
+      - name: Build Web UI
+        working-directory: crates/server/web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Build release binaries
+        run: |
+          cargo build --release --locked -p unilang -p unilang-desktop
+
+      - name: Package assets & SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/unilang.exe dist/unilang.exe
+          Copy-Item target/release/unilang-desktop.exe dist/unilang-desktop.exe
+          foreach ($f in @('unilang.exe', 'unilang-desktop.exe')) {
+            $h = (Get-FileHash "dist/$f" -Algorithm SHA256).Hash.ToLower()
+            "$h  $f" | Out-File -FilePath "dist/$f.sha256" -Encoding ascii -NoNewline
+          }
+          Get-ChildItem dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CLI_SHA=$(awk '{print $1}' dist/unilang.exe.sha256)
+          DESK_SHA=$(awk '{print $1}' dist/unilang-desktop.exe.sha256)
+          cat << NOTES > /tmp/release-notes.md
+          ## Unilang ${TAG}
+
+          ### 📦 下载说明 / Which file should I download?
+
+          | 文件名 | 用途 | 如何启动 |
+          |---|---|---|
+          | **\`unilang.exe\`** | **BEEP 管理器插件 / 命令行引擎**（CLI Engine & Web UI） | 直接双击默认启动本地服务并打开浏览器网页版；也可在 BEEP 管理器内点击「一键安装」或「导入本地文件」后台静默接入。 |
+          | **\`unilang-desktop.exe\`** | **独立桌面版**（Standalone Desktop App） | 带独立 Tauri 窗口与系统托盘，适合单独作为桌面软件使用。 |
+          | **\`*.sha256\`** | 完整性校验文件（Checksum） | 供 BEEP 自动校验使用，普通用户无需手动下载。 |
+
+          > 🇨🇳 国内用户如无法打开 GitHub，可前往 Gitee 镜像下载：https://gitee.com/lurmoumu/Unilang/releases
+
+          ### SHA-256
+          - \`unilang.exe\`: \`${CLI_SHA}\`
+          - \`unilang-desktop.exe\`: \`${DESK_SHA}\`
+          NOTES
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --notes-file /tmp/release-notes.md
+          else
+            gh release create "$TAG" dist/* --title "Unilang ${TAG}" --notes-file /tmp/release-notes.md --generate-notes
+          fi
