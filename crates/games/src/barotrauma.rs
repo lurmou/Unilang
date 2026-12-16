@@ -789,15 +789,16 @@ pub fn enable_in_config(text: &str, rel: &str) -> Option<(String, bool)> {
     if let Some(end) = scan.regular_end {
         let line_start = text[..end].rfind('\n').map_or(0, |i| i + 1);
         let closing_indent = &text[line_start..end];
-        let (at, indent) = if closing_indent.chars().all(|c| c == ' ' || c == '\t') {
-            (line_start, format!("{closing_indent}  "))
+        // 闭合标签独占一行（含行首）时插到该行之前；与内容同行时才需要先补换行。
+        let (at, indent, inline) = if closing_indent.chars().all(|c| c == ' ' || c == '\t') {
+            (line_start, format!("{closing_indent}  "), false)
         } else {
-            (end, "  ".to_owned())
+            (end, "  ".to_owned(), true)
         };
         let mut block = format!(
             "{indent}<!--{PACK_NAME}-->{nl}{indent}<package{nl}{indent}  path=\"{rel}\" />{nl}"
         );
-        if at == end {
+        if inline {
             block.insert_str(0, nl);
         }
         let mut out = text.to_owned();
