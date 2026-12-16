@@ -40,6 +40,8 @@ fn attr(e: &BytesStart<'_>, name: &str) -> Option<String> {
 struct Tu {
     props: Vec<(String, String)>,
     tuvs: Vec<(String, String)>,
+    /// `<tu srclang="...">`：覆盖 header 的 srclang（TMX 1.4 允许逐条声明）。
+    srclang: Option<String>,
 }
 
 #[derive(Default)]
@@ -63,7 +65,12 @@ impl State {
     fn open(&mut self, e: &BytesStart<'_>, empty: bool) {
         match e.name().into_inner() {
             "header" => self.srclang = attr(e, "srclang"),
-            "tu" => self.tu = Some(Tu::default()),
+            "tu" => {
+                self.tu = Some(Tu {
+                    srclang: attr(e, "srclang"),
+                    ..Tu::default()
+                })
+            }
             "tuv" => self.lang = attr(e, "xml:lang").or_else(|| attr(e, "lang")),
             "seg" => {
                 self.buf.clear();
@@ -92,24 +99,60 @@ impl State {
         let Some(tu) = self.tu.take() else {
             return Ok(());
         };
-        let src = self
-            .srclang
-            .as_deref()
-            .ok_or(TmxError::NoSourceLang)?
-            .to_ascii_lowercase();
-        let Some((sl, s)) = tu.tuvs.iter().find(|(l, _)| l.to_ascii_lowercase() == src) else {
-            return Ok(());
+        // 有效源语言：tu 自己的 srclang 优先，其次 header 的；两者都没有才报错。
+        let declared = tu.srclang.as_deref().or(self.srclang.as_deref());
+        let Some(declared) = declared else {
+            return Err(TmxError::NoSourceLang);
         };
-        for (l, t) in &tu.tuvs {
-            if l.to_ascii_lowercase() != src && !t.is_empty() {
-                out.push(TmxUnit {
-                    source_lang: sl.clone(),
-                    target_lang: l.clone(),
-                    source: s.clone(),
-                    target: t.clone(),
-                    props: tu.props.clone(),
-                });
+        let declared = declared.trim();
+        // 选源 tuv。语言标签先经 canonical 归一再比：header 写 en、tuv 写 en-US
+        // （或反过来）是同一语言，不能因为地区后缀不同把整条静默丢掉。
+        let src_idx = if declared.eq_ignore_ascii_case("*all*") {
+            // srclang="*all*" 表示任意语言组合：没有逐条 srclang 时以第一个 tuv 为源。
+            if tu.tuvs.is_empty() {
+                return Ok(());
             }
+            0
+        } else {
+            let want = unilang_core::lang::canonical(declared);
+            let exact = tu
+                .tuvs
+                .iter()
+                .position(|(l, _)| unilang_core::lang::canonical(l) == want);
+            // 归一后仍不等时退到前缀关系（de 与 de-AT、pt 与 pt-BR）；
+            // 精确命中优先，所以 pt 与 pt-BR 同时存在时不会误选。
+            let prefix = tu.tuvs.iter().position(|(l, _)| {
+                let c = unilang_core::lang::canonical(l);
+                c.starts_with(&format!("{want}-")) || want.starts_with(&format!("{c}-"))
+            });
+            match exact.or(prefix) {
+                Some(i) => i,
+                None => return Ok(()),
+            }
+        };
+        let (sl, s) = &tu.tuvs[src_idx];
+        if s.is_empty() {
+            return Ok(());
+        }
+        let src_canon = unilang_core::lang::canonical(sl);
+        let declared_canon = (!declared.eq_ignore_ascii_case("*all*"))
+            .then(|| unilang_core::lang::canonical(declared));
+        for (i, (l, t)) in tu.tuvs.iter().enumerate() {
+            if i == src_idx || t.is_empty() {
+                continue;
+            }
+            // 与源同语言（归一后）的变体不是译文：en 源旁的 en-GB 不能生成 en→en 条目。
+            let c = unilang_core::lang::canonical(l);
+            if c == src_canon || declared_canon.as_deref() == Some(c.as_str()) {
+                continue;
+            }
+            out.push(TmxUnit {
+                source_lang: sl.clone(),
+                target_lang: l.clone(),
+                source: s.clone(),
+                target: t.clone(),
+                props: tu.props.clone(),
+            });
         }
         Ok(())
     }
@@ -247,5 +290,94 @@ mod tests {
         assert_eq!(u[0].target_lang, "zh-CN");
         assert_eq!(u[0].props, vec![("x-key".to_owned(), "k1".to_owned())]);
         assert_eq!(u[1].target_lang, "ja");
+    }
+    fn tmx(header_srclang: Option<&str>, tu_attrs: &str, tuvs: &[(&str, &str)]) -> String {
+        let header = match header_srclang {
+            Some(l) => format!("<header srclang=\"{l}\"/>"),
+            None => "<header/>".into(),
+        };
+        let body: String = tuvs
+            .iter()
+            .map(|(l, t)| format!("<tuv xml:lang=\"{l}\"><seg>{t}</seg></tuv>"))
+            .collect();
+        format!("<tmx version=\"1.4\">{header}<body><tu{tu_attrs}>{body}</tu></body></tmx>")
+    }
+
+    #[test]
+    fn srclang_region_suffix_mismatch_still_matches() {
+        // header 与 tuv 只差地区后缀时不能整条丢弃（两个方向、未知归一的 de-AT、pt-BR）。
+        for (src, tuv) in [
+            ("en", "en-US"),
+            ("en-US", "en"),
+            ("de", "de-AT"),
+            ("pt", "pt-BR"),
+            ("zh", "zh-CN"),
+        ] {
+            let u = read(&tmx(Some(src), "", &[(tuv, "源"), ("ja", "訳")])).unwrap();
+            assert_eq!(u.len(), 1, "{src} vs {tuv}");
+            assert_eq!(u[0].source, "源");
+            assert_eq!(u[0].target_lang, "ja");
+        }
+    }
+
+    #[test]
+    fn same_language_variant_is_not_a_target() {
+        // en 源旁的 en-GB 归一后同为 en，不能生成 en→en 条目。
+        let u = read(&tmx(
+            Some("en"),
+            "",
+            &[("en", "Hello"), ("en-GB", "Hello"), ("zh-CN", "你好")],
+        ))
+        .unwrap();
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].target_lang, "zh-CN");
+        // pt 与 pt-BR 归一后不同：精确命中 pt 时 pt-BR 仍是合法译文变体。
+        let u = read(&tmx(
+            Some("pt"),
+            "",
+            &[("pt-BR", "Olá"), ("pt", "Olá"), ("zh", "你好")],
+        ))
+        .unwrap();
+        assert_eq!(u.len(), 2);
+        assert_eq!(u[0].source_lang, "pt");
+        assert_eq!(u[0].target_lang, "pt-BR");
+    }
+
+    #[test]
+    fn tu_srclang_overrides_header_and_all() {
+        // tu 自己的 srclang 优先于 header。
+        let u = read(&tmx(
+            Some("en"),
+            " srclang=\"fr\"",
+            &[("fr", "Bonjour"), ("en", "Hello"), ("zh", "你好")],
+        ))
+        .unwrap();
+        assert_eq!(u.len(), 2);
+        assert!(u.iter().all(|x| x.source_lang == "fr"));
+        // header 是 *all* 时靠 tu 的 srclang 定源；没有则以第一个 tuv 为源。
+        let u = read(&tmx(
+            Some("*all*"),
+            " srclang=\"en\"",
+            &[("zh", "你好"), ("en", "Hello")],
+        ))
+        .unwrap();
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].source_lang, "en");
+        let u = read(&tmx(Some("*all*"), "", &[("en", "Hello"), ("zh", "你好")])).unwrap();
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].source_lang, "en");
+        // header 缺 srclang 但 tu 有：不报错。
+        let u = read(&tmx(None, " srclang=\"en\"", &[("en", "Hello"), ("zh", "你好")])).unwrap();
+        assert_eq!(u.len(), 1);
+    }
+
+    #[test]
+    fn distinct_scripts_and_empty_source_are_skipped() {
+        // 简繁归一后不同：srclang zh-CN 时只有 zh-TW 变体不算源，整条跳过。
+        let u = read(&tmx(Some("zh-CN"), "", &[("zh-TW", "繁"), ("en", "Hello")])).unwrap();
+        assert!(u.is_empty());
+        // 源 seg 为空不生成条目（与空译文对称）。
+        let u = read(&tmx(Some("en"), "", &[("en", ""), ("zh", "你好")])).unwrap();
+        assert!(u.is_empty());
     }
 }
