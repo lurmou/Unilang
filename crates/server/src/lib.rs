@@ -395,8 +395,11 @@ pub async fn serve(
     };
     let info_file = info_path(&cfg.data_dir);
     if cfg.port != 0 {
-        std::fs::write(&info_file, serde_json::to_string_pretty(&info)?)
-            .with_context(|| format!("写入 {}", info_file.display()))?;
+        let info_tmp = cfg.data_dir.join("server.json.tmp");
+        std::fs::write(&info_tmp, serde_json::to_string_pretty(&info)?)
+            .with_context(|| format!("写入 {}", info_tmp.display()))?;
+        std::fs::rename(&info_tmp, &info_file)
+            .with_context(|| format!("更新 {}", info_file.display()))?;
         ecosystem::register_app_card(&cfg.data_dir);
     }
     if cfg.scheduler {
