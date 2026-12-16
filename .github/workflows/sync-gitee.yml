@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   sync-gitee:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -42,8 +42,9 @@ jobs:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          git remote add gitee "https://lurmoumu:${GITEE_TOKEN}@gitee.com/lurmoumu/Unilang.git" || true
-          git push gitee HEAD:main --force
+          git remote remove gitee 2>/dev/null || true
+          git remote add gitee "https://lurmoumu:${GITEE_TOKEN}@gitee.com/lurmoumu/Unilang.git"
+          git push gitee origin/main:main --force
           git push gitee "refs/tags/${TAG}:refs/tags/${TAG}" --force
 
       - name: Download GitHub Release assets
@@ -51,8 +52,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
+          set -euo pipefail
+          rm -rf /tmp/release-assets
           mkdir -p /tmp/release-assets
-          gh release download "$TAG" --dir /tmp/release-assets
+          gh release view "$TAG" --json assets -q '.assets[] | "\(.name)\t\(.url)"' | while IFS=$'\t' read -r name url; do
+            echo "Downloading $name..."
+            if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --max-time 180 -o "/tmp/release-assets/${name}" "https://gh-proxy.org/${url}"; then
+              echo "Mirror failed for $name, falling back to gh release download..."
+              gh release download "$TAG" --pattern "$name" --dir /tmp/release-assets --clobber
+            fi
+          done
+          ls -lh /tmp/release-assets
 
       - name: Idempotent Gitee Release & asset sync
         env:
@@ -76,6 +86,10 @@ jobs:
               '{access_token: $tok, tag_name: $tag, name: $name, body: $body, target_commitish: "main"}')
             REL_JSON=$(curl -sS -X POST -H "Content-Type: application/json" -d "$PAYLOAD" "${API}/releases")
             REL_ID=$(echo "$REL_JSON" | jq -r '.id // empty')
+          else
+            PAYLOAD=$(jq -n --arg tok "$GITEE_TOKEN" --arg tag "$TAG" --arg name "$TITLE" --arg body "$BODY" \
+              '{access_token: $tok, tag_name: $tag, name: $name, body: $body}')
+            curl -sS -X PATCH -H "Content-Type: application/json" -d "$PAYLOAD" "${API}/releases/${REL_ID}" >/dev/null || true
           fi
 
           if [ -z "$REL_ID" ]; then
@@ -85,16 +99,22 @@ jobs:
 
           EXISTING=$(curl -sS "${API}/releases/${REL_ID}/attach_files?access_token=${GITEE_TOKEN}" || echo "[]")
 
-          for f in /tmp/release-assets/*; do
+          # Upload unilang.exe and its checksum first so BEEP users are unblocked immediately
+          for f in /tmp/release-assets/unilang.exe /tmp/release-assets/unilang.exe.sha256 /tmp/release-assets/*; do
             [ -f "$f" ] || continue
             FNAME=$(basename "$f")
+            case " ${UPLOADED:-} " in
+              *" $FNAME "*) continue ;;
+            esac
+            UPLOADED="${UPLOADED:-} $FNAME"
             OLD_IDS=$(echo "$EXISTING" | jq -r --arg n "$FNAME" '.[]? | select(.name == $n) | .id' || true)
             for oid in $OLD_IDS; do
               curl -sS -X DELETE "${API}/releases/${REL_ID}/attach_files/${oid}?access_token=${GITEE_TOKEN}" >/dev/null || true
             done
             echo "Uploading $FNAME to Gitee release #$REL_ID..."
-            curl -fsS --http1.1 --max-time 180 --retry 3 --retry-delay 2 \
+            curl -fsS --http1.1 --max-time 300 --retry 3 --retry-delay 2 \
               -F "access_token=${GITEE_TOKEN}" \
               -F "file=@${f}" \
               "${API}/releases/${REL_ID}/attach_files" >/dev/null
           done
+          rm -rf /tmp/release-assets
