@@ -443,7 +443,7 @@ mod tests {
             (&files[1], "Helmet", "头盔"),
         ] {
             let v = json!([{ "key": "name", "original": orig, "translation": tr, "stage": 1 }]);
-            std::fs::write(&f, v.to_string()).unwrap();
+            std::fs::write(f, v.to_string()).unwrap();
         }
         let r = import(&mut s, &reg, m, &out).unwrap();
         assert_eq!((r.updated, r.stale, r.failed.len()), (2, 0, 0), "{r:?}");
@@ -463,7 +463,7 @@ mod tests {
             { "key": "name", "original": "Helmet", "translation": "头盔", "stage": 1 },
             { "key": "name", "original": "Suit", "translation": "潜水服", "stage": 1 },
         ]);
-        std::fs::write(&f, v.to_string()).unwrap();
+        std::fs::write(f, v.to_string()).unwrap();
         let r = import(&mut s, &reg, m, &f).unwrap();
         assert_eq!((r.updated, r.stale, r.failed.len()), (2, 0, 0), "{r:?}");
         assert_eq!(
@@ -482,7 +482,7 @@ mod tests {
         let (d, mut s, reg, m) = setup_two_files("Suit", "Suit");
         let f = d.path().join("flat.json");
         let v = json!([{ "key": "name", "original": "Suit", "translation": "潜水服", "stage": 1 }]);
-        std::fs::write(&f, v.to_string()).unwrap();
+        std::fs::write(f, v.to_string()).unwrap();
         let r = import(&mut s, &reg, m, &f).unwrap();
         assert_eq!((r.updated, r.failed.len()), (0, 1), "{r:?}");
         assert_eq!(text_of(&s, m, "Texts/A/English.xml", "name"), None);
@@ -496,7 +496,7 @@ mod tests {
         for (f, tr) in [(&files[0], "潜水服"), (&files[1], "潜水衣")] {
             let v =
                 json!([{ "key": "name", "original": "Suit", "translation": tr, "stage": 1 }]);
-            std::fs::write(&f, v.to_string()).unwrap();
+            std::fs::write(f, v.to_string()).unwrap();
         }
         let r = import(&mut s, &reg, m, &out).unwrap();
         assert_eq!((r.updated, r.failed.len()), (2, 0), "{r:?}");
@@ -518,7 +518,7 @@ mod tests {
             { "key": "b", "original": "Old suit", "translation": "旧潜水服", "stage": 1 },
             { "key": "b", "original": "Old suit", "translation": "旧潜水服", "stage": 1 },
         ]);
-        std::fs::write(&f, v.to_string()).unwrap();
+        std::fs::write(f, v.to_string()).unwrap();
         let r = import(&mut s, &reg, m, &f).unwrap();
         assert_eq!((r.updated, r.unchanged), (1, 1), "{r:?}");
         assert_eq!(s.undo_apply(r.batch.unwrap(), "t").unwrap(), 1);
@@ -531,7 +531,7 @@ mod tests {
             { "key": "a", "original": "Suit", "translation": "潜水服", "stage": 3 },
             { "key": "a", "original": "Suit", "translation": "潜水服", "stage": 1 },
         ]);
-        std::fs::write(&f, v.to_string()).unwrap();
+        std::fs::write(f, v.to_string()).unwrap();
         let r = import(&mut s, &reg, m, &f).unwrap();
         assert_eq!(r.reviewed, 1, "{r:?}");
         assert_eq!(s.counts(m).unwrap().reviewed, 1);
