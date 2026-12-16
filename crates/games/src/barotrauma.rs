@@ -677,17 +677,116 @@ fn newline(t: &str) -> &'static str {
     if t.contains("\r\n") { "\r\n" } else { "\n" }
 }
 
-fn mentions(text: &str, rel: &str) -> bool {
-    text.replace('\\', "/").contains(&format!("\"{rel}\""))
+/// 配置文件里与汉化包启停有关的真实元素位置（字节偏移）。
+///
+/// 启停只认 `<regularpackages>` 里的 `<package path=...>` 元素本身：
+/// 注释、CDATA、corepackage 或其他属性里出现同样的路径字符串都不算已启用，
+/// 单引号、反斜杠、大小写不同的 path 则都算（Windows 上是同一个文件）。
+/// 用字符串搜索定位会把注释里的 `</regularpackages>` 当插入点、
+/// 把整行（可能含其他包）当删除范围，所以这里按 XML 事件偏移定位。
+#[derive(Default)]
+struct ConfigScan {
+    /// 汉化包 `<package>` 元素的完整跨度（可能有重复条目，全部记录）。
+    pack_spans: Vec<(usize, usize)>,
+    /// 第一个 `</regularpackages>` 的起始偏移。
+    regular_end: Option<usize>,
+    /// 自闭合 `<regularpackages ... />` 的跨度。
+    regular_empty: Option<(usize, usize)>,
+    /// 第一个 `</contentpackages>` 的起始偏移。
+    content_end: Option<usize>,
+    /// 自闭合 `<contentpackages ... />` 的跨度。
+    content_empty: Option<(usize, usize)>,
+}
+
+fn path_matches(value: &str, rel: &str) -> bool {
+    let mut v = value.trim().replace('\\', "/");
+    while let Some(rest) = v.strip_prefix("./") {
+        v = rest.to_owned();
+    }
+    v.eq_ignore_ascii_case(rel)
+}
+
+fn scan_config(text: &str, rel: &str) -> Option<ConfigScan> {
+    let mut r = Reader::from_str(text);
+    {
+        let cfg = r.config_mut();
+        cfg.trim_text(false);
+        cfg.check_end_names = true;
+        cfg.expand_empty_elements = false;
+    }
+    let mut scan = ConfigScan::default();
+    let mut stack: Vec<String> = Vec::new();
+    // 非自闭合的汉化包 <package> 起始偏移与其在栈中的深度，等它的 </package>。
+    let mut pending_pack: Option<(usize, usize)> = None;
+    loop {
+        let before = r.buffer_position() as usize;
+        let ev = r.read_event().ok()?;
+        let after = r.buffer_position() as usize;
+        match ev {
+            Event::Start(e) => {
+                let name = e.name().into_inner().to_owned();
+                if name == "package"
+                    && stack.iter().any(|n| n == "regularpackages")
+                    && attr(&e, "path").is_some_and(|v| path_matches(&v, rel))
+                    && pending_pack.is_none()
+                {
+                    pending_pack = Some((before, stack.len() + 1));
+                }
+                stack.push(name);
+            }
+            Event::Empty(e) => {
+                let name = e.name().into_inner();
+                match name {
+                    "package"
+                        if stack.iter().any(|n| n == "regularpackages")
+                            && attr(&e, "path").is_some_and(|v| path_matches(&v, rel)) =>
+                    {
+                        scan.pack_spans.push((before, after));
+                    }
+                    "regularpackages" if scan.regular_empty.is_none() => {
+                        scan.regular_empty = Some((before, after));
+                    }
+                    "contentpackages" if scan.content_empty.is_none() => {
+                        scan.content_empty = Some((before, after));
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(e) => {
+                let name = e.name().into_inner();
+                if name == "package"
+                    && let Some((start, depth)) = pending_pack
+                    && depth == stack.len()
+                {
+                    scan.pack_spans.push((start, after));
+                    pending_pack = None;
+                }
+                match name {
+                    "regularpackages" if scan.regular_end.is_none() => {
+                        scan.regular_end = Some(before);
+                    }
+                    "contentpackages" if scan.content_end.is_none() => {
+                        scan.content_end = Some(before);
+                    }
+                    _ => {}
+                }
+                stack.pop();
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Some(scan)
 }
 
 /// 在 `<regularpackages>` 末尾加入汉化包。已存在返回 `(原文, false)`。只做字符串插入，其余内容不动。
 pub fn enable_in_config(text: &str, rel: &str) -> Option<(String, bool)> {
-    if mentions(text, rel) {
+    let scan = scan_config(text, rel)?;
+    if !scan.pack_spans.is_empty() {
         return Some((text.to_owned(), false));
     }
     let nl = newline(text);
-    if let Some(end) = text.find("</regularpackages>") {
+    if let Some(end) = scan.regular_end {
         let line_start = text[..end].rfind('\n').map_or(0, |i| i + 1);
         let closing_indent = &text[line_start..end];
         let (at, indent) = if closing_indent.chars().all(|c| c == ' ' || c == '\t') {
@@ -705,50 +804,86 @@ pub fn enable_in_config(text: &str, rel: &str) -> Option<(String, bool)> {
         out.insert_str(at, &block);
         return Some((out, true));
     }
-    // `<regularpackages />` 或完全没有：补一段。
+    // `<regularpackages ... />` 或完全没有：补一段。自闭合标签上的属性保留。
     let block =
         format!("<regularpackages>{nl}      <package path=\"{rel}\" />{nl}    </regularpackages>");
-    if let Some(i) = text
-        .find("<regularpackages/>")
-        .or_else(|| text.find("<regularpackages />"))
-    {
-        let len = if text[i..].starts_with("<regularpackages/>") {
-            18
-        } else {
-            19
-        };
+    if let Some((a, b)) = scan.regular_empty {
+        let open = text[a..b].trim_end().trim_end_matches("/>").trim_end();
         let mut out = text.to_owned();
-        out.replace_range(i..i + len, &block);
+        out.replace_range(
+            a..b,
+            &format!("{open}>{nl}      <package path=\"{rel}\" />{nl}    </regularpackages>"),
+        );
         return Some((out, true));
     }
-    let end = text.find("</contentpackages>")?;
-    let mut out = text.to_owned();
-    out.insert_str(end, &format!("  {block}{nl}  "));
-    Some((out, true))
+    if let Some(end) = scan.content_end {
+        let mut out = text.to_owned();
+        out.insert_str(end, &format!("  {block}{nl}  "));
+        return Some((out, true));
+    }
+    if let Some((a, b)) = scan.content_empty {
+        let open = text[a..b].trim_end().trim_end_matches("/>").trim_end();
+        let mut out = text.to_owned();
+        out.replace_range(
+            a..b,
+            &format!("{open}>{nl}  {block}{nl}</contentpackages>"),
+        );
+        return Some((out, true));
+    }
+    None
 }
 
-/// 从加载列表移除汉化包（连同我们加的注释行）。不在列表里返回 `None`。
+/// 从加载列表移除汉化包（连同我们加的注释行，重复条目一并移除）。不在列表里返回 `None`。
 pub fn disable_in_config(text: &str, rel: &str) -> Option<String> {
-    if !mentions(text, rel) {
+    let scan = scan_config(text, rel)?;
+    if scan.pack_spans.is_empty() {
         return None;
     }
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let hit = lines
-        .iter()
-        .position(|l| l.replace('\\', "/").contains(&format!("\"{rel}\"")))?;
-    // `<package` 可能在上一行（Barotrauma 的写法把 path 换行写）。
-    let mut start = hit;
-    if !lines[hit].contains("<package")
-        && hit > 0
-        && lines[hit - 1].trim_start().starts_with("<package")
-    {
-        start = hit - 1;
+    let marker = format!("<!--{PACK_NAME}-->");
+    let mut spans: Vec<(usize, usize)> = scan
+        .pack_spans
+        .into_iter()
+        .map(|(mut start, mut end)| {
+            // 我们插入时在元素前放的标记注释一并删掉。
+            let before = text[..start].trim_end();
+            if before.ends_with(&marker) {
+                start = before.len() - marker.len();
+            }
+            // 元素独占整行时连同缩进与换行一起删，恢复插入前的逐字节形态；
+            // 与其他包同行时只删元素本身，不碰同行内容。
+            let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+            if text[line_start..start]
+                .chars()
+                .all(|c| c == ' ' || c == '\t')
+            {
+                let bytes = text.as_bytes();
+                let mut e = end;
+                while e < bytes.len() && matches!(bytes[e], b' ' | b'\t' | b'\r') {
+                    e += 1;
+                }
+                if e == bytes.len() || bytes[e] == b'\n' {
+                    start = line_start;
+                    end = if e < bytes.len() { e + 1 } else { e };
+                }
+            }
+            (start, end)
+        })
+        .collect();
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for span in spans {
+        if let Some(last) = merged.last_mut()
+            && span.0 <= last.1
+        {
+            last.1 = last.1.max(span.1);
+        } else {
+            merged.push(span);
+        }
     }
-    if start > 0 && lines[start - 1].contains(&format!("<!--{PACK_NAME}-->")) {
-        start -= 1;
+    let mut out = text.to_owned();
+    for (a, b) in merged.into_iter().rev() {
+        out.replace_range(a..b, "");
     }
-    let mut out: String = lines[..start].concat();
-    out.push_str(&lines[hit + 1..].concat());
     Some(out)
 }
 
@@ -784,6 +919,99 @@ mod tests {
         let (t, _) = enable_in_config(sc, PACK_REL).unwrap();
         assert!(t.contains("<package path=\"LocalMods/UnilangAutoCN/filelist.xml\" />"));
         assert!(disable_in_config(&t, PACK_REL).is_some());
+    }
+
+    #[test]
+    fn enable_disable_only_recognise_real_package_elements() {
+        // 单引号、反斜杠、大小写不同的 path 都是已启用，不重复添加；卸载能删掉。
+        for form in [
+            format!("<package path='{PACK_REL}' />"),
+            "<package path=\"LocalMods\\UnilangAutoCN\\filelist.xml\" />".to_owned(),
+            "<package path=\"localmods/unilangautocn/filelist.xml\" />".to_owned(),
+            format!("<package path=\"{PACK_REL}\"></package>"),
+        ] {
+            let cfg = format!(
+                "<contentpackages><regularpackages>{form}</regularpackages></contentpackages>"
+            );
+            let (out, added) = enable_in_config(&cfg, PACK_REL).unwrap();
+            assert!(!added, "{form}");
+            assert_eq!(out, cfg);
+            let off = disable_in_config(&cfg, PACK_REL).unwrap();
+            assert!(!off.contains("UnilangAutoCN"), "{form}: {off}");
+        }
+
+        // 注释 / corepackage 里出现路径不算已启用，卸载也不动它们。
+        let commented = format!(
+            "<contentpackages>\n<!-- old: \"{PACK_REL}\" -->\n<corepackage path=\"{PACK_REL}\" />\n<regularpackages>\n</regularpackages>\n</contentpackages>"
+        );
+        assert_eq!(disable_in_config(&commented, PACK_REL), None);
+        let (on, added) = enable_in_config(&commented, PACK_REL).unwrap();
+        assert!(added);
+        assert!(on.contains(&format!("<!-- old: \"{PACK_REL}\" -->")), "{on}");
+        assert_eq!(disable_in_config(&on, PACK_REL).unwrap(), commented);
+
+        // 注释里的 </regularpackages> 不是插入点，注释保持完整、包进真正的列表。
+        let trap = "<contentpackages>\n<!-- </regularpackages> -->\n<regularpackages>\n</regularpackages>\n</contentpackages>";
+        let (on, added) = enable_in_config(trap, PACK_REL).unwrap();
+        assert!(added);
+        assert!(on.contains("<!-- </regularpackages> -->"), "{on}");
+        assert!(
+            on.find("<regularpackages>").unwrap() < on.find(PACK_REL).unwrap(),
+            "{on}"
+        );
+        assert_eq!(disable_in_config(&on, PACK_REL).unwrap(), trap);
+    }
+
+    #[test]
+    fn disable_removes_only_the_pack_element() {
+        // 全部包挤在一行：只删汉化包元素，其他包与列表结构保留。
+        let one_line = format!(
+            "<contentpackages><regularpackages><package path=\"LocalMods/A/filelist.xml\" /><package path=\"{PACK_REL}\" /></regularpackages></contentpackages>\n"
+        );
+        let off = disable_in_config(&one_line, PACK_REL).unwrap();
+        assert!(off.contains("LocalMods/A/filelist.xml"), "{off}");
+        assert!(!off.contains("UnilangAutoCN"), "{off}");
+        assert!(off.contains("</regularpackages>"), "{off}");
+
+        // path 之后还有属性行：整个元素删干净，不留孤儿属性。
+        let attrs = format!(
+            "<regularpackages>\n<package\n  path=\"{PACK_REL}\"\n  foo=\"1\" />\n</regularpackages>"
+        );
+        let off = disable_in_config(&attrs, PACK_REL).unwrap();
+        assert!(!off.contains("foo"), "{off}");
+        assert!(!off.contains("<package"), "{off}");
+
+        // 旧版本误加的重复条目一并移除。
+        let dup = format!(
+            "<regularpackages>\n<package path=\"{PACK_REL}\" />\n<package path=\"{PACK_REL}\" />\n</regularpackages>"
+        );
+        let off = disable_in_config(&dup, PACK_REL).unwrap();
+        assert!(!off.contains("UnilangAutoCN"), "{off}");
+    }
+
+    #[test]
+    fn enable_handles_self_closing_variants() {
+        for form in [
+            "<regularpackages  />",
+            "<regularpackages foo=\"1\"/>",
+            "<regularpackages/>",
+        ] {
+            let cfg = format!("<contentpackages>{form}</contentpackages>");
+            let (on, added) = enable_in_config(&cfg, PACK_REL).unwrap();
+            assert!(added, "{form}");
+            assert_eq!(on.matches("<regularpackages").count(), 1, "{form}: {on}");
+            if form.contains("foo") {
+                assert!(on.contains("foo=\"1\""), "{on}");
+            }
+            let off = disable_in_config(&on, PACK_REL).unwrap();
+            assert!(!off.contains("UnilangAutoCN"), "{off}");
+        }
+        // 连 contentpackages 都是自闭合时也能启用。
+        let cfg = "<config><contentpackages /></config>";
+        let (on, added) = enable_in_config(cfg, PACK_REL).unwrap();
+        assert!(added);
+        assert!(on.contains(PACK_REL), "{on}");
+        assert_eq!(on.matches("<contentpackages").count(), 1, "{on}");
     }
 
     fn game(d: &Path) -> Barotrauma {
