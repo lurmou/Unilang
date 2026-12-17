@@ -4,6 +4,7 @@
   import { activeJobs, app, doLogin, doLogout, go, setActiveGame, start, submit, toast, workspaceGames, workspaceMods } from './lib/app.svelte';
   import { i18n, t, tr, toggleLocale, type MessageKey } from './lib/i18n.svelte';
   import Icon, { type IconName } from './lib/Icon.svelte';
+  import FeedbackModal from './lib/FeedbackModal.svelte';
   import { when } from './lib/types';
   import Board from './pages/Board.svelte';
   import Editor from './pages/Editor.svelte';
@@ -31,7 +32,17 @@
       }
     };
     window.addEventListener('unilang:drop-folders', onDropFolders);
-    return () => window.removeEventListener('unilang:drop-folders', onDropFolders);
+    const onFeedbackHotkey = (ev: KeyboardEvent) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === 'f') {
+        ev.preventDefault();
+        feedbackOpen = !feedbackOpen;
+      }
+    };
+    window.addEventListener('keydown', onFeedbackHotkey);
+    return () => {
+      window.removeEventListener('unilang:drop-folders', onDropFolders);
+      window.removeEventListener('keydown', onFeedbackHotkey);
+    };
   });
 
   const nav: readonly { page: string; hash: string; icon: IconName; labelKey: MessageKey; titleKey: MessageKey }[] = [
@@ -83,6 +94,7 @@
 
   // ── 本地客户端 ↔ 远端中转服务端多端同步（不登录照常离线使用）──
   type CloudSyncState = { logged_in: boolean; server_url: string; last_sync_at: number | null; last_summary: string };
+  let feedbackOpen = $state(false);
   let syncOpen = $state(false);
   let syncSt = $state<CloudSyncState>({ logged_in: false, server_url: '', last_sync_at: null, last_summary: '' });
   let syncUrl = $state('');
@@ -209,6 +221,7 @@
     <button class="lang-btn" onclick={toggleLocale} title={t('app.switchLangTitle')} aria-label={t('app.switchLangTitle')}>
       {i18n.locale === 'zh' ? 'EN' : '中'}
     </button>
+    <button class="ib box" onclick={() => (feedbackOpen = true)} title={t('feedback.openBtn')} aria-label={t('feedback.openBtn')}><Icon name="bug" size={14} /></button>
     <button class="ib box" onclick={() => submit({ kind: 'sync' })} title={t('app.checkUpdatesHint')} aria-label={t('app.checkUpdates')}><Icon name="refresh" size={14} /></button>
     {#if !app.serverMode}
       <span class="sync-wrap">
@@ -284,6 +297,7 @@
     </main>
   </div>
 
+  <FeedbackModal bind:open={feedbackOpen} />
   {#if app.toast}<div class="toast" role="status">{app.toast}</div>{/if}
 </div>
 {/if}
