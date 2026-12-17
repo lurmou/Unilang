@@ -100,10 +100,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .unwrap_or("unilang.json");
     let tmp = path.with_file_name(format!("{name}.tmp"));
     std::fs::write(&tmp, bytes)?;
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
+    // std rename 在 Windows 上同样替换已有文件；先删再 rename 只会留下
+    // 两步之间崩溃时名片消失的窗口。
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path)
+    Ok(())
 }
 
 fn detect_launch_binaries() -> (Option<HeadlessLaunch>, Option<String>) {
@@ -2556,6 +2559,20 @@ pub(crate) async fn v1_job_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_atomic_replaces_existing_and_keeps_old_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unilang.json");
+        write_atomic(&path, b"old").unwrap();
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert!(!dir.path().join("unilang.json.tmp").exists());
+
+        std::fs::create_dir(dir.path().join("unilang.json.tmp")).unwrap();
+        assert!(write_atomic(&path, b"bad").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
 
     #[test]
     fn qa_catches_dropped_placeholders_untranslated_sentences_and_runaway_output() {

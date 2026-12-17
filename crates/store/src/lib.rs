@@ -15,6 +15,8 @@ pub use rusqlite::Error as SqlError;
 pub enum StoreError {
     #[error(transparent)]
     Sql(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
     #[error("数据库版本 {found} 比本程序支持的 {supported} 新，请升级 Unilang")]
     TooNew { found: i64, supported: i64 },
     #[error("数据损坏：{0}")]
@@ -496,15 +498,30 @@ impl Store {
     }
 
     /// 用 SQLite 原生 `VACUUM INTO` 生成一份一致性紧致快照（WAL 安全）。
+    ///
+    /// 先写同目录临时文件、成功后 rename 替换 dest：VACUUM 失败（磁盘满等）
+    /// 或中途崩溃时旧备份原样保留，不会先删旧的再写不出新的。
+    /// `std::fs::rename` 在 Windows 上同样替换已有文件，无需预先删除 dest。
     pub fn backup_to(&self, dest: &Path) -> Result<()> {
         if let Some(parent) = dest.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if dest.exists() {
-            let _ = std::fs::remove_file(dest);
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "backup.db".into());
+        let tmp = dest.with_file_name(format!("{name}.tmp"));
+        // 清理上次残留：VACUUM INTO 要求目标不存在。
+        let _ = std::fs::remove_file(&tmp);
+        let tmp_str = tmp.to_string_lossy();
+        if let Err(e) = self.conn.execute("VACUUM INTO ?1", [tmp_str.as_ref()]) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
         }
-        let dest_str = dest.to_string_lossy();
-        self.conn.execute("VACUUM INTO ?1", [dest_str.as_ref()])?;
+        if let Err(e) = std::fs::rename(&tmp, dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -1073,6 +1090,36 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn backup_to_replaces_existing_and_keeps_old_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "unilang-store-backup-replace-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("snap.db");
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_game("g", "G").unwrap();
+
+        // 健康路径：覆盖已有文件，得到有效快照，临时文件不残留。
+        std::fs::write(&dest, "OLD").unwrap();
+        s.backup_to(&dest).unwrap();
+        let snap = Store::open_readonly(&dest).unwrap();
+        assert_eq!(snap.db_stats().unwrap().0, 1);
+        drop(snap);
+        assert!(!dir.join("snap.db.tmp").exists());
+
+        // 失败路径：临时路径被目录占用导致 VACUUM 失败，旧备份必须原样保留。
+        std::fs::write(&dest, "OLD-BACKUP").unwrap();
+        std::fs::create_dir(dir.join("snap.db.tmp")).unwrap();
+        assert!(s.backup_to(&dest).is_err());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "OLD-BACKUP");
+
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
