@@ -118,7 +118,8 @@ fn list_files(dir: &Path) -> Result<Vec<PathBuf>> {
             } else if p
                 .extension()
                 .and_then(|x| x.to_str())
-                .is_some_and(|x| ["xml", "json"].contains(&x.to_ascii_lowercase().as_str()))
+                .is_some_and(|x| ["xml", "json", "yml", "yaml", "ini", "properties"]
+                    .contains(&x.to_ascii_lowercase().as_str()))
                 && std::fs::metadata(&p).is_ok_and(|m| m.len() < 32 << 20)
             {
                 out.push(p);
@@ -129,7 +130,8 @@ fn list_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// key → 译文（文件里的原样）。JSON 按 ParaTranz 格式读，其他按这个 mod 用到的格式试。
+/// key → 译文（文件里的原样）。JSON 先按 ParaTranz 数组读，不是数组的按这个 mod 用到的格式试
+/// （Minecraft / 应用 JSON 的语言文件是对象式，含 JSONC 注释与尾逗号）。
 fn entries_of(path: &Path, formats: &[FormatKind]) -> Vec<(String, String)> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -138,12 +140,9 @@ fn entries_of(path: &Path, formats: &[FormatKind]) -> Vec<(String, String)> {
     if path
         .extension()
         .is_some_and(|x| x.eq_ignore_ascii_case("json"))
+        && let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(text)
     {
-        let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(text)
-        else {
-            return Vec::new();
-        };
-        return arr
+        let pt: Vec<(String, String)> = arr
             .iter()
             .filter_map(|it| {
                 let k = it["key"].as_str()?;
@@ -151,6 +150,10 @@ fn entries_of(path: &Path, formats: &[FormatKind]) -> Vec<(String, String)> {
                 Some((k.to_owned(), t.to_owned()))
             })
             .collect();
+        if !pt.is_empty() || arr.iter().any(|it| it["key"].is_string()) {
+            return pt;
+        }
+        // 不是 ParaTranz 数组：落到下面按 mod 的格式读。
     }
     for f in formats {
         if let Ok(p) = unilang_formats::parse(*f, text)
@@ -169,21 +172,48 @@ fn norm_lang(s: &str) -> String {
         .collect()
 }
 
-/// XML 根元素上声明的语言（只看文件开头），例如 `<infotexts language="French">`。
+/// 文件自己声明的语言（只看文件开头）：XML 根元素的 `language` 属性，
+/// 或 Paradox YAML 的 `l_<语言>:` 头行。
 fn declared_lang(path: &Path) -> Option<String> {
     use std::io::Read as _;
-    if !path
-        .extension()
-        .is_some_and(|x| x.eq_ignore_ascii_case("xml"))
-    {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !["xml", "yml", "yaml"].contains(&ext.as_str()) {
         return None;
     }
     let mut head = vec![0u8; 1024];
     let n = std::fs::File::open(path).ok()?.read(&mut head).ok()?;
     let text = String::from_utf8_lossy(&head[..n]);
-    let re =
-        regex::Regex::new(r#"(?is)<[A-Za-z][\w.-]*\b[^>]*?\blanguage\s*=\s*"([^"]*)""#).ok()?;
-    Some(re.captures(&text)?.get(1)?.as_str().trim().to_owned())
+    if ext == "xml" {
+        let re = regex::Regex::new(r#"(?is)<[A-Za-z][\w.-]*\b[^>]*?\blanguage\s*=\s*"([^"]*)""#)
+            .ok()?;
+        Some(re.captures(&text)?.get(1)?.as_str().trim().to_owned())
+    } else {
+        paradox_lang(&text)
+    }
+}
+
+/// Paradox 本地化头行 `l_simp_chinese:` 里的语言名。
+fn paradox_lang(text: &str) -> Option<String> {
+    let re = regex::Regex::new(r"(?m)^\u{feff}?[ \t]*l_([A-Za-z_]+)[ \t]*:").ok()?;
+    Some(re.captures(text)?.get(1)?.as_str().to_owned())
+}
+
+/// 文件名主干像不像语言代码（`zh`、`zh_cn`、`zh-Hans`、`en_us`）。
+/// 只用来在文件夹导入时认出「这是别的语言的文件」，不做完整的 BCP 47 校验。
+fn is_locale_stem(stem: &str) -> bool {
+    let parts: Vec<&str> = stem.split(['_', '-']).collect();
+    let alpha = |p: &str, lo: usize, hi: usize| {
+        (lo..=hi).contains(&p.len()) && p.chars().all(|c| c.is_ascii_alphabetic())
+    };
+    match parts.as_slice() {
+        [one] => alpha(one, 2, 2),
+        [lang, rest] => {
+            alpha(lang, 2, 3)
+                && (2..=4).contains(&rest.len())
+                && rest.chars().all(|c| c.is_ascii_alphanumeric())
+        }
+        _ => false,
+    }
 }
 
 /// 读一个文件或文件夹，按 key 对到这个 mod 的条目上。
@@ -219,11 +249,33 @@ pub fn read_source(store: &Store, reg: &Registry, mod_id: i64, path: &Path) -> R
         bail!("找不到 {}", path.display());
     };
     // 文件夹里常有其他语言（法语、波兰语…）：文件声明了语言、又不是目标语言的跳过。
-    let wants: Vec<String> = resources
-        .iter()
-        .filter_map(|r| profile.rules.get(r.rule)?.target_lang_attr.clone())
-        .map(|w| norm_lang(&w))
-        .collect();
+    // 声明的形态按格式分：XML 的 language 属性、Paradox 的 l_<语言>: 头行、
+    // JSON 语言文件的文件名语言代码（zh_cn.json / fr.json）。单文件导入不跳——
+    // 用户明确指了那个文件，名字叫什么都按它读。
+    let mut wants: Vec<String> = Vec::new();
+    let mut locale_wants: Vec<String> = Vec::new();
+    for r in &resources {
+        let Some(rule) = profile.rules.get(r.rule) else {
+            continue;
+        };
+        if let Some(w) = &rule.target_lang_attr {
+            wants.push(norm_lang(w));
+        }
+        if rule.format == FormatKind::ParadoxYaml
+            && let Some(w) = rule.template().and_then(paradox_lang)
+        {
+            wants.push(norm_lang(&w));
+        }
+        if rule.format == FormatKind::Json {
+            locale_wants.push(norm_lang(&r.target_lang));
+            if let Some(stem) = Path::new(&rule.rename_to)
+                .file_stem()
+                .and_then(|x| x.to_str())
+            {
+                locale_wants.push(norm_lang(stem));
+            }
+        }
+    }
     let dir_mode = path.is_dir();
     let mut out = Read::default();
     for f in &files {
@@ -231,6 +283,16 @@ pub fn read_source(store: &Store, reg: &Registry, mod_id: i64, path: &Path) -> R
             && !wants.is_empty()
             && let Some(lang) = declared_lang(f)
             && !wants.contains(&norm_lang(&lang))
+        {
+            continue;
+        }
+        if dir_mode
+            && !locale_wants.is_empty()
+            && f.extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("json"))
+            && let Some(stem) = f.file_stem().and_then(|x| x.to_str())
+            && is_locale_stem(stem)
+            && !locale_wants.contains(&norm_lang(stem))
         {
             continue;
         }
@@ -667,5 +729,102 @@ mod tests {
         .unwrap();
         assert_eq!(preview(&s, &reg, m, &j).unwrap().matched, 1);
         assert!(preview(&s, &reg, m, &d.path().join("nope")).is_err());
+    }
+
+    #[test]
+    fn minecraft_json_object_folder_and_jsonc() {
+        let d = tempfile::tempdir().unwrap();
+        let lang = d.path().join("M/assets/m/lang");
+        std::fs::create_dir_all(&lang).unwrap();
+        std::fs::write(
+            lang.join("en_us.json"),
+            r#"{"a":"Suit","b":"Old suit","c":"Bed"}"#,
+        )
+        .unwrap();
+        std::fs::write(lang.join("zh_cn.json"), r#"{"a":"潜水服"}"#).unwrap();
+        let reg = Registry::builtin().unwrap();
+        let mut s = Store::open_in_memory().unwrap();
+        let m = crate::import(
+            &mut s,
+            reg.get("minecraft").unwrap(),
+            &d.path().join("M"),
+            None,
+        )
+        .unwrap()
+        .mod_id;
+
+        // 别人的汉化文件夹：英文、法语、中文都在，只有中文该被读。
+        let other = d.path().join("Other/lang");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("en_us.json"),
+            r#"{"a":"Suit","b":"Old suit","c":"Bed"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("fr_fr.json"),
+            r#"{"a":"Scaphandre","c":"Lit"}"#,
+        )
+        .unwrap();
+        std::fs::write(other.join("zh_cn.json"), r#"{"a":"潜水衣","c":"床"}"#).unwrap();
+        let p = preview(&s, &reg, m, &d.path().join("Other")).unwrap();
+        assert_eq!((p.recognized, p.matched, p.unknown), (2, 2, 0), "{p:?}");
+        assert_eq!(p.files.len(), 1, "只读中文文件");
+        let v = import(&mut s, &reg, m, &d.path().join("Other"), "小王版").unwrap();
+        let t = texts(&s, m, &Ref::Version(v)).unwrap();
+        assert!(t.values().any(|x| x == "潜水衣"), "读到的是中文不是法语：{t:?}");
+
+        // 单文件：对象式 JSON、JSONC（注释+尾逗号）、名字不像语言代码都照读。
+        let one = d.path().join("cn.json");
+        std::fs::write(&one, "{\n // 注释\n \"a\": \"潜水衣2\", \"c\": \"床2\",\n}").unwrap();
+        assert_eq!(preview(&s, &reg, m, &one).unwrap().matched, 2);
+    }
+
+    #[test]
+    fn stellaris_paradox_folder_skips_other_languages() {
+        let d = tempfile::tempdir().unwrap();
+        let loc = d.path().join("M/localisation");
+        std::fs::create_dir_all(loc.join("english")).unwrap();
+        std::fs::create_dir_all(loc.join("simp_chinese")).unwrap();
+        std::fs::write(
+            loc.join("english/x_l_english.yml"),
+            "\u{feff}l_english:\n a:0 \"Suit\"\n b:0 \"Bed\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            loc.join("simp_chinese/x_l_simp_chinese.yml"),
+            "\u{feff}l_simp_chinese:\n a:0 \"潜水服\"\n",
+        )
+        .unwrap();
+        let reg = Registry::builtin().unwrap();
+        let mut s = Store::open_in_memory().unwrap();
+        let m = crate::import(
+            &mut s,
+            reg.get("stellaris").unwrap(),
+            &d.path().join("M"),
+            None,
+        )
+        .unwrap()
+        .mod_id;
+
+        let other = d.path().join("Other/localisation");
+        for (dir, head, a, b) in [
+            ("english", "l_english", "Suit", "Bed"),
+            ("french", "l_french", "Scaphandre", "Lit"),
+            ("simp_chinese", "l_simp_chinese", "潜水衣", "床"),
+        ] {
+            std::fs::create_dir_all(other.join(dir)).unwrap();
+            std::fs::write(
+                other.join(format!("{dir}/x_{head}.yml")),
+                format!("\u{feff}{head}:\n a:0 \"{a}\"\n b:0 \"{b}\"\n"),
+            )
+            .unwrap();
+        }
+        let p = preview(&s, &reg, m, &d.path().join("Other")).unwrap();
+        assert_eq!((p.recognized, p.matched, p.unknown), (2, 2, 0), "{p:?}");
+        assert_eq!(p.files.len(), 1, "只读简体中文文件");
+        let v = import(&mut s, &reg, m, &d.path().join("Other"), "小王版").unwrap();
+        let t = texts(&s, m, &Ref::Version(v)).unwrap();
+        assert!(t.values().any(|x| x == "潜水衣"), "读到的是中文不是法语：{t:?}");
     }
 }
