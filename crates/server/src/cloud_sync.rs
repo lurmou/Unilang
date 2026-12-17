@@ -325,7 +325,7 @@ mod tests {
             last_sync_at: 42,
             ..Default::default()
         };
-        save_config(dir.path(), &cfg).unwrap();
+        assert!(save_config(dir.path(), &cfg).is_ok()); // ApiError 无 Debug，不能 unwrap
         let loaded = load_config(dir.path());
         assert_eq!(loaded.cookie, "unilang_session=abc");
         assert_eq!(loaded.last_sync_at, 42);
