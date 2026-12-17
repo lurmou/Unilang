@@ -1103,6 +1103,7 @@ mod tests {
         let dest = dir.join("snap.db");
         let s = Store::open_in_memory().unwrap();
         s.upsert_game("g", "G").unwrap();
+        s.upsert_mod("g", "M", "/m").unwrap();
 
         // 健康路径：覆盖已有文件，得到有效快照，临时文件不残留。
         std::fs::write(&dest, "OLD").unwrap();
