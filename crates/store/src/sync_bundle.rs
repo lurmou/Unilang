@@ -73,6 +73,22 @@ pub struct SyncTerm {
     pub note: Option<String>,
     pub approved: bool,
     pub updated_at: i64,
+    /// 词性。外层 `None` 表示旧版同步包没有这个字段（应用时保留本地值），
+    /// `Some(None)` 表示远端明确清空。
+    #[serde(default, deserialize_with = "de_present_option")]
+    pub pos: Option<Option<String>>,
+    /// 是否大小写敏感。`None` 表示旧版同步包没有这个字段（保留本地值）。
+    #[serde(default)]
+    pub case_sensitive: Option<bool>,
+}
+
+/// 区分「字段缺失」与「字段为 null」：缺失走 `default` 得到 `None`，
+/// 出现（哪怕是 null）都包一层 `Some`。
+fn de_present_option<'de, D>(d: D) -> std::result::Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,7 +259,7 @@ impl Store {
         }
 
         let mut term_stmt = self.conn.prepare(
-            "SELECT scope, source_lang, target_lang, source, source_key, target, forbidden, note, approved, updated_at
+            "SELECT scope, source_lang, target_lang, source, source_key, target, forbidden, note, approved, updated_at, pos, case_sensitive
              FROM term WHERE updated_at > ?1 ORDER BY id",
         )?;
         let terms = term_stmt
@@ -270,6 +286,8 @@ impl Store {
                     note: r.get(7)?,
                     approved: r.get::<_, i64>(8)? != 0,
                     updated_at: r.get(9)?,
+                    pos: Some(r.get(10)?),
+                    case_sensitive: Some(r.get::<_, i64>(11)? != 0),
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -450,27 +468,38 @@ impl Store {
                 t.scope.clone()
             };
 
-            let existing_ts: Option<i64> = tx
+            let existing: Option<(i64, Option<String>, i64)> = tx
                 .query_row(
-                    "SELECT updated_at FROM term WHERE scope = ?1 AND source_lang = ?2 AND target_lang = ?3 AND source_key = ?4",
+                    "SELECT updated_at, pos, case_sensitive FROM term WHERE scope = ?1 AND source_lang = ?2 AND target_lang = ?3 AND source_key = ?4",
                     params![scope, t.source_lang, t.target_lang, t.source_key],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            if existing_ts.is_some_and(|ts| ts >= t.updated_at) {
+            if existing.as_ref().is_some_and(|(ts, _, _)| *ts >= t.updated_at) {
                 stats.skipped_older += 1;
                 continue;
             }
+            // 旧版同步包没有 pos / case_sensitive 字段：保留本地已有值，
+            // 不能用默认值把大小写敏感术语悄悄改成不敏感。
+            let pos = match &t.pos {
+                Some(p) => p.clone(),
+                None => existing.as_ref().and_then(|(_, p, _)| p.clone()),
+            };
+            let case_sensitive = t
+                .case_sensitive
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|(_, _, c)| *c != 0));
             tx.execute(
-                "INSERT INTO term (scope, source_lang, target_lang, source, source_key, target, forbidden, note, approved, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "INSERT INTO term (scope, source_lang, target_lang, source, source_key, target, forbidden, note, approved, updated_at, pos, case_sensitive)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(scope, source_lang, target_lang, source_key) DO UPDATE SET
                    source = excluded.source,
                    target = excluded.target,
                    forbidden = excluded.forbidden,
                    note = excluded.note,
                    approved = excluded.approved,
-                   updated_at = excluded.updated_at",
+                   updated_at = excluded.updated_at,
+                   pos = excluded.pos,
+                   case_sensitive = excluded.case_sensitive",
                 params![
                     scope,
                     t.source_lang,
@@ -481,7 +510,9 @@ impl Store {
                     t.forbidden,
                     t.note,
                     i64::from(t.approved),
-                    t.updated_at
+                    t.updated_at,
+                    pos,
+                    i64::from(case_sensitive)
                 ],
             )?;
             stats.terms_applied += 1;
@@ -489,5 +520,99 @@ impl Store {
 
         tx.commit()?;
         Ok(stats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unilang_termbase::Term;
+
+    fn term(source: &str, pos: Option<&str>, case_sensitive: bool) -> Term {
+        let mut t = Term::new(source, "译");
+        t.pos = pos.map(str::to_owned);
+        t.case_sensitive = case_sensitive;
+        t
+    }
+
+    fn only_term(s: &Store) -> Term {
+        let rows = s.terms("global", "en", "zh-Hans").unwrap();
+        assert_eq!(rows.len(), 1);
+        rows.into_iter().next().unwrap().term
+    }
+
+    #[test]
+    fn synced_term_keeps_pos_and_case_sensitive_on_insert() {
+        let a = Store::open_in_memory().unwrap();
+        a.term_put("global", "en", "zh-Hans", &term("Core", Some("n."), true))
+            .unwrap();
+        // 健康对照：默认词性为空、大小写不敏感的术语照常往返。
+        a.term_put("global", "en", "zh-Hans", &term("Plain", None, false))
+            .unwrap();
+
+        let mut b = Store::open_in_memory().unwrap();
+        b.apply_sync_bundle(&a.export_sync_bundle(0).unwrap())
+            .unwrap();
+
+        let rows = b.terms("global", "en", "zh-Hans").unwrap();
+        let core = rows.iter().find(|r| r.term.source == "Core").unwrap();
+        assert_eq!(core.term.pos.as_deref(), Some("n."));
+        assert!(core.term.case_sensitive);
+        let plain = rows.iter().find(|r| r.term.source == "Plain").unwrap();
+        assert_eq!(plain.term.pos, None);
+        assert!(!plain.term.case_sensitive);
+    }
+
+    #[test]
+    fn synced_term_update_propagates_pos_and_case_sensitive() {
+        let a = Store::open_in_memory().unwrap();
+        let mut b = Store::open_in_memory().unwrap();
+        b.term_put("global", "en", "zh-Hans", &term("Core", Some("n."), true))
+            .unwrap();
+        // 远端把词性清空（大小写敏感不变，它参与 source_key 身份），且时间戳更新。
+        a.term_put("global", "en", "zh-Hans", &term("Core", None, true))
+            .unwrap();
+        a.conn
+            .execute("UPDATE term SET updated_at = updated_at + 10", [])
+            .unwrap();
+
+        b.apply_sync_bundle(&a.export_sync_bundle(0).unwrap())
+            .unwrap();
+        let t = only_term(&b);
+        assert_eq!(t.pos, None, "远端清空词性应传播");
+        assert!(t.case_sensitive);
+    }
+
+    #[test]
+    fn old_bundle_without_pos_fields_keeps_local_values() {
+        // 旧版同步包反序列化后 pos / case_sensitive 为 None。
+        let mut b = Store::open_in_memory().unwrap();
+        b.term_put("global", "en", "zh-Hans", &term("Core", Some("n."), true))
+            .unwrap();
+        let bundle = SyncBundle {
+            server_time: 0,
+            mods: Vec::new(),
+            terms: vec![SyncTerm {
+                scope: "global".into(),
+                mod_game: None,
+                mod_name: None,
+                source_lang: "en".into(),
+                target_lang: "zh-Hans".into(),
+                source: "Core".into(),
+                source_key: "Core".into(),
+                target: "新译".into(),
+                forbidden: String::new(),
+                note: None,
+                approved: true,
+                updated_at: i64::MAX / 2,
+                pos: None,
+                case_sensitive: None,
+            }],
+        };
+        b.apply_sync_bundle(&bundle).unwrap();
+        let t = only_term(&b);
+        assert_eq!(t.target, "新译");
+        assert_eq!(t.pos.as_deref(), Some("n."), "旧包不应清掉本地词性");
+        assert!(t.case_sensitive, "旧包不应把敏感术语改成不敏感");
     }
 }
