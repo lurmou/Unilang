@@ -52,11 +52,24 @@ pub struct BulkReport {
     pub batch: Option<i64>,
 }
 
-fn lang_of(store: &Store, unit_id: i64) -> Result<(i64, String)> {
-    let (mod_id, lang, _) = store
-        .unit_view(unit_id)?
-        .with_context(|| format!("没有条目 #{unit_id}"))?;
-    Ok((mod_id, lang))
+/// ids 按集合语义处理：保序去重。重复 id 第二次执行要么状态机拒绝、要么无事可做，
+/// 而失败分支的 `undo_discard` 会删掉第一次成功时记下的撤销快照，整批撤销随之失效；
+/// 标疑问这类可重复动作则会把 done 双计。预览同理不能把同一条计两次。
+fn dedup(ids: &[i64]) -> Vec<i64> {
+    let mut seen = std::collections::HashSet::new();
+    ids.iter().copied().filter(|id| seen.insert(*id)).collect()
+}
+
+/// 撤销批次懒创建：一条都没改（全跳过/空 ids）时不在库里留 0 条的空批次。
+fn ensure_batch(store: &Store, batch: &mut Option<i64>, mod_id: i64, label: &str) -> Result<i64> {
+    match batch {
+        Some(b) => Ok(*b),
+        None => {
+            let b = store.undo_begin(mod_id, label)?;
+            *batch = Some(b);
+            Ok(b)
+        }
+    }
 }
 
 /// 对一批条目执行同一个动作。条目必须都属于 `mod_id`。
@@ -67,14 +80,21 @@ pub fn apply(
     ids: &[i64],
     action: Action,
 ) -> Result<BulkReport> {
-    let batch = store.undo_begin(mod_id, &format!("{}（{} 条）", action.label(), ids.len()))?;
+    let ids = dedup(ids);
+    let label = format!("{}（{} 条）", action.label(), ids.len());
+    let mut batch: Option<i64> = None;
     let mut rep = BulkReport::default();
-    for &id in ids {
-        let (m, lang) = lang_of(store, id)?;
+    for &id in &ids {
+        // 不存在的条目按跳过处理：中断整批会让前面已改的条目拿不到撤销批次。
+        let Some((m, lang, _)) = store.unit_view(id)? else {
+            rep.skipped.push((id, "条目不存在".into()));
+            continue;
+        };
         if m != mod_id {
             rep.skipped.push((id, "不属于这个 mod".into()));
             continue;
         }
+        let batch = ensure_batch(store, &mut batch, mod_id, &label)?;
         store.undo_snapshot(batch, id, &lang)?;
         let r = match action {
             Action::Review => edit::review(store, id, "bulk").map(|_| ()),
@@ -134,7 +154,12 @@ pub fn apply(
             }
         }
     }
-    rep.batch = (rep.done > 0).then_some(batch);
+    if rep.done == 0
+        && let Some(b) = batch
+    {
+        store.undo_delete_if_empty(b)?;
+    }
+    rep.batch = if rep.done > 0 { batch } else { None };
     Ok(rep)
 }
 
@@ -191,7 +216,7 @@ pub fn replace_preview(
     let re = spec.compile()?;
     let mut total = 0;
     let mut out = Vec::new();
-    for &id in ids {
+    for id in dedup(ids) {
         let Some((_, _, v)) = store.unit_view(id)? else {
             continue;
         };
@@ -200,7 +225,8 @@ pub fn replace_preview(
             continue;
         }
         let new = spec.apply_to(&re, &text);
-        if new == text {
+        // 替换后为空的译文存不进去（set_text 拒绝空译文），预览不能把它算作可执行命中。
+        if new == text || new.trim().is_empty() {
             continue;
         }
         total += 1;
@@ -226,13 +252,12 @@ pub fn replace_apply(
     spec: &ReplaceSpec,
 ) -> Result<BulkReport> {
     let re = spec.compile()?;
-    let batch = store.undo_begin(
-        mod_id,
-        &format!("替换「{}」→「{}」", spec.find, spec.replace),
-    )?;
+    let label = format!("替换「{}」→「{}」", spec.find, spec.replace);
+    let mut batch: Option<i64> = None;
     let mut rep = BulkReport::default();
-    for &id in ids {
+    for id in dedup(ids) {
         let Some((m, lang, v)) = store.unit_view(id)? else {
+            rep.skipped.push((id, "条目不存在".into()));
             continue;
         };
         if m != mod_id {
@@ -241,9 +266,14 @@ pub fn replace_apply(
         }
         let Some(text) = v.text else { continue };
         let new = spec.apply_to(&re, &text);
-        if new == text || new.trim().is_empty() {
+        if new == text {
             continue;
         }
+        if new.trim().is_empty() {
+            rep.skipped.push((id, "替换后译文为空，不能保存".into()));
+            continue;
+        }
+        let batch = ensure_batch(store, &mut batch, mod_id, &label)?;
         store.undo_snapshot(batch, id, &lang)?;
         match edit::set_text(store, reg, id, &new, "replace") {
             Ok(_) => rep.done += 1,
@@ -253,7 +283,12 @@ pub fn replace_apply(
             }
         }
     }
-    rep.batch = (rep.done > 0).then_some(batch);
+    if rep.done == 0
+        && let Some(b) = batch
+    {
+        store.undo_delete_if_empty(b)?;
+    }
+    rep.batch = if rep.done > 0 { batch } else { None };
     Ok(rep)
 }
 
@@ -291,7 +326,7 @@ pub fn global_replace_preview(
                 continue;
             }
             let new = spec.apply_to(&re, &text);
-            if new == text {
+            if new == text || new.trim().is_empty() {
                 continue;
             }
             total += 1;
@@ -474,6 +509,69 @@ mod tests {
         assert_eq!(
             s.unit_view(ids[0]).unwrap().unwrap().2.text.as_deref(),
             Some("潛水服 [color:red]測試[/color]")
+        );
+    }
+
+    #[test]
+    fn duplicate_ids_do_not_break_undo_or_double_count() {
+        let (_d, mut s, reg, m, ids) = setup();
+        // 重复校对：第二次会被状态机拒绝，失败分支不能删掉第一次的撤销快照。
+        let r = apply(&mut s, &reg, m, &[ids[0], ids[0]], Action::Review).unwrap();
+        assert_eq!((r.done, r.skipped.len()), (1, 0));
+        assert_eq!(s.undo_apply(r.batch.unwrap(), "t").unwrap(), 1);
+        assert_eq!(
+            s.unit_view(ids[0]).unwrap().unwrap().2.status.state,
+            State::Translated,
+            "撤销要能恢复重复 id 条目"
+        );
+        // 可重复动作（标疑问）也不能把 done 双计。
+        let r = apply(&mut s, &reg, m, &[ids[1], ids[1]], Action::Doubt(true)).unwrap();
+        assert_eq!((r.done, r.skipped.len()), (1, 0));
+    }
+
+    #[test]
+    fn missing_id_is_skipped_without_aborting_batch() {
+        let (_d, mut s, reg, m, ids) = setup();
+        let r = apply(&mut s, &reg, m, &[ids[0], 999_999, ids[1]], Action::Review).unwrap();
+        assert_eq!((r.done, r.skipped.len()), (2, 1));
+        assert_eq!(r.skipped[0].0, 999_999);
+        assert_eq!(s.undo_apply(r.batch.unwrap(), "t").unwrap(), 2);
+        let c = s.counts(m).unwrap();
+        assert_eq!((c.reviewed, c.translated), (0, 2));
+        // 全跳过不留空批次。
+        let r = apply(&mut s, &reg, m, &[999_999], Action::Review).unwrap();
+        assert_eq!((r.done, r.batch), (0, None));
+    }
+
+    #[test]
+    fn replace_preview_and_apply_agree_on_empty_result_and_duplicates() {
+        let (_d, mut s, reg, m, ids) = setup();
+        let wipe = ReplaceSpec {
+            find: "潜水服".into(),
+            replace: String::new(),
+            regex: false,
+            ignore_case: false,
+        };
+        // a 替换后为空：预览不算命中，执行明确报跳过而不是静默无事发生。
+        let (n, hits) = replace_preview(&s, &[ids[0]], &wipe, 10).unwrap();
+        assert_eq!((n, hits.len()), (0, 0));
+        let r = replace_apply(&mut s, &reg, m, &[ids[0], 999_999], &wipe).unwrap();
+        assert_eq!((r.done, r.skipped.len(), r.batch), (0, 2, None));
+        // 重复 id 预览只计一次。
+        let spec = ReplaceSpec {
+            find: "潜水服".into(),
+            replace: "潜水衣".into(),
+            regex: false,
+            ignore_case: false,
+        };
+        let (n, hits) = replace_preview(&s, &[ids[0], ids[0]], &spec, 10).unwrap();
+        assert_eq!((n, hits.len()), (1, 1));
+        let r = replace_apply(&mut s, &reg, m, &[ids[0], ids[0]], &spec).unwrap();
+        assert_eq!((r.done, r.skipped.len()), (1, 0));
+        assert_eq!(s.undo_apply(r.batch.unwrap(), "t").unwrap(), 1);
+        assert_eq!(
+            s.unit_view(ids[0]).unwrap().unwrap().2.text.as_deref(),
+            Some("潜水服")
         );
     }
 }

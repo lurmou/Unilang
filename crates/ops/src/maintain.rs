@@ -63,6 +63,9 @@ pub enum Change {
     RemoteMissing,
     /// mod 目录不见了（退订或移动）。
     LocalMissing,
+    /// 这个 mod 检查失败（配置丢失、原文解析失败等）；其余 mod 照常检查，
+    /// 失败不落库（指纹不推进），下轮重试。括号里是失败原因。
+    Failed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -158,62 +161,75 @@ pub fn check(
     }
 
     for (m, mut src) in mods.into_iter().zip(sources) {
-        let profile = reg.get(&m.game_id)?;
-        let root = PathBuf::from(&m.root);
         let mut changes = Vec::new();
-        let first = store.mod_source(m.id)?.is_none();
-        if first {
-            changes.push(Change::Tracked);
-        }
-        if let Some(id) = src.workshop_id {
-            if let Some(t) = local_times.get(&id) {
-                src.local_time_updated = Some(*t);
-            }
-            if let Some(d) = remote.get(&id) {
-                src.remote_missing = !d.found;
-                if d.found {
-                    src.remote_time_updated = d.time_updated;
-                    if src.title.is_none() {
-                        src.title = d.title.clone();
-                    }
-                }
-                if src.remote_missing {
-                    changes.push(Change::RemoteMissing);
-                } else if src.remote_newer() {
-                    changes.push(Change::RemoteNewer {
-                        local: src.local_time_updated,
-                        remote: src.remote_time_updated.unwrap_or(0),
-                    });
-                }
-            }
-        }
-
         let mut filled = 0;
-        if !root.is_dir() {
-            changes.push(Change::LocalMissing);
-        } else {
-            // 只看库里登记过的原文文件，加上配置新发现的文件。
-            let found = crate::layers::merged_resources(store, profile, m.id, &root)?;
-            let rels: Vec<String> = found.iter().map(|d| d.source_rel.clone()).collect();
-            let fp =
-                fingerprint(&root, &rels).with_context(|| format!("读取 {}", root.display()))?;
-            if src.fingerprint.as_deref() != Some(fp.as_str()) {
-                if src.fingerprint.is_some() || first {
-                    let r = import_found(store, profile, &root, Some(&m.name), &found)?;
-                    let counts = (r.added, r.changed, r.removed);
-                    store.add_mod_version(m.id, &fp, src.local_time_updated, counts)?;
-                    if src.fingerprint.is_some() {
-                        changes.push(Change::Reimported(Box::new(r)));
+        // 单个 mod 的失败（配置丢失、目录不可读、原文解析失败等）只记进它自己的
+        // 报告，不中断其余 mod——与远程查询失败不挡本地检查是同一姿态。失败时
+        // 不落库：指纹与首次登记状态都不推进，修好后下轮照常重试、照常导入。
+        let result = (|store: &mut Store,
+                       src: &mut ModSource,
+                       changes: &mut Vec<Change>,
+                       filled: &mut usize|
+         -> Result<()> {
+            let profile = reg.get(&m.game_id)?;
+            let root = PathBuf::from(&m.root);
+            let first = store.mod_source(m.id)?.is_none();
+            if first {
+                changes.push(Change::Tracked);
+            }
+            if let Some(id) = src.workshop_id {
+                if let Some(t) = local_times.get(&id) {
+                    src.local_time_updated = Some(*t);
+                }
+                if let Some(d) = remote.get(&id) {
+                    src.remote_missing = !d.found;
+                    if d.found {
+                        src.remote_time_updated = d.time_updated;
+                        if src.title.is_none() {
+                            src.title = d.title.clone();
+                        }
+                    }
+                    if src.remote_missing {
+                        changes.push(Change::RemoteMissing);
+                    } else if src.remote_newer() {
+                        changes.push(Change::RemoteNewer {
+                            local: src.local_time_updated,
+                            remote: src.remote_time_updated.unwrap_or(0),
+                        });
                     }
                 }
-                src.fingerprint = Some(fp);
-                if opts.pretranslate {
-                    filled = crate::tm::pretranslate(store, m.id)?.filled;
+            }
+
+            if !root.is_dir() {
+                changes.push(Change::LocalMissing);
+            } else {
+                // 只看库里登记过的原文文件，加上配置新发现的文件。
+                let found = crate::layers::merged_resources(store, profile, m.id, &root)?;
+                let rels: Vec<String> = found.iter().map(|d| d.source_rel.clone()).collect();
+                let fp = fingerprint(&root, &rels)
+                    .with_context(|| format!("读取 {}", root.display()))?;
+                if src.fingerprint.as_deref() != Some(fp.as_str()) {
+                    if src.fingerprint.is_some() || first {
+                        let r = import_found(store, profile, &root, Some(&m.name), &found)?;
+                        let counts = (r.added, r.changed, r.removed);
+                        store.add_mod_version(m.id, &fp, src.local_time_updated, counts)?;
+                        if src.fingerprint.is_some() {
+                            changes.push(Change::Reimported(Box::new(r)));
+                        }
+                    }
+                    src.fingerprint = Some(fp);
+                    if opts.pretranslate {
+                        *filled = crate::tm::pretranslate(store, m.id)?.filled;
+                    }
                 }
             }
+            src.last_checked = Some(now());
+            store.put_mod_source(src)?;
+            Ok(())
+        })(store, &mut src, &mut changes, &mut filled);
+        if let Err(e) = result {
+            changes.push(Change::Failed(format!("{e:#}")));
         }
-        src.last_checked = Some(now());
-        store.put_mod_source(&src)?;
         if !changes.is_empty() || filled > 0 {
             rep.mods.push(ModCheck {
                 mod_id: m.id,
@@ -357,6 +373,86 @@ mod tests {
         assert_eq!(
             crate::status(&s).unwrap()[0].status,
             unilang_core::ModStatus::Removed
+        );
+    }
+
+    #[test]
+    fn one_broken_mod_does_not_block_others_and_retries() {
+        let d = tempfile::tempdir().unwrap();
+        let reg = Registry::builtin().unwrap();
+        let mut s = Store::open_in_memory().unwrap();
+        // 坏 mod 排在前面：游戏配置已丢失（用户删了自定义配置）。
+        let broken_root = d.path().join("Broken");
+        std::fs::create_dir_all(&broken_root).unwrap();
+        s.upsert_game("gone-profile", "Gone").unwrap();
+        let broken = s
+            .upsert_mod("gone-profile", "Broken", &broken_root.to_string_lossy())
+            .unwrap();
+        // 健康 mod：正常导入。
+        let m = d.path().join("steamapps/workshop/content/602960/777");
+        std::fs::create_dir_all(m.join("Texts")).unwrap();
+        std::fs::write(m.join("Texts/English.xml"), EN1).unwrap();
+        let id = crate::import(&mut s, reg.get("barotrauma").unwrap(), &m, None)
+            .unwrap()
+            .mod_id;
+        let opts = Options {
+            steam_root: Some(d.path().join("nosteam")),
+            ..Default::default()
+        };
+        let find = |r: &Report, mid: i64| {
+            r.mods
+                .iter()
+                .find(|c| c.mod_id == mid)
+                .unwrap_or_else(|| panic!("mod {mid} 不在报告里：{:?}", r.mods))
+                .changes
+                .clone()
+        };
+
+        // 坏 mod 报 Failed，健康 mod 照常首次登记；坏 mod 不落库。
+        let r = check(&mut s, &reg, None, &opts).unwrap();
+        assert!(
+            matches!(&find(&r, broken)[..], [Change::Failed(_)]),
+            "{:?}",
+            find(&r, broken)
+        );
+        assert!(matches!(&find(&r, id)[..], [Change::Tracked]));
+        assert!(s.mod_source(broken).unwrap().is_none(), "失败不落库");
+        let fp_before = s.mod_source(id).unwrap().unwrap().fingerprint;
+        assert!(fp_before.is_some());
+
+        // 健康 mod 的新版英文写坏了：报 Failed，指纹不推进。
+        std::fs::write(
+            m.join("Texts/English.xml"),
+            "<infotexts language=\"English\">\n  <a.one>One</a.two>\n</infotexts>\n",
+        )
+        .unwrap();
+        let r = check(&mut s, &reg, None, &opts).unwrap();
+        assert!(
+            find(&r, id)
+                .iter()
+                .any(|c| matches!(c, Change::Failed(_))),
+            "{:?}",
+            find(&r, id)
+        );
+        assert_eq!(
+            s.mod_source(id).unwrap().unwrap().fingerprint,
+            fp_before,
+            "解析失败不推进指纹"
+        );
+
+        // 修好英文：下轮照常增量导入（不被失败吞掉这一版）。
+        std::fs::write(m.join("Texts/English.xml"), EN2).unwrap();
+        let r = check(&mut s, &reg, None, &opts).unwrap();
+        assert!(
+            find(&r, id)
+                .iter()
+                .any(|c| matches!(c, Change::Reimported(_))),
+            "{:?}",
+            find(&r, id)
+        );
+        assert!(
+            matches!(&find(&r, broken)[..], [Change::Failed(_)]),
+            "坏 mod 每轮如实报，不挡别人"
         );
     }
 

@@ -64,6 +64,16 @@ impl Store {
         Ok(())
     }
 
+    /// 删掉一条快照都没有的空批次（整批都跳过时不留 0 条的撤销记录）；有快照时不动。
+    pub fn undo_delete_if_empty(&self, batch: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM undo_batch WHERE id = ?1
+             AND NOT EXISTS (SELECT 1 FROM undo_unit WHERE batch_id = ?1)",
+            params![batch],
+        )?;
+        Ok(())
+    }
+
     pub fn undo_batch(&self, batch: i64) -> Result<Option<UndoBatch>> {
         Ok(self
             .conn

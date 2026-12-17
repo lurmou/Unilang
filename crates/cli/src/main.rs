@@ -1148,6 +1148,7 @@ fn change_line(c: &ops::maintain::Change) -> String {
         ),
         Change::RemoteMissing => "创意工坊上已找不到".into(),
         Change::LocalMissing => "本地目录不见了".into(),
+        Change::Failed(e) => format!("检查失败，下次同步重试：{e}"),
     }
 }
 
