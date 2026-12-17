@@ -12,6 +12,7 @@ mod api_ai;
 mod cloud_sync;
 pub(crate) mod diag;
 pub mod ecosystem;
+mod feedback;
 pub mod jobs;
 mod ui;
 

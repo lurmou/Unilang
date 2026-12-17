@@ -25,6 +25,7 @@ use crate::api_ai::{
     related_for_unit, unit_assist, unit_prompt,
 };
 use crate::cloud_sync::{cloud_pull, cloud_push, sync_login, sync_logout, sync_now, sync_status};
+use crate::feedback::{feedback_status, feedback_submit};
 use crate::jobs::JobKind;
 use crate::{AppState, Settings};
 
@@ -319,6 +320,11 @@ pub(crate) fn router(st: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/sync/login", post(sync_login))
         .route("/api/sync/logout", post(sync_logout))
         .route("/api/sync/now", post(sync_now))
+        .route(
+            "/api/feedback/submit",
+            post(feedback_submit).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route("/api/feedback/status/{id}", get(feedback_status))
         .route("/api/overview", get(overview))
         .route("/api/mods/detect-folder", post(detect_mod_folder))
         .route(
