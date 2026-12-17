@@ -202,7 +202,12 @@ pub struct Job {
     pub scheduled: bool,
 }
 
-/// 任务表：最近 200 条，新的在后。
+/// 任务表保留上限。只淘汰已结束的任务：排队 / 运行中的任务被淘汰会静默丢失
+/// （工作线程按 id 查不到就跳过，界面也再看不到），所以活跃任务不受上限约束，
+/// 表可以暂时超过上限，等它们结束后再收敛。
+const MAX_JOBS: usize = 200;
+
+/// 任务表：最近 200 条已结束任务 + 全部活跃任务，新的在后。
 #[derive(Default)]
 pub struct Jobs {
     next: u64,
@@ -224,10 +229,23 @@ impl Jobs {
             scheduled,
         };
         self.list.push_back(job.clone());
-        while self.list.len() > 200 {
-            self.list.pop_front();
-        }
+        self.trim();
         job
+    }
+
+    /// 超过上限时从最旧的已结束任务开始淘汰；全是活跃任务时不淘汰任何一条。
+    fn trim(&mut self) {
+        while self.list.len() > MAX_JOBS {
+            let Some(pos) = self.list.iter().position(|j| {
+                matches!(
+                    j.state,
+                    JobState::Done | JobState::Failed | JobState::Cancelled
+                )
+            }) else {
+                break;
+            };
+            self.list.remove(pos);
+        }
     }
 
     fn set(&mut self, id: u64, state: JobState, summary: Option<String>) -> Option<Job> {
@@ -236,14 +254,20 @@ impl Jobs {
         if let Some(s) = summary {
             j.summary = s;
         }
-        if matches!(
+        let terminal = matches!(
             state,
             JobState::Done | JobState::Failed | JobState::Cancelled
-        ) {
+        );
+        if terminal {
             j.progress = None;
             j.finished_at = Some(now());
         }
-        Some(j.clone())
+        let out = j.clone();
+        if terminal {
+            // 活跃任务积压超过上限时，结束一条收敛一条，不必等下一次提交。
+            self.trim();
+        }
+        Some(out)
     }
 
     fn set_progress(&mut self, id: u64, done: usize, total: usize, detail: String) -> Option<Job> {
@@ -338,19 +362,29 @@ impl Runner {
                     }
                 };
                 while let Ok(id) = rx.recv() {
+                    // 先登记取消标志、再发布 Running：反过来中间有个窗口，
+                    // cancel() 看到 Running 却找不到标志，取消会被静默丢掉。
+                    let cancel_flag = Arc::new(AtomicBool::new(false));
+                    *worker_cancel.lock().expect("取消锁") =
+                        Some((id, cancel_flag.clone()));
                     let kind = {
                         let mut j = worker_jobs.lock().expect("任务表锁");
                         if j.get(id).is_none_or(|x| x.state == JobState::Cancelled) {
-                            continue;
+                            None
+                        } else {
+                            j.set(id, JobState::Running, None).map(|job| {
+                                emit(&worker_events, &Notice::Job { job: job.clone() });
+                                job.kind
+                            })
                         }
-                        let Some(job) = j.set(id, JobState::Running, None) else {
-                            continue;
-                        };
-                        emit(&worker_events, &Notice::Job { job: job.clone() });
-                        job.kind
                     };
-                    let cancel_flag = Arc::new(AtomicBool::new(false));
-                    *worker_cancel.lock().expect("取消锁") = Some((id, cancel_flag.clone()));
+                    let Some(kind) = kind else {
+                        let mut active = worker_cancel.lock().expect("取消锁");
+                        if active.as_ref().is_some_and(|(a, _)| *a == id) {
+                            *active = None;
+                        }
+                        continue;
+                    };
                     let prog_jobs = worker_jobs.clone();
                     let prog_events = worker_events.clone();
                     let on_progress = unilang_ops::translate::ProgressHook(Arc::new(
@@ -368,7 +402,12 @@ impl Runner {
                         Some(s) => run(s, &reg, &paths, &kind, &cancel_flag, &on_progress),
                         None => Err(anyhow::anyhow!("数据库不可用")),
                     };
-                    *worker_cancel.lock().expect("取消锁") = None;
+                    {
+                        let mut active = worker_cancel.lock().expect("取消锁");
+                        if active.as_ref().is_some_and(|(a, _)| *a == id) {
+                            *active = None;
+                        }
+                    }
                     let was_cancelled = cancel_flag.load(Ordering::Relaxed);
                     let (state, summary, mod_id) = match res {
                         Ok((s, m)) if was_cancelled => (JobState::Cancelled, s, m),
@@ -400,27 +439,33 @@ impl Runner {
 
     /// 取消排队中或正在运行的任务（运行中任务会在当前批次落库后安全停跑）。
     pub fn cancel(&self, id: u64) -> Option<Job> {
-        if let Some((active_id, flag)) = self.active_cancel.lock().expect("取消锁").as_ref()
-            && *active_id == id
-        {
-            flag.store(true, Ordering::Relaxed);
+        // 状态判定与状态变更在同一把任务表锁内完成：先读状态再改，
+        // 工作线程可能在中间把 Queued 推成 Running，取消就会写错对象。
+        // 锁序固定为任务表 → 取消标志；工作线程登记 / 清除标志时不持有任务表锁。
+        let job = {
             let mut j = self.jobs.lock().expect("任务表锁");
-            let job = j.set(
-                id,
-                JobState::Running,
-                Some("正在安全停止（当前批次完成后退出）…".into()),
-            )?;
-            emit(&self.events, &Notice::Job { job: job.clone() });
-            return Some(job);
-        }
-        let mut j = self.jobs.lock().expect("任务表锁");
-        let cur = j.get(id)?;
-        if cur.state == JobState::Queued {
-            let job = j.set(id, JobState::Cancelled, Some("已在排队时取消".into()))?;
-            emit(&self.events, &Notice::Job { job: job.clone() });
-            return Some(job);
-        }
-        None
+            match j.get(id)?.state {
+                JobState::Queued => {
+                    j.set(id, JobState::Cancelled, Some("已在排队时取消".into()))?
+                }
+                JobState::Running => {
+                    // 工作线程先登记标志再发布 Running，所以这里必然找得到；
+                    // 找不到说明任务刚结束、标志已被清除，按已结束处理。
+                    let active = self.active_cancel.lock().expect("取消锁");
+                    let (_, flag) = active.as_ref().filter(|(a, _)| *a == id)?;
+                    flag.store(true, Ordering::Relaxed);
+                    drop(active);
+                    j.set(
+                        id,
+                        JobState::Running,
+                        Some("正在安全停止（当前批次完成后退出）…".into()),
+                    )?
+                }
+                JobState::Done | JobState::Failed | JobState::Cancelled => return None,
+            }
+        };
+        emit(&self.events, &Notice::Job { job: job.clone() });
+        Some(job)
     }
 
     pub fn submit(&self, kind: JobKind, scheduled: bool) -> Job {
@@ -1039,4 +1084,63 @@ pub fn change_text(c: &unilang_ops::maintain::Change) -> String {
 
 fn yes() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_n(jobs: &mut Jobs, n: usize) -> Vec<u64> {
+        (0..n)
+            .map(|_| jobs.push(JobKind::TmRebuild, false).id)
+            .collect()
+    }
+
+    #[test]
+    fn trim_never_evicts_queued_or_running_jobs() {
+        let mut jobs = Jobs::default();
+        let ids = push_n(&mut jobs, MAX_JOBS + 5);
+        // 全部排队时一条都不能丢：丢了工作线程按 id 查不到、静默跳过。
+        assert_eq!(jobs.list.len(), MAX_JOBS + 5);
+        assert!(ids.iter().all(|id| jobs.get(*id).is_some()));
+
+        jobs.set(ids[0], JobState::Running, None).unwrap();
+        let more = push_n(&mut jobs, 5);
+        assert_eq!(jobs.get(ids[0]).unwrap().state, JobState::Running);
+        assert!(more.iter().all(|id| jobs.get(*id).is_some()));
+        assert!(jobs.pending_same(&JobKind::TmRebuild));
+    }
+
+    #[test]
+    fn trim_evicts_oldest_finished_first_and_converges_on_finish() {
+        let mut jobs = Jobs::default();
+        let ids = push_n(&mut jobs, MAX_JOBS + 3);
+        // 结束最旧的三条后表收敛回上限，活跃的一条不少。
+        for id in &ids[..3] {
+            jobs.set(*id, JobState::Done, None).unwrap();
+        }
+        assert_eq!(jobs.list.len(), MAX_JOBS);
+        assert!(ids[3..].iter().all(|id| jobs.get(*id).is_some()));
+
+        // 健康路径：已结束任务照常被新任务挤出，只保留最近 MAX_JOBS 条。
+        let mut jobs = Jobs::default();
+        let ids = push_n(&mut jobs, MAX_JOBS);
+        for id in &ids {
+            jobs.set(*id, JobState::Done, None).unwrap();
+        }
+        let extra = jobs.push(JobKind::TmRebuild, false).id;
+        assert_eq!(jobs.list.len(), MAX_JOBS);
+        assert!(jobs.get(ids[0]).is_none());
+        assert!(jobs.get(ids[1]).is_some());
+        assert!(jobs.get(extra).is_some());
+    }
+
+    #[test]
+    fn cancelled_queued_job_counts_as_finished_for_trim() {
+        let mut jobs = Jobs::default();
+        let ids = push_n(&mut jobs, MAX_JOBS + 1);
+        jobs.set(ids[0], JobState::Cancelled, None).unwrap();
+        assert_eq!(jobs.list.len(), MAX_JOBS);
+        assert!(ids[1..].iter().all(|id| jobs.get(*id).is_some()));
+    }
 }
