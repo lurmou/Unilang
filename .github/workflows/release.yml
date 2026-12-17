@@ -77,7 +77,7 @@ jobs:
           | **`unilang-desktop.exe`** | **独立桌面版**（Standalone Desktop App） | 带独立 Tauri 窗口与系统托盘，适合单独作为桌面软件使用。 |
           | **`*.sha256`** | 完整性校验文件（Checksum） | 供 BEEP 自动校验使用，普通用户无需手动下载。 |
 
-          > 🇨🇳 国内用户如无法打开 GitHub，可前往 Gitee 镜像下载：https://gitee.com/lurmoumu/Unilang/releases
+          > 备用镜像下载 / Mirror Downloads (Gitee): https://gitee.com/lurmoumu/Unilang/releases
 
           ### SHA-256
           EOF
