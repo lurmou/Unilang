@@ -44,32 +44,43 @@ pub fn normalize_base_url(raw: &str) -> String {
 }
 
 /// 判断地址是否为本机或局域网服务（Key 选填）。
+///
+/// 按主机语义判定，不按字符串前缀：`192.168.evil.com` 这类公网域名只是
+/// 长得像私网地址，不能算本地；反过来 `127.0.0.2`（整个 127/8 都是回环）、
+/// IPv6 唯一本地/链路本地、带 userinfo 的私网地址都是本地服务。
 pub fn is_local_base_url(url: &str) -> bool {
     let trimmed = url.trim().to_ascii_lowercase();
     let rest = trimmed
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))
         .unwrap_or(&trimmed);
-    let host_port = rest.split('/').next().unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // userinfo（user:pass@）不是主机的一部分，取最后一个 @ 之后。
+    let host_port = authority.rsplit('@').next().unwrap_or("");
     let host = if let Some(h) = host_port.strip_prefix('[') {
         h.split(']').next().unwrap_or("")
     } else {
         host_port.split(':').next().unwrap_or("")
     };
-    if matches!(host, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0") {
+    let host = host.trim_end_matches('.');
+    if host == "localhost" || host.ends_with(".localhost") {
         return true;
     }
-    if host.starts_with("192.168.") || host.starts_with("10.") {
-        return true;
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.is_unspecified()
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_loopback() || v4.is_private() || v4.is_link_local()
+                })
+        }
+        Err(_) => false,
     }
-    if let Some(rest172) = host.strip_prefix("172.")
-        && let Some(second) = rest172.split('.').next()
-        && let Ok(n) = second.parse::<u8>()
-        && (16..=31).contains(&n)
-    {
-        return true;
-    }
-    false
 }
 
 /// 判断 URL 路径部分是否已包含版本段或 `/openai`。
@@ -1739,6 +1750,50 @@ mod tests {
         assert!(is_local_base_url("http://localhost:1234/v1"));
         assert!(is_local_base_url("http://192.168.1.50:8000/v1"));
         assert!(!is_local_base_url("https://api.siliconflow.cn/v1"));
+    }
+
+    #[test]
+    fn local_detection_uses_host_semantics_not_prefixes() {
+        // 健康形态：私网三段、回环、localhost。
+        for u in [
+            "http://10.0.0.5/v1",
+            "http://172.16.0.5/v1",
+            "http://172.31.255.5/v1",
+            "http://[::1]:11434/v1",
+            "http://0.0.0.0:8000/v1",
+        ] {
+            assert!(is_local_base_url(u), "{u} 应为本地");
+        }
+        // 长得像私网的公网域名与无效 IP 不是本地。
+        for u in [
+            "https://192.168.evil.com/v1",
+            "https://10.evil.com/v1",
+            "https://172.16.evil.com/v1",
+            "https://192.168.1.5.evil.com/v1",
+            "https://localhost.evil.com/v1",
+            "http://192.168.999.1/v1",
+            "http://10.0.0.999/v1",
+            "http://172.32.0.5/v1",
+            "http://8.8.8.8/v1",
+            "http://[2606:4700:4700::1111]/v1",
+        ] {
+            assert!(!is_local_base_url(u), "{u} 不应为本地");
+        }
+        // 旧前缀判定漏掉的本地形态：127/8 其余回环、IPv6 私网/链路本地、
+        // IPv4 映射、userinfo、localhost 尾点与子域、私网 IP 尾点。
+        for u in [
+            "http://127.0.0.2:11434/v1",
+            "http://169.254.1.5:8000/v1",
+            "http://[fd00::1]:8000/v1",
+            "http://[fe80::1]:8000/v1",
+            "http://[::ffff:192.168.1.5]:8000/v1",
+            "http://user:pass@192.168.1.5:8000/v1",
+            "http://localhost.:1234/v1",
+            "http://foo.localhost:1234/v1",
+            "http://192.168.1.5.:8000/v1",
+        ] {
+            assert!(is_local_base_url(u), "{u} 应为本地");
+        }
     }
 
     #[test]
