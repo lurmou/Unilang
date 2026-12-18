@@ -513,10 +513,12 @@ pub fn write_kenshi_patch_mod(
 
     let tmp = path.with_extension("mod.tmp");
     fs::write(&tmp, &out).map_err(io(&tmp))?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    // std rename 在 Windows 上同样替换已有文件；先删旧补丁再 rename 会在
+    // 两步之间崩溃/失败时把已有补丁弄丢，只剩 marker。
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(io(path)(e));
     }
-    fs::rename(&tmp, path).map_err(io(path))?;
 
     // Write Unilang pack marker so Unilang recognizes this folder as managed.
     if let Some(parent) = path.parent() {
@@ -799,6 +801,37 @@ mod tests {
         assert_eq!(reparsed[0].item_type, 2);
         assert_eq!(reparsed[0].text, "沙漠武士刀");
         assert_eq!(reparsed[1].text, "一把锋利的沙漠之刃。");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_overwrite_replaces_and_failure_keeps_old_patch() {
+        let dir = temp_dir("overwrite");
+        let patch = dir.join(PATCH_FILENAME);
+        let rec = |name: &str| {
+            vec![KenshiOverrideRecord {
+                item_type: 2,
+                id_number: 77,
+                string_id: "100-Sample.mod".into(),
+                item_name: name.into(),
+                renamed: true,
+                string_props: Vec::new(),
+            }]
+        };
+        write_kenshi_patch_mod(&patch, &["Sample.mod".into()], &rec("旧刀")).unwrap();
+        // 健康路径：覆盖已有补丁。
+        write_kenshi_patch_mod(&patch, &["Sample.mod".into()], &rec("新刀")).unwrap();
+        let entries = parse_kenshi_mod_strings(&patch, PATCH_FILENAME).unwrap();
+        assert_eq!(entries[0].text, "新刀");
+        assert!(!dir.join("Unilang_ZH_Patch.mod.tmp").exists(), "临时文件不残留");
+
+        // 失败路径：临时路径被目录占用，旧补丁必须原样保留。
+        let before = fs::read(&patch).unwrap();
+        fs::create_dir(dir.join("Unilang_ZH_Patch.mod.tmp")).unwrap();
+        let bad = write_kenshi_patch_mod(&patch, &["Sample.mod".into()], &rec("坏刀"));
+        assert!(bad.is_err());
+        assert_eq!(fs::read(&patch).unwrap(), before);
 
         let _ = fs::remove_dir_all(&dir);
     }
