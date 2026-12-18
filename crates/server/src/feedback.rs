@@ -46,71 +46,75 @@ fn resolve_endpoint() -> String {
     raw.trim_end_matches('/').to_owned()
 }
 
-fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
-}
-
-fn redact_token_prefix(input: &str, prefix: &str, min_tail: usize) -> String {
+/// 脱敏用户目录名：按宿主路径语义匹配，不枚举字面形态。
+///
+/// Windows 路径大小写不敏感、两种分隔符等价，盘符任意，用户名可含空格
+/// （取到下一个分隔符为止）；UNC `\\server\Users\<name>` 同理。POSIX
+/// 路径大小写敏感，只认 `/home/` 与 `/Users/` 的确切形态，避免误伤
+/// URL 里的 `/users/` 段。
+fn redact_user_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(prefix) {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + prefix.len()..];
-        let tail_len = after
-            .char_indices()
-            .take_while(|&(_, c)| is_token_char(c))
-            .last()
-            .map(|(idx, c)| idx + c.len_utf8())
-            .unwrap_or(0);
-        if tail_len >= min_tail {
-            out.push_str("[REDACTED_TOKEN]");
-            rest = &after[tail_len..];
+    let mut i = 0;
+    while i < input.len() {
+        let rest = &input[i..];
+        // Windows 盘符路径：C:\Users\<name> / c:/users/<name> 等任意组合。
+        let drive_users = bytes.len() - i >= 9
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && matches!(bytes[i + 2], b'\\' | b'/')
+            && rest
+                .get(3..8)
+                .is_some_and(|u| u.eq_ignore_ascii_case("users"))
+            && matches!(bytes[i + 8], b'\\' | b'/');
+        // UNC 路径：\\server\Users\<name>。
+        let unc_users_len = if let Some(after) = rest.strip_prefix("\\\\") {
+            after.find('\\').and_then(|sep| {
+                let tail = &after[sep + 1..];
+                (tail.len() > 6
+                    && tail
+                        .get(..5)
+                        .is_some_and(|u| u.eq_ignore_ascii_case("users"))
+                    && matches!(tail.as_bytes()[5], b'\\' | b'/'))
+                .then_some(2 + sep + 1 + 6)
+            })
         } else {
-            out.push_str(prefix);
-            rest = after;
+            None
+        };
+        let (prefix_len, marker) = if drive_users {
+            (9, "%USER%")
+        } else if let Some(len) = unc_users_len {
+            (len, "%USER%")
+        } else if rest.starts_with("/home/") {
+            (6, "$USER")
+        } else if rest.starts_with("/Users/") {
+            (7, "$USER")
+        } else {
+            (0, "")
+        };
+        if prefix_len > 0 {
+            let name = &rest[prefix_len..];
+            let name_len = name
+                .find(['\\', '/', '"', '\'', ')', ']', '\n'])
+                .unwrap_or(name.len());
+            if name_len > 0 {
+                out.push_str(&rest[..prefix_len]);
+                out.push_str(marker);
+                i += prefix_len + name_len;
+                continue;
+            }
         }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    out.push_str(rest);
     out
 }
 
-fn redact_home_segment(input: &str, marker: &str, replacement: &str, sep: char) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(marker) {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + marker.len()..];
-        if let Some(end) =
-            after.find(|c: char| c == sep || c.is_whitespace() || matches!(c, '"' | '\'' | ')'))
-            && end > 0
-        {
-            out.push_str(replacement);
-            rest = &after[end..];
-            continue;
-        }
-        out.push_str(marker);
-        rest = after;
-    }
-    out.push_str(rest);
-    out
-}
-
-/// 脱敏本地用户名路径与常见 API/GitHub 令牌，避免反馈日志泄露隐私。
+/// 脱敏本地用户名路径与常见凭据形态，避免反馈日志泄露隐私。
+/// 凭据部分与日志/诊断包共用 `diag::redact`，避免两处清单不一致漏检。
 pub(crate) fn scrub_sensitive_text(input: &str) -> String {
-    let mut s = redact_home_segment(input, r":\Users\", r":\Users\%USER%", '\\');
-    s = redact_home_segment(&s, ":/Users/", ":/Users/%USER%", '/');
-    s = redact_home_segment(&s, "/home/", "/home/$USER", '/');
-    s = redact_home_segment(&s, "/Users/", "/Users/$USER", '/');
-    for (prefix, min_tail) in [
-        ("github_pat_", 16),
-        ("ghp_", 16),
-        ("gho_", 16),
-        ("AIza", 16),
-        ("sk-", 16),
-    ] {
-        s = redact_token_prefix(&s, prefix, min_tail);
-    }
-    s
+    crate::diag::redact(&redact_user_paths(input))
 }
 
 fn build_client(no_proxy: bool) -> Result<reqwest::Client, ApiError> {
@@ -296,6 +300,31 @@ mod tests {
         assert!(clean.contains(r"C:\Users\%USER%\AppData"));
         assert!(clean.contains("/home/$USER/mods"));
         assert!(clean.contains("[REDACTED_TOKEN]"));
+    }
+
+    #[test]
+    fn scrub_covers_path_and_credential_forms() {
+        let secret = "SECRETVALUE123456";
+        for raw in [
+            r"err c:\users\bobsmith\AppData\Local".to_string(),
+            r"err C:/Users/bobsmith/AppData".to_string(),
+            r"err C:\Users\Bob Smith\AppData\Local".to_string(),
+            r"err \\fileserver\Users\bobsmith\mods".to_string(),
+            format!("api_key={secret}"),
+            format!("Authorization: Basic {secret}"),
+            format!("DeepL-Auth-Key {secret}:fx"),
+        ] {
+            let clean = scrub_sensitive_text(&raw);
+            assert!(!clean.contains("bobsmith"), "raw={raw} clean={clean}");
+            assert!(!clean.contains("Smith"), "raw={raw} clean={clean}");
+            assert!(!clean.contains(secret), "raw={raw} clean={clean}");
+        }
+    }
+
+    #[test]
+    fn scrub_keeps_healthy_text() {
+        let raw = r"mod at D:\SteamLibrary\steamapps\workshop\content\233860\123 failed, token expired";
+        assert_eq!(scrub_sensitive_text(raw), raw);
     }
 
     #[test]

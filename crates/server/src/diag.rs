@@ -27,31 +27,208 @@ pub fn init_logs(data_dir: &Path) {
     }
 }
 
-/// 脱敏常见密钥/令牌模式（sk-xxx、Bearer xxx、api_key=...），避免写进日志或诊断包。
+fn word_end(s: &str) -> usize {
+    s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .unwrap_or(s.len())
+}
+
+/// 凭据值（键值对形态）的结束位置：空白与常见分隔符之前。
+fn value_end(s: &str) -> usize {
+    s.find(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '}' | ']' | ')' | '&' | '"' | '\'' | '{' | '[')
+    })
+    .unwrap_or(s.len())
+}
+
+/// 裸令牌（scheme 后、已知前缀后）的结束位置。
+fn token_end(s: &str) -> usize {
+    s.find(|c: char| {
+        !(c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~' | '+' | '/' | '=' | ':'))
+    })
+    .unwrap_or(s.len())
+}
+
+fn skip_spaces(s: &str) -> usize {
+    s.find(|c: char| c != ' ' && c != '\t').unwrap_or(s.len())
+}
+
+fn is_sensitive_key(normalized: &str, in_query: bool) -> bool {
+    matches!(
+        normalized,
+        "apikey"
+            | "accesstoken"
+            | "refreshtoken"
+            | "authtoken"
+            | "clientsecret"
+            | "secretkey"
+            | "secretid"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "token"
+            | "signature"
+            | "credential"
+            | "sessionid"
+    ) || normalized.ends_with("apikey")
+        || normalized.ends_with("secret")
+        || normalized.ends_with("password")
+        || normalized.ends_with("token")
+        || (in_query && normalized == "key")
+}
+
+/// 脱敏常见密钥/令牌模式，避免写进日志、诊断包或反馈。
+///
+/// 按凭据的表示形态枚举，而不是只认某一种写法：`Authorization`/`Cookie`
+/// 整值（scheme 名大小写不敏感，RFC 9110 §11.1）、裸 scheme（Bearer/Basic/
+/// DeepL-Auth-Key 等）、敏感键名键值对（`api_key=`、`"secret_key": "..."`、
+/// 查询参数 `?key=`、TC3 的 `Signature=`）、已知令牌前缀（`sk-`、`AIza`、
+/// GitHub token）与 URL userinfo 密码（RFC 9110 §4.2.4 已弃用该形态，
+/// 但用户仍可能把带密码的 base_url 写进配置）。只提及这些词的健康文本
+/// （如 `token expired`、`key count=3`）不改动。
 pub fn redact(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        if let Some(rest) = s[i..].strip_prefix("Bearer ") {
-            out.push_str("Bearer ***");
-            let skip = rest
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}'))
-                .unwrap_or(rest.len());
-            i += "Bearer ".len() + skip;
-            continue;
-        }
-        if let Some(rest) = s[i..].strip_prefix("sk-") {
-            let token_len = rest
-                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-                .unwrap_or(rest.len());
-            if token_len >= 12 {
-                out.push_str("sk-***");
-                i += 3 + token_len;
+    while i < s.len() {
+        let rest = &s[i..];
+        // URL userinfo：scheme://user:password@host，只脱密码段。
+        if let Some(authority) = rest.strip_prefix("://") {
+            let auth_end = authority
+                .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')'))
+                .unwrap_or(authority.len());
+            let authority = &authority[..auth_end];
+            if let Some(at) = authority.rfind('@')
+                && let Some(colon) = authority[..at].find(':')
+                && colon + 1 < at
+            {
+                out.push_str("://");
+                out.push_str(&authority[..=colon]);
+                out.push_str("***@");
+                i += 3 + at + 1;
                 continue;
             }
+            out.push_str("://");
+            i += 3;
+            continue;
         }
-        let ch = s[i..].chars().next().unwrap();
+        let at_boundary = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'-'));
+        if at_boundary && rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+            let wlen = word_end(rest);
+            let word = &rest[..wlen];
+            let lower = word.to_ascii_lowercase();
+            let after_word = &rest[wlen..];
+
+            // 整值头：Authorization / Proxy-Authorization / Cookie / Set-Cookie。
+            // 保留 scheme 名便于诊断，其余整行（或引号内整值）脱敏，
+            // 覆盖 Basic、Digest 参数、TC3 Credential/Signature 等形态。
+            if matches!(
+                lower.as_str(),
+                "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+            ) {
+                let sp = skip_spaces(after_word);
+                if after_word[sp..].starts_with(':') {
+                    let vstart = wlen + sp + 1 + skip_spaces(&after_word[sp + 1..]);
+                    let value = &rest[vstart..];
+                    if let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\''))
+                    {
+                        out.push_str(&rest[..=vstart]);
+                        out.push_str("***");
+                        let close = value[1..].find(quote).map(|p| p + 1).unwrap_or(value.len());
+                        i += vstart + close;
+                    } else {
+                        out.push_str(&rest[..vstart]);
+                        let scheme_len = word_end(value);
+                        let scheme = &value[..scheme_len];
+                        if lower.ends_with("authorization")
+                            && !scheme.is_empty()
+                            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                            && value[scheme_len..].starts_with([' ', '\t'])
+                        {
+                            out.push_str(scheme);
+                            out.push_str(" ***");
+                        } else {
+                            out.push_str("***");
+                        }
+                        let line_end = value
+                            .find(['\n', '}'])
+                            .unwrap_or(value.len());
+                        i += vstart + line_end;
+                    }
+                    continue;
+                }
+            }
+
+            // 裸 scheme：Bearer/Basic/Digest/DeepL-Auth-Key 等 + 令牌。
+            if matches!(
+                lower.as_str(),
+                "bearer" | "basic" | "digest" | "negotiate" | "deepl-auth-key"
+            ) && after_word.starts_with([' ', '\t'])
+            {
+                let vstart = wlen + skip_spaces(after_word);
+                let tend = token_end(&rest[vstart..]);
+                if tend > 0 {
+                    out.push_str(word);
+                    out.push_str(" ***");
+                    i += vstart + tend;
+                    continue;
+                }
+            }
+
+            // 已知令牌前缀（裸出现时）。
+            let prefix_hit = [
+                ("sk-", 12, "sk-***"),
+                ("AIza", 16, "[REDACTED_TOKEN]"),
+                ("github_pat_", 16, "[REDACTED_TOKEN]"),
+                ("ghp_", 16, "[REDACTED_TOKEN]"),
+                ("gho_", 16, "[REDACTED_TOKEN]"),
+            ]
+            .into_iter()
+            .find(|(prefix, min_tail, _)| {
+                rest.starts_with(prefix) && token_end(&rest[prefix.len()..]) >= *min_tail
+            });
+            if let Some((prefix, _, marker)) = prefix_hit {
+                out.push_str(marker);
+                i += prefix.len() + token_end(&rest[prefix.len()..]);
+                continue;
+            }
+
+            // 敏感键名键值对：api_key=、"secret_key": "..."、x-api-key:、?key= 等。
+            let normalized: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            let in_query = i > 0 && matches!(bytes[i - 1], b'?' | b'&');
+            if is_sensitive_key(&normalized, in_query) {
+                let mut j = wlen;
+                if rest[j..].starts_with(['"', '\'']) {
+                    j += 1;
+                }
+                j += skip_spaces(&rest[j..]);
+                if rest[j..].starts_with(['=', ':']) {
+                    j += 1;
+                    j += skip_spaces(&rest[j..]);
+                    let quote = rest[j..]
+                        .chars()
+                        .next()
+                        .filter(|c| matches!(c, '"' | '\''));
+                    let vstart = j + usize::from(quote.is_some());
+                    let vend = match quote {
+                        Some(q) => rest[vstart..]
+                            .find(q)
+                            .map(|p| vstart + p)
+                            .unwrap_or(rest.len()),
+                        None => vstart + value_end(&rest[vstart..]),
+                    };
+                    let value = &rest[vstart..vend];
+                    if !value.is_empty() && value != "***" && !value.starts_with("[REDACTED") {
+                        out.push_str(&rest[..vstart]);
+                        out.push_str("***");
+                        i += vend;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = rest.chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -277,7 +454,7 @@ pub fn build_diagnostics(
                 "kind": e.kind,
                 "enabled": e.enabled,
                 "model": e.model,
-                "base_url": e.base_url,
+                "base_url": e.base_url.as_deref().map(redact),
                 "has_key": e.key.as_ref().is_some_and(|k| k.is_set()),
             })
         })
@@ -312,6 +489,58 @@ mod tests {
         assert!(!clean.contains("abcdef123456"));
         assert!(!clean.contains("1234567890abcdef"));
         assert!(clean.contains("Bearer ***"));
-        assert!(clean.contains("sk-***"));
+        // Authorization 整值脱敏会吃掉同行后续内容；sk- 前缀单独验证。
+        assert!(redact(&["key=sk-", "proj-", "1234567890abcdef"].concat()).contains("sk-***"));
+    }
+
+    #[test]
+    fn redact_covers_credential_forms() {
+        // 本应用实际出现的凭据形态：自定义 api-key 头、DeepL、腾讯 TC3、
+        // Google 查询参数与 AIza、JSON secret、Cookie、小写 scheme。
+        let secret = "SECRETVALUE123456";
+        for raw in [
+            format!("api_key={secret}"),
+            format!("api-key: {secret}"),
+            format!("x-api-key: {secret}"),
+            format!("Authorization: Basic {secret}"),
+            format!("authorization: bearer {secret}"),
+            format!("Authorization: DeepL-Auth-Key {secret}:fx"),
+            format!("DeepL-Auth-Key {secret}:fx"),
+            format!(
+                "Authorization: TC3-HMAC-SHA256 Credential=AKIDEXAMPLE/20261219, Signature={secret}"
+            ),
+            format!("Signature={secret}"),
+            format!("{{\"secret_key\": \"{secret}\"}}"),
+            format!("access_token={secret}"),
+            format!("clientSecret: {secret}"),
+            format!("https://example.com/v2?key={secret}&q=hi"),
+            format!("key AIza{secret}"),
+            format!("token ghp_{secret}"),
+            format!("Cookie: session={secret}"),
+            format!("https://user:{secret}@example.com/v1"),
+        ] {
+            let clean = redact(&raw);
+            assert!(!clean.contains(secret), "raw={raw} clean={clean}");
+            assert!(!clean.contains("AKIDEXAMPLE"), "raw={raw} clean={clean}");
+        }
+        // 健康参数保留：查询串里非敏感参数不被吃掉。
+        let clean = redact(&format!("https://example.com/v2?key={secret}&q=hi"));
+        assert!(clean.contains("&q=hi"), "clean={clean}");
+        let clean = redact(&format!("https://user:{secret}@example.com/v1"));
+        assert!(clean.contains("https://user:***@example.com/v1"), "clean={clean}");
+    }
+
+    #[test]
+    fn redact_keeps_healthy_text() {
+        for raw in [
+            "token expired, author: bob, key count=3",
+            "Authorization header missing",
+            "monkey=banana",
+            "secret = { env = \"UNILANG_DEEPL_KEY\" }",
+            "https://api.deepseek.com/v1",
+            "mod count=42, signature check passed",
+        ] {
+            assert_eq!(redact(raw), raw);
+        }
     }
 }
