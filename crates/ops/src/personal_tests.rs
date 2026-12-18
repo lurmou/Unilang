@@ -246,3 +246,123 @@ fn nothing_to_pack_removes_existing_pack() {
     );
     assert!(!g.pack_dir().exists());
 }
+
+#[test]
+fn existing_target_follows_game_override_rules() {
+    let d = tempfile::tempdir().unwrap();
+    // A 在前、B 在后（加载顺序）。每个 key 一种形态，互不干扰。
+    w(
+        d.path(),
+        "A/zh.xml",
+        "<infotexts language=\"Simplified Chinese\">\
+         <k1>甲普通</k1>\
+         <Override><k2>甲覆盖</k2><k3>甲覆盖</k3><k6/></Override>\
+         <k4>甲普通</k4><k5>甲普通</k5><k7/><k8>甲普通</k8>\
+         <Override><k8>甲覆盖</k8></Override><k9/>\
+         </infotexts>",
+    );
+    w(
+        d.path(),
+        "B/zh.xml",
+        "<infotexts language=\"Simplified Chinese\">\
+         <Override><k1>乙覆盖</k1><k5/></Override>\
+         <k2>乙普通</k2>\
+         <Override><k3>乙覆盖</k3><k6>乙覆盖</k6></Override>\
+         <k4>乙普通</k4><k7>乙普通</k7>\
+         </infotexts>",
+    );
+    let mk = |name: &str, order: usize| EnabledMod {
+        name: name.into(),
+        root: d.path().join(name),
+        workshop_id: None,
+        order,
+        core: false,
+        texts: vec![unilang_games::TextFile {
+            rel: "zh.xml".into(),
+            lang: "zh-Hans".into(),
+        }],
+    };
+    let got = existing_target(&[mk("A", 0), mk("B", 1)], "zh-Hans");
+    let pick = |k: &str| {
+        got.get(k)
+            .map(|e| (e.text.as_str(), e.provider.as_str(), e.is_override))
+    };
+    // 普通在前、Override 在后：游戏显示 Override，不能先到先得。
+    assert_eq!(pick("k1"), Some(("乙覆盖", "B", true)));
+    // Override 在前、普通在后：仍是 Override（健康路径）。
+    assert_eq!(pick("k2"), Some(("甲覆盖", "A", true)));
+    // 两个 Override：第一个定义 Override 的包胜出。
+    assert_eq!(pick("k3"), Some(("甲覆盖", "A", true)));
+    // 两个普通：游戏随机取，这里取第一个（确定性代表）。
+    assert_eq!(pick("k4"), Some(("甲普通", "A", false)));
+    // 空 Override 胜过非空普通：游戏显示空白，算已覆盖。
+    assert_eq!(pick("k5"), Some(("", "B", true)));
+    // 空 Override 在前：后面的非空 Override 也顶不掉。
+    assert_eq!(pick("k6"), Some(("", "A", true)));
+    // 空普通不算覆盖，后面的非空普通可用。
+    assert_eq!(pick("k7"), Some(("乙普通", "B", false)));
+    // 同一文件内普通在前、Override 在后：Override 胜。
+    assert_eq!(pick("k8"), Some(("甲覆盖", "A", true)));
+    // 只有空普通：不算覆盖。
+    assert_eq!(pick("k9"), None);
+}
+
+#[test]
+fn late_override_pack_wins_over_vanilla_plain() {
+    let d = tempfile::tempdir().unwrap();
+    let g = game(d.path());
+    // B-CN 改成：b.one 普通中文 + Override 覆盖本体的 wrench + 空 Override 覆盖 a.power。
+    w(
+        d.path(),
+        "LocalMods/B-CN/SimplifiedChinese.xml",
+        "<infotexts language=\"Simplified Chinese\">\n  <b.one>一</b.one>\n  <Override>\n    <entityname.wrench>汉化扳手</entityname.wrench>\n    <a.power/>\n  </Override>\n</infotexts>\n",
+    );
+    let p = Registry::builtin()
+        .unwrap()
+        .get("barotrauma")
+        .unwrap()
+        .clone();
+    let mut s = Store::open_in_memory().unwrap();
+    // 试跑：A 的 wrench 与 a.power 都算已覆盖（提供者是 B-CN，不是本体），只剩 a.hello。
+    let r = sync(
+        &mut s,
+        &p,
+        &g,
+        &[],
+        &[],
+        &Options {
+            dry_run: true,
+            ..opts(d.path())
+        },
+    )
+    .unwrap();
+    let a = r.mods.iter().find(|m| m.name == "Mod A").unwrap();
+    assert_eq!((a.covered, a.missing), (2, 1));
+    assert_eq!(a.provider.as_deref(), Some("Mod B 汉化"));
+
+    // 同步：导入库里的是游戏实际显示的「汉化扳手」，不是本体的「扳手」；
+    // 空 Override 的 a.power 不导入空译文、也不进汉化包。
+    let r = sync(&mut s, &p, &g, &[], &[], &opts(d.path())).unwrap();
+    let a = r.mods.iter().find(|m| m.name == "Mod A").unwrap();
+    assert_eq!((a.covered, a.packed), (2, 0));
+    let a_id = a.mod_id.unwrap();
+    let mut texts = std::collections::HashMap::new();
+    for res in s.resources(a_id).unwrap() {
+        for u in s.units_with_translation(res.id, &res.target_lang).unwrap() {
+            texts.insert(u.key, u.tr.and_then(|t| t.text));
+        }
+    }
+    assert_eq!(
+        texts.get("entityname.wrench").cloned().flatten().as_deref(),
+        Some("汉化扳手")
+    );
+    assert_eq!(
+        texts.get("a.power").cloned().flatten(),
+        None,
+        "空 Override 不导入空译文"
+    );
+    assert!(
+        !g.pack_dir().join("Texts/001_Mod_A/Texts_English.xml").exists(),
+        "A 没有可打包条目时不生成 A 的文本文件"
+    );
+}

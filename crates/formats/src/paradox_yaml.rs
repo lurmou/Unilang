@@ -152,6 +152,7 @@ fn parse_doc(text: &str) -> Result<Doc, FormatError> {
                 key: key_owned,
                 value,
                 line: line_of(text, line_start),
+                is_override: false,
             });
         } else {
             parsed.duplicates.push(key_owned);

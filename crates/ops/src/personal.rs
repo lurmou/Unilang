@@ -74,7 +74,8 @@ pub struct Report {
     pub removed_pack: bool,
 }
 
-type Parsed = std::sync::Arc<Vec<(String, String)>>;
+/// （key，值，是否 `<Override>` 覆盖条目）
+type Parsed = std::sync::Arc<Vec<(String, String, bool)>>;
 
 /// 解析结果按（路径、修改时间、大小）缓存：打包预览会反复读游戏本体的大文件。
 fn parse_keyed(path: &Path) -> Option<Parsed> {
@@ -91,7 +92,12 @@ fn parse_keyed(path: &Path) -> Option<Parsed> {
     }
     let text = std::fs::read_to_string(path).ok()?;
     let p = unilang_formats::parse(FormatKind::XmlKeyed, &text).ok()?;
-    let v: Parsed = std::sync::Arc::new(p.entries.into_iter().map(|e| (e.key, e.value)).collect());
+    let v: Parsed = std::sync::Arc::new(
+        p.entries
+            .into_iter()
+            .map(|e| (e.key, e.value, e.is_override))
+            .collect(),
+    );
     let mut c = cache.lock().ok()?;
     if c.len() > 256 {
         c.clear();
@@ -100,16 +106,51 @@ fn parse_keyed(path: &Path) -> Option<Parsed> {
     Some(v)
 }
 
-/// 所有启用的包（含本体）里已有的目标语言 key → (译文, 提供者)。先出现的优先。
-fn existing_target(mods: &[EnabledMod], lang: &str) -> HashMap<String, (String, String)> {
-    let mut out = HashMap::new();
+/// 已有目标语言文本：游戏实际会显示的那一条。
+pub(crate) struct Existing {
+    pub text: String,
+    pub provider: String,
+    pub is_override: bool,
+}
+
+/// 所有启用的包（含本体）里已有的目标语言 key → 游戏实际显示的译文与提供者。
+///
+/// 按 Barotrauma 本体的取舍（TextPack/TagLString）：候选按包的加载顺序排列，
+/// 只要有 `<Override>` 条目，就只从第一个定义了 Override 的包里取（普通条目
+/// 全部落选，哪怕排在前面）；没有 Override 时游戏在普通条目间随机取，这里
+/// 取第一个。空的 Override 同样胜出（游戏显示空白），所以它也算已覆盖、
+/// 且不能被后面的普通/覆盖条目顶掉；空的普通条目不算覆盖（维持原行为：
+/// 仍可翻译打包，游戏随机取舍的边界见 PR 说明）。
+fn existing_target(mods: &[EnabledMod], lang: &str) -> HashMap<String, Existing> {
+    let mut out: HashMap<String, Existing> = HashMap::new();
     for m in mods {
         for t in m.texts.iter().filter(|t| t.lang == lang) {
             if let Some(entries) = parse_keyed(&rel_path(&m.root, &t.rel)) {
-                for (k, v) in entries.iter() {
-                    if !v.trim().is_empty() {
-                        out.entry(k.clone())
-                            .or_insert_with(|| (v.clone(), m.name.clone()));
+                for (k, v, is_override) in entries.iter() {
+                    if *is_override {
+                        match out.get(k) {
+                            // 第一个 Override 包胜出，后面的不再顶掉。
+                            Some(e) if e.is_override => {}
+                            _ => {
+                                out.insert(
+                                    k.clone(),
+                                    Existing {
+                                        text: v.clone(),
+                                        provider: m.name.clone(),
+                                        is_override: true,
+                                    },
+                                );
+                            }
+                        }
+                    } else if !v.trim().is_empty() && !out.contains_key(k) {
+                        out.insert(
+                            k.clone(),
+                            Existing {
+                                text: v.clone(),
+                                provider: m.name.clone(),
+                                is_override: false,
+                            },
+                        );
                     }
                 }
             }
@@ -165,7 +206,11 @@ pub fn sync(
             let keys: Vec<(String, String)> = files
                 .iter()
                 .filter_map(|f| parse_keyed(&rel_path(&m.root, f)))
-                .flat_map(|v| v.iter().cloned().collect::<Vec<_>>())
+                .flat_map(|v| {
+                    v.iter()
+                        .map(|(k, s, _)| (k.clone(), s.clone()))
+                        .collect::<Vec<_>>()
+                })
                 .filter(|(k, _)| seen.insert(k.clone()))
                 .collect();
             let covered = keys
@@ -175,8 +220,8 @@ pub fn sync(
             // 中文主要由谁提供（条数最多的那个包）。
             let mut by: HashMap<&str, usize> = HashMap::new();
             for (k, _) in &keys {
-                if let Some((_, p)) = existing.get(k) {
-                    *by.entry(p.as_str()).or_default() += 1;
+                if let Some(e) = existing.get(k) {
+                    *by.entry(e.provider.as_str()).or_default() += 1;
                 }
             }
             let provider = by
@@ -269,9 +314,15 @@ pub fn sync(
         store.with_tx(|s| -> Result<()> {
             for r in &resources {
                 for u in s.units_with_translation(r.id, &r.target_lang)? {
-                    let Some((text, from)) = existing.get(&u.key) else {
+                    let Some(e) = existing.get(&u.key) else {
                         continue;
                     };
+                    // 空 Override 在游戏里显示空白：算已覆盖（不打包），
+                    // 但空译文不能导入库里冒充已有译文。
+                    if e.text.trim().is_empty() {
+                        continue;
+                    }
+                    let (text, from) = (&e.text, &e.provider);
                     let status =
                         u.tr.as_ref()
                             .map_or(unilang_core::Status::NEW, |t| t.status);

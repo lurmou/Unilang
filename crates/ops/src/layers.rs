@@ -149,11 +149,13 @@ impl Linter {
             key: u.key.clone(),
             value: u.source.clone(),
             line: 0,
+            is_override: false,
         }];
         let tgt = [Entry {
             key: u.key.clone(),
             value: text.clone(),
             line: 0,
+            is_override: false,
         }];
         unilang_qa::check(
             &src,

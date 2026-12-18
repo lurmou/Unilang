@@ -58,6 +58,9 @@ pub struct Entry {
     pub value: String,
     /// 1 起始的行号，用于报错与 QA 定位。
     pub line: usize,
+    /// Barotrauma `<Override>` 容器内的条目：游戏里覆盖普通条目（见 ops 个人模式）。
+    /// 其他格式恒为 false。
+    pub is_override: bool,
 }
 
 /// 解析时跳过、不作为条目的节点（例如含子元素的 XML 节点）。

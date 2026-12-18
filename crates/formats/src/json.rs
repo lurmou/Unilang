@@ -138,7 +138,12 @@ impl<'a> P<'a> {
                 if !self.seen.insert(key.clone()) {
                     self.parsed.duplicates.push(key.clone());
                 }
-                self.parsed.entries.push(Entry { key, value, line });
+                self.parsed.entries.push(Entry {
+                    key,
+                    value,
+                    line,
+                    is_override: false,
+                });
                 self.spans.push(range);
                 Ok(())
             }
