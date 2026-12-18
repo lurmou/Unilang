@@ -46,8 +46,18 @@ fn parse_doc(text: &str) -> Result<Doc, FormatError> {
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() > 2 {
-            let sec = trimmed[1..trimmed.len() - 1].trim().to_owned();
+        // 分节头：`[Name]` 后只能跟空白或 `;`/`#` 注释，节名不能为空。
+        // 只看首尾字符会把 `[Items] ; 注释` 漏认（后续键归错节）、
+        // 把 `[foo]=[bar]` 这样的键值行误认成分节、把 `[ ]` 认成空名节（键变 `.x`）。
+        let section = trimmed.strip_prefix('[').and_then(|rest| {
+            let (name, tail) = rest.split_once(']')?;
+            let name = name.trim();
+            let tail = tail.trim();
+            (!name.is_empty()
+                && (tail.is_empty() || tail.starts_with(';') || tail.starts_with('#')))
+            .then(|| name.to_owned())
+        });
+        if let Some(sec) = section {
             if first_section_start.is_none() {
                 first_section_start = Some(line_start);
             }
@@ -372,6 +382,44 @@ mod tests {
             reparsed_keys(&out.text),
             ["title", "Items.sword", "Items.bow", "Quests.intro"]
         );
+    }
+
+    #[test]
+    fn section_header_allows_trailing_comment() {
+        // 修复前：`[Items] ; 注释` 不被认成分节头，sword 变全局键；
+        // 前面已有分节时更糟，后续键会归进上一个分节。
+        for src in [
+            "[Items] ; weapons\nsword=Iron Sword\n",
+            "[Items] # weapons\nsword=Iron Sword\n",
+            "[Items] \t ; weapons\nsword=Iron Sword\n",
+        ] {
+            assert_eq!(reparsed_keys(src), ["Items.sword"], "{src:?}");
+        }
+        let src = "[A]\nx=1\n[B] ; c\ny=2\n";
+        assert_eq!(reparsed_keys(src), ["A.x", "B.y"]);
+        // 写回新增键应落进带注释的分节，而不是新建一个 [Items]。
+        let out = write(
+            "[Items] ; weapons\nsword=Iron Sword\n",
+            &[("Items.bow".into(), "长弓".into())],
+        )
+        .unwrap();
+        assert_eq!(reparsed_keys(&out.text), ["Items.sword", "Items.bow"]);
+        assert_eq!(out.text.matches("[Items]").count(), 1);
+    }
+
+    #[test]
+    fn bracket_key_value_and_empty_section_are_not_sections() {
+        // 修复前：`[foo]=[bar]` 首尾是 [] 被误认成分节、整行被吞；
+        // `[ ]` 被认成空名节，后续键编码成 `.x`。
+        let p = parse("[foo]=[bar]\n").unwrap();
+        assert_eq!(p.entries.len(), 1);
+        assert_eq!(p.entries[0].key, "[foo]");
+        assert_eq!(p.entries[0].value, "[bar]");
+        assert_eq!(reparsed_keys("[ ]\nx=1\n"), ["x"]);
+        assert_eq!(reparsed_keys("[]\nx=1\n"), ["x"]);
+        // 健康形态不变：点号节名、节名内空白照常。
+        assert_eq!(reparsed_keys("[A.B]\ny=2\n"), ["A.B.y"]);
+        assert_eq!(reparsed_keys("[ My Section ]\ny=2\n"), ["My Section.y"]);
     }
 
     #[test]
