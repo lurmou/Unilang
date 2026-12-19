@@ -520,8 +520,8 @@ mod tests {
             format!("https://user:{secret}@example.com/v1"),
         ] {
             let clean = redact(&raw);
-            assert!(!clean.contains(secret), "raw={raw} clean={clean}");
-            assert!(!clean.contains("AKIDEXAMPLE"), "raw={raw} clean={clean}");
+            assert!(!clean.contains(secret));
+            assert!(!clean.contains("AKIDEXAMPLE"));
         }
         // 健康参数保留：查询串里非敏感参数不被吃掉。
         let clean = redact(&format!("https://example.com/v2?key={secret}&q=hi"));

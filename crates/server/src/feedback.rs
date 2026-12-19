@@ -315,9 +315,9 @@ mod tests {
             format!("DeepL-Auth-Key {secret}:fx"),
         ] {
             let clean = scrub_sensitive_text(&raw);
-            assert!(!clean.contains("bobsmith"), "raw={raw} clean={clean}");
-            assert!(!clean.contains("Smith"), "raw={raw} clean={clean}");
-            assert!(!clean.contains(secret), "raw={raw} clean={clean}");
+            assert!(!clean.contains("bobsmith"));
+            assert!(!clean.contains("Smith"));
+            assert!(!clean.contains(secret));
         }
     }
 
