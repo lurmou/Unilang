@@ -49,6 +49,10 @@ pub(crate) fn split_key(key: &str) -> Vec<String> {
         .collect()
 }
 
+/// 容器嵌套上限，与 serde_json 的递归上限一致：语言文件来自 mod 目录，
+/// 深嵌套输入必须报语法错误，不能靠调用栈深度硬扛到进程 abort。
+const MAX_DEPTH: usize = 128;
+
 struct P<'a> {
     src: &'a str,
     b: &'a [u8],
@@ -58,6 +62,7 @@ struct P<'a> {
     objects: Vec<JObj>,
     nodes: Vec<(Vec<String>, NodeKind)>,
     seen: HashSet<String>,
+    depth: usize,
 }
 
 impl<'a> P<'a> {
@@ -128,9 +133,19 @@ impl<'a> P<'a> {
             _ => NodeKind::Leaf,
         };
         self.nodes.push((path.clone(), kind));
+        if kind != NodeKind::Leaf {
+            if self.depth >= MAX_DEPTH {
+                return Err(self.err(format!("嵌套超过 {MAX_DEPTH} 层")));
+            }
+            self.depth += 1;
+            let r = match self.peek() {
+                Some(b'{') => self.object(path),
+                _ => self.array(path),
+            };
+            self.depth -= 1;
+            return r;
+        }
         match self.peek() {
-            Some(b'{') => self.object(path),
-            Some(b'[') => self.array(path),
             Some(b'"') => {
                 let line = line_of(self.src, self.i);
                 let (range, value) = self.string()?;
@@ -234,6 +249,7 @@ pub(crate) fn parse(text: &str) -> Result<JsonDoc, FormatError> {
         objects: Vec::new(),
         nodes: Vec::new(),
         seen: HashSet::new(),
+        depth: 0,
     };
     p.ws()?;
     let mut path = Vec::new();
@@ -305,6 +321,11 @@ fn insert_one(text: &str, path: &[String], value: &str) -> Result<String, Format
         key: key.clone(),
         msg,
     };
+    // 插入路径本身决定新文件深度：超过解析上限会生成自己读不回的文件，
+    // render_member 的递归也须有界。
+    if path.len() > MAX_DEPTH {
+        return Err(conflict(format!("路径嵌套超过 {MAX_DEPTH} 层")));
+    }
     // 目标路径已被任意节点占用（对象/数组/数字/布尔/null/字符串）：
     // 再插入会生成重复 key，解析结果不可预测（RFC 8259 §4），必须拒绝。
     // 字符串叶子本应走更新路径，走到这里同样是冲突。
@@ -590,5 +611,44 @@ mod tests {
         let p = vec!["a/b".to_owned(), "c~d".to_owned()];
         assert_eq!(join_key(&p), "a~1b/c~0d");
         assert_eq!(split_key(&join_key(&p)), p);
+    }
+
+    #[test]
+    fn nesting_depth_is_bounded() {
+        // 健康形态：上限内的数组/对象/混合嵌套照常解析。
+        for n in [1usize, 2, MAX_DEPTH] {
+            let arr = format!("{}1{}", "[".repeat(n), "]".repeat(n));
+            assert!(parse(&arr).is_ok(), "array depth {n}");
+            let obj = format!("{}\"x\"{}", "{\"a\":".repeat(n), "}".repeat(n));
+            assert!(parse(&obj).is_ok(), "object depth {n}");
+        }
+        let mixed = format!("{}1{}", "[{\"a\":".repeat(64), "}]".repeat(64));
+        assert!(parse(&mixed).is_ok());
+        // 坏形态：超过上限报语法错误，而不是递归到栈溢出 abort。
+        for src in [
+            format!("{}1{}", "[".repeat(MAX_DEPTH + 1), "]".repeat(MAX_DEPTH + 1)),
+            format!(
+                "{}\"x\"{}",
+                "{\"a\":".repeat(MAX_DEPTH + 1),
+                "}".repeat(MAX_DEPTH + 1)
+            ),
+            format!("{}1{}", "[{\"a\":".repeat(65), "}]".repeat(65)),
+            "[".repeat(100_000),
+        ] {
+            assert!(
+                matches!(parse(&src), Err(FormatError::Syntax { .. })),
+                "depth {} 应被拒绝",
+                src.len()
+            );
+        }
+        // 插入路径同样有界，且上限内的插入结果能被自己重解析。
+        let ok_key = vec!["k"; MAX_DEPTH].join("/");
+        let out = write("{}", &[(ok_key, "v".into())]).unwrap();
+        assert!(parse(&out.text).is_ok());
+        let deep_key = vec!["k"; MAX_DEPTH + 1].join("/");
+        assert!(matches!(
+            write("{}", &[(deep_key, "v".into())]),
+            Err(FormatError::PathConflict { .. })
+        ));
     }
 }
