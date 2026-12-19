@@ -120,30 +120,67 @@ pub fn guard(g: &dyn Game) -> Result<()> {
 }
 
 /// 备份一个文件到 `backup_dir`，文件名带时间戳；只保留最近 `keep` 份。
+///
+/// 同一毫秒内备份同名文件（或目标名已被占用）时追加序号并以独占方式创建，
+/// 绝不覆盖已有备份——时间戳只有毫秒精度，不能当唯一标识。
 pub fn backup(file: &Path, backup_dir: &Path, keep: usize) -> Result<PathBuf> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    backup_at(file, backup_dir, keep, ts)
+}
+
+fn backup_at(file: &Path, backup_dir: &Path, keep: usize, ts: u128) -> Result<PathBuf> {
     std::fs::create_dir_all(backup_dir).map_err(io(backup_dir))?;
     let name = file
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let dest = backup_dir.join(format!("{name}.{ts}.bak"));
-    std::fs::copy(file, &dest).map_err(io(file))?;
-    let mut olds: Vec<PathBuf> = std::fs::read_dir(backup_dir)
+    let mut seq = 0u32;
+    let (dest, mut out) = loop {
+        let dest = if seq == 0 {
+            backup_dir.join(format!("{name}.{ts}.bak"))
+        } else {
+            backup_dir.join(format!("{name}.{ts}.{seq}.bak"))
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+        {
+            Ok(f) => break (dest, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => seq += 1,
+            Err(e) => return Err(io(&dest)(e)),
+        }
+    };
+    let copied = std::fs::File::open(file)
+        .and_then(|mut src| std::io::copy(&mut src, &mut out));
+    if let Err(e) = copied {
+        drop(out);
+        let _ = std::fs::remove_file(&dest);
+        return Err(io(file)(e));
+    }
+    drop(out);
+    // 轮换只认本文件自己的备份：`{name}.{毫秒}.bak` 或带序号的同形态。
+    // 只按前缀匹配会把 `cfg.xml.bak` 这类同前缀文件的备份也算进来删掉。
+    let mut olds: Vec<((u128, u32), PathBuf)> = std::fs::read_dir(backup_dir)
         .map_err(io(backup_dir))?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.file_name()
-                .map(|n| n.to_string_lossy())
-                .is_some_and(|n| n.starts_with(&format!("{name}.")) && n.ends_with(".bak"))
+        .filter_map(|p| {
+            let n = p.file_name()?.to_string_lossy().into_owned();
+            let prefix = format!("{name}.");
+            let rest = n.strip_prefix(&prefix)?.strip_suffix(".bak")?;
+            let (ts, seq) = match rest.split_once('.') {
+                Some((t, s)) => (t.parse().ok()?, s.parse().ok()?),
+                None => (rest.parse().ok()?, 0),
+            };
+            Some(((ts, seq), p))
         })
         .collect();
     olds.sort();
     while olds.len() > keep {
-        let p = olds.remove(0);
+        let (_, p) = olds.remove(0);
         let _ = std::fs::remove_file(p);
     }
     Ok(dest)
@@ -293,6 +330,46 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(3));
         }
         assert_eq!(std::fs::read_dir(&b).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn backup_same_millisecond_never_overwrites() {
+        let d = tempfile::tempdir().unwrap();
+        let b = d.path().join("bk");
+        // 不同目录、同名文件、同一毫秒：两份备份都必须留住。
+        let mut dests = Vec::new();
+        for (sub, content) in [("a", "first"), ("b", "second")] {
+            let dir = d.path().join(sub);
+            std::fs::create_dir_all(&dir).unwrap();
+            let f = dir.join("cfg.xml");
+            std::fs::write(&f, content).unwrap();
+            dests.push(backup_at(&f, &b, 10, 1_700_000_000_000).unwrap());
+        }
+        assert_ne!(dests[0], dests[1]);
+        assert_eq!(std::fs::read_to_string(&dests[0]).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(&dests[1]).unwrap(), "second");
+    }
+
+    #[test]
+    fn backup_rotation_only_prunes_own_backups() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("cfg.xml");
+        std::fs::write(&f, "new").unwrap();
+        let b = d.path().join("bk");
+        std::fs::create_dir_all(&b).unwrap();
+        // 本文件旧备份（应被轮换删）与同前缀文件 cfg.xml.bak 的备份（不应动）。
+        std::fs::write(b.join("cfg.xml.100.bak"), "old").unwrap();
+        std::fs::write(b.join("cfg.xml.bak.200.bak"), "other").unwrap();
+        backup_at(&f, &b, 1, 300).unwrap();
+        assert!(!b.join("cfg.xml.100.bak").exists());
+        assert_eq!(
+            std::fs::read_to_string(b.join("cfg.xml.bak.200.bak")).unwrap(),
+            "other"
+        );
+        assert_eq!(
+            std::fs::read_to_string(b.join("cfg.xml.300.bak")).unwrap(),
+            "new"
+        );
     }
 
     #[test]
