@@ -6,7 +6,7 @@ pub mod io;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,9 +142,10 @@ impl Matcher {
             }
         }
         let ac = (!pats.is_empty()).then(|| {
+            // Standard 语义才能枚举重叠匹配：最长匹配被整词/大小写过滤掉时，
+            // 还要能回退到它内部或同起点的较短合法术语（见 find）。
             AhoCorasickBuilder::new()
                 .ascii_case_insensitive(true)
-                .match_kind(MatchKind::LeftmostLongest)
                 .build(&pats)
                 .expect("术语模式构建失败")
         });
@@ -183,8 +184,12 @@ impl Matcher {
         let Some(ac) = &self.ac else {
             return Vec::new();
         };
-        let mut out = Vec::new();
-        for m in ac.find_iter(text) {
+        // 先收集全部重叠匹配并逐个过滤，再按最左-最长贪心选不重叠子集。
+        // 若先用 leftmost-longest 取不重叠匹配再过滤，被过滤掉的最长匹配
+        // 已经消费了它覆盖的文本，内部/同起点的较短合法术语会被静默吞掉
+        // （如大小写敏感的 "Storage Bus" 未命中时，"Bus" 也查不到）。
+        let mut cand: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for m in ac.find_overlapping_iter(text) {
             let (s, e) = (m.start(), m.end());
             let before_ok = text[..s].chars().next_back().is_none_or(|c| !is_word(c));
             let after_ok = text[e..].chars().next().is_none_or(|c| !is_word(c));
@@ -196,10 +201,19 @@ impl Matcher {
             if t.case_sensitive && !text[s..e].starts_with(t.source.trim()) {
                 continue;
             }
-            out.push(Hit {
-                term: ti,
-                range: s..e,
-            });
+            cand.push((s, e, ti, m.pattern().as_usize()));
+        }
+        cand.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.3.cmp(&b.3)));
+        let mut out = Vec::new();
+        let mut covered_until = 0;
+        for (s, e, ti, _) in cand {
+            if s >= covered_until {
+                covered_until = e;
+                out.push(Hit {
+                    term: ti,
+                    range: s..e,
+                });
+            }
         }
         out
     }
@@ -472,5 +486,39 @@ mod tests {
             v.iter()
                 .any(|x| matches!(x, Violation::Forbidden { used, .. } if used == "猫咪"))
         );
+    }
+
+    #[test]
+    fn filtered_longest_match_falls_back_to_shorter_term() {
+        let names = |mt: &Matcher, text: &str| -> Vec<String> {
+            mt.find(text)
+                .into_iter()
+                .map(|h| mt.terms()[h.term].source.clone())
+                .collect()
+        };
+        // 最长匹配因后接词字符被过滤，同起点较短术语仍应命中。
+        let mt = m(vec![Term::new("Drive X", "驱动 X"), Term::new("Drive", "驱动器")]);
+        assert_eq!(names(&mt, "Drive Xy"), vec!["Drive"]);
+        // 最长匹配因前接词字符被过滤，内部较短术语仍应命中。
+        let mt = m(vec![Term::new("X Drive", "X 驱动"), Term::new("Drive", "驱动器")]);
+        assert_eq!(names(&mt, "aX Drive"), vec!["Drive"]);
+        // 大小写敏感的最长匹配未命中时，内部不敏感术语仍应命中；
+        // 大小写正确时仍取最长（健康对照）。
+        let mut cs = Term::new("Storage Bus", "存储总线");
+        cs.case_sensitive = true;
+        let mt = m(vec![cs, Term::new("Bus", "总线")]);
+        assert_eq!(names(&mt, "storage bus"), vec!["Bus"]);
+        assert_eq!(names(&mt, "Storage Bus"), vec!["Storage Bus"]);
+        // 同起点较短术语回退。
+        let mut cs = Term::new("Storage Bus", "存储总线");
+        cs.case_sensitive = true;
+        let mt = m(vec![cs, Term::new("Storage", "存储")]);
+        assert_eq!(names(&mt, "storage bus"), vec!["Storage"]);
+        // 健康对照：两个重叠匹配都合法时仍最左-最长，内部术语不重复报。
+        let mt = m(vec![
+            Term::new("Storage Bus", "存储总线"),
+            Term::new("Bus Route", "总线线路"),
+        ]);
+        assert_eq!(names(&mt, "Storage Bus Route"), vec!["Storage Bus"]);
     }
 }
