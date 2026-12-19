@@ -619,7 +619,7 @@ mod tests {
         for n in [1usize, 2, MAX_DEPTH] {
             let arr = format!("{}1{}", "[".repeat(n), "]".repeat(n));
             assert!(parse(&arr).is_ok(), "array depth {n}");
-            let obj = format!("{}\"x"{}", "{\"a\":".repeat(n), "}".repeat(n));
+            let obj = format!("{}\"x\"{}", "{\"a\":".repeat(n), "}".repeat(n));
             assert!(parse(&obj).is_ok(), "object depth {n}");
         }
         let mixed = format!("{}1{}", "[{\"a\":".repeat(64), "}]".repeat(64));
@@ -628,7 +628,7 @@ mod tests {
         for src in [
             format!("{}1{}", "[".repeat(MAX_DEPTH + 1), "]".repeat(MAX_DEPTH + 1)),
             format!(
-                "{}\"x"{}",
+                "{}\"x\"{}",
                 "{\"a\":".repeat(MAX_DEPTH + 1),
                 "}".repeat(MAX_DEPTH + 1)
             ),
