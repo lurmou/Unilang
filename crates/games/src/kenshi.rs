@@ -558,6 +558,18 @@ pub fn build_override_records(
     grouped.into_values().collect()
 }
 
+/// Identity of a field for load-order override resolution. The translatable
+/// prop whitelist (`is_translatable_prop_key`) matches keys case-insensitively,
+/// so override identity must too — otherwise a later mod writing `Description`
+/// would not supersede an earlier mod's `description`. The entry itself keeps
+/// its original key spelling for patch writing.
+fn field_identity(field: &KenshiField) -> KenshiField {
+    match field {
+        KenshiField::Name => KenshiField::Name,
+        KenshiField::Prop(key) => KenshiField::Prop(key.to_ascii_lowercase()),
+    }
+}
+
 /// Analyze an ordered list of Kenshi mods to find untranslated strings.
 ///
 /// Later mods in the list override earlier ones for the same `(item_type,
@@ -566,8 +578,11 @@ pub fn build_override_records(
 pub fn analyze_load_order(mods: &[KenshiModInput], exclude_ids: &[String]) -> KenshiOrderAnalysis {
     let mut parsed_by_mod: Vec<(usize, Vec<KenshiStringEntry>)> = Vec::new();
     let mut summaries: Vec<KenshiModSummary> = Vec::with_capacity(mods.len());
-    // Effective winner (mod_index, text) for each `(item_type, string_id, field)`.
-    let mut winners: HashMap<(i32, String, KenshiField), (usize, String)> = HashMap::new();
+    // Effective winner (mod_index, entry_index, text) for each
+    // `(item_type, string_id, field)`. The entry index matters: the same
+    // field can occur more than once inside one mod file (a later record
+    // overriding an earlier one), and only the winning occurrence is live.
+    let mut winners: HashMap<(i32, String, KenshiField), (usize, usize, String)> = HashMap::new();
 
     for (idx, m) in mods.iter().enumerate() {
         let lower_id = m.id.to_ascii_lowercase();
@@ -616,10 +631,10 @@ pub fn analyze_load_order(mods: &[KenshiModInput], exclude_ids: &[String]) -> Ke
 
         match parse_kenshi_mod_strings(&m.path, &m.id) {
             Ok(entries) => {
-                for e in &entries {
+                for (entry_idx, e) in entries.iter().enumerate() {
                     winners.insert(
-                        (e.item_type, e.string_id.clone(), e.field.clone()),
-                        (idx, e.text.clone()),
+                        (e.item_type, e.string_id.clone(), field_identity(&e.field)),
+                        (idx, entry_idx, e.text.clone()),
                     );
                 }
                 summaries.push(KenshiModSummary {
@@ -658,14 +673,13 @@ pub fn analyze_load_order(mods: &[KenshiModInput], exclude_ids: &[String]) -> Ke
         let mut mod_missing = 0usize;
         let mut mod_chars = 0usize;
 
-        for e in entries {
-            let key = (e.item_type, e.string_id.clone(), e.field.clone());
-            let Some((winner_idx, winner_text)) = winners.get(&key) else {
+        for (entry_idx, e) in entries.into_iter().enumerate() {
+            let key = (e.item_type, e.string_id.clone(), field_identity(&e.field));
+            let Some((winner_idx, winner_entry_idx, winner_text)) = winners.get(&key) else {
                 continue;
             };
-            if contains_cjk(winner_text) {
-                translated += 1;
-            } else if *winner_idx == idx {
+            let is_winner = *winner_idx == idx && *winner_entry_idx == entry_idx;
+            if is_winner && !contains_cjk(winner_text) {
                 let chars = e.text.chars().count();
                 mod_missing += 1;
                 mod_chars += chars;
@@ -673,7 +687,9 @@ pub fn analyze_load_order(mods: &[KenshiModInput], exclude_ids: &[String]) -> Ke
                 missing_chars += chars;
                 missing.push(e);
             } else {
-                // Overridden by a later non-CJK mod; counted on the winner instead.
+                // Superseded by the winning occurrence (a later mod, or a
+                // later record in the same mod), or the winner already
+                // carries CJK text; counted on the winner instead.
                 translated += 1;
             }
         }
@@ -832,6 +848,125 @@ mod tests {
         assert_eq!(analysis.total_missing_units, 0);
         assert_eq!(analysis.mods[0].translated_units, 2);
         assert_eq!(analysis.mods[0].missing_units, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Write a v16 mod with one WEAPON record per `(name, desc_key, desc)`
+    /// tuple, all sharing string_id `100-Sample.mod`.
+    fn write_mod_records(path: &Path, records: &[(&str, &str, &str)]) {
+        let mut out = Vec::new();
+        write_i32(&mut out, 16);
+        write_i32(&mut out, 2);
+        write_string(&mut out, "Author");
+        write_string(&mut out, "Sample mod");
+        write_string(&mut out, "gamedata.base");
+        write_string(&mut out, "");
+        write_i32(&mut out, 10);
+        write_i32(&mut out, records.len() as i32);
+        for (name, desc_key, desc) in records {
+            write_i32(&mut out, 0);
+            write_i32(&mut out, 2); // WEAPON
+            write_i32(&mut out, 77);
+            write_string(&mut out, name);
+            write_string(&mut out, "100-Sample.mod");
+            write_i32(&mut out, 0);
+            // 0 bools/floats/ints/vec3s/quats
+            for _ in 0..5 {
+                write_i32(&mut out, 0);
+            }
+            write_i32(&mut out, 1); // 1 string prop
+            write_string(&mut out, desc_key);
+            write_string(&mut out, desc);
+            // 0 files/sections/instances
+            for _ in 0..3 {
+                write_i32(&mut out, 0);
+            }
+        }
+        fs::write(path, out).unwrap();
+    }
+
+    fn mod_input(id: &str, path: PathBuf) -> KenshiModInput {
+        KenshiModInput {
+            id: id.into(),
+            name: id.into(),
+            path,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn duplicate_field_in_one_mod_only_winning_occurrence_is_missing() {
+        let dir = temp_dir("dup-in-mod");
+        let src = dir.join("Sample.mod");
+        // Same item twice in one file: the later record is the live one.
+        write_mod_records(
+            &src,
+            &[
+                ("Katana", "description", "Old text."),
+                ("Katana", "description", "New text."),
+            ],
+        );
+
+        let analysis = analyze_load_order(&[mod_input("Sample.mod", src)], &[]);
+        assert_eq!(analysis.total_missing_units, 2);
+        let texts: Vec<&str> = analysis.missing.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, ["Katana", "New text."]);
+        assert_eq!(analysis.mods[0].missing_units, 2);
+        assert_eq!(analysis.mods[0].translated_units, 2); // superseded occurrences
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_field_in_one_mod_cjk_winner_covers_earlier_english() {
+        let dir = temp_dir("dup-cjk");
+        let src = dir.join("Sample.mod");
+        write_mod_records(
+            &src,
+            &[
+                ("武士刀", "description", "A sharp blade."),
+                ("武士刀", "description", "一把锋利的刀。"),
+            ],
+        );
+
+        let analysis = analyze_load_order(&[mod_input("Sample.mod", src)], &[]);
+        assert_eq!(analysis.total_missing_units, 0);
+        assert_eq!(analysis.mods[0].translated_units, 4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prop_key_case_variant_still_overrides() {
+        let dir = temp_dir("case-variant");
+        let base = dir.join("Base.mod");
+        let cn = dir.join("Base_CN.mod");
+        write_mod_records(&base, &[("Katana", "description", "A sharp blade.")]);
+        // Whitelist matches prop keys case-insensitively; override identity
+        // must too, or this Chinese text would not cover the base entry.
+        write_mod_records(&cn, &[("武士刀", "Description", "一把锋利的刀。")]);
+
+        let analysis = analyze_load_order(
+            &[
+                mod_input("Base.mod", base),
+                mod_input("Base_CN.mod", cn),
+            ],
+            &[],
+        );
+        assert_eq!(analysis.total_missing_units, 0);
+        assert_eq!(analysis.mods[0].missing_units, 0);
+
+        // Healthy counterpart: a lone case-variant key is still extracted
+        // and reported missing with its original spelling preserved.
+        let solo = dir.join("Solo.mod");
+        write_mod_records(&solo, &[("Katana", "Description", "A sharp blade.")]);
+        let analysis = analyze_load_order(&[mod_input("Solo.mod", solo)], &[]);
+        assert_eq!(analysis.total_missing_units, 2);
+        assert_eq!(
+            analysis.missing[1].field,
+            KenshiField::Prop("Description".into())
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
