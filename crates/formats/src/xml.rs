@@ -13,6 +13,8 @@ pub(crate) struct XmlDoc {
     spans: Vec<XSpan>,
     /// 根结束标签 `</root>` 中 `<` 的位置。
     root_end: Option<usize>,
+    /// 根元素本身是自闭合标签时的名字与整段区间（插入时展开成开/闭标签）。
+    root_empty: Option<(String, Range<usize>)>,
 }
 
 struct XSpan {
@@ -52,6 +54,7 @@ pub(crate) fn parse(text: &str) -> Result<XmlDoc, FormatError> {
     let mut parsed = Parsed::default();
     let mut spans = Vec::new();
     let mut root_end = None;
+    let mut root_empty = None;
     // 元素栈：true 表示透明容器（或根）。
     let mut stack: Vec<bool> = Vec::new();
     let mut open: Option<Open> = None;
@@ -135,7 +138,13 @@ pub(crate) fn parse(text: &str) -> Result<XmlDoc, FormatError> {
                 }
             }
             Event::Empty(e) => {
-                if let Some(o) = open.as_mut() {
+                if stack.is_empty() && root_end.is_none() && root_empty.is_none() {
+                    // 根元素是自闭合标签：记下位置，插入新条目时展开它。
+                    root_empty = Some((
+                        e.name().into_inner().to_owned(),
+                        before + off..after + off,
+                    ));
+                } else if let Some(o) = open.as_mut() {
                     o.nested = true;
                 } else if entry_level(&stack) && !is_container(e.name().into_inner()) {
                     let key = e.name().into_inner().to_owned();
@@ -173,6 +182,7 @@ pub(crate) fn parse(text: &str) -> Result<XmlDoc, FormatError> {
         parsed,
         spans,
         root_end,
+        root_empty,
     })
 }
 
@@ -267,30 +277,48 @@ pub fn set_root_attrs(text: &str, attrs: &[(&str, &str)]) -> Result<String, Form
 }
 
 /// 在标签文本里找 `name="..."`（或单引号）的区间。不引入正则依赖。
+/// 只认引号之外的属性名：别的属性值里出现的 ` language='en'` 不是属性，
+/// 误改会把值改坏、真正的属性反而没设上。
 fn regex_lite(name: &str) -> impl Fn(&str) -> Option<(usize, usize)> + '_ {
     move |tag: &str| {
         let bytes = tag.as_bytes();
         let mut i = 0;
-        while let Some(p) = tag[i..].find(name) {
-            let a = i + p;
-            let before_ok = a > 0 && bytes[a - 1].is_ascii_whitespace();
-            let mut j = a + name.len();
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
             }
-            if before_ok && j < bytes.len() && bytes[j] == b'=' {
-                j += 1;
+            if b == b'"' || b == b'\'' {
+                quote = Some(b);
+                i += 1;
+                continue;
+            }
+            if bytes[i..].starts_with(name.as_bytes()) {
+                let a = i;
+                let before_ok = a > 0 && bytes[a - 1].is_ascii_whitespace();
+                let mut j = a + name.len();
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
-                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                    let q = bytes[j];
-                    if let Some(e) = tag[j + 1..].bytes().position(|c| c == q) {
-                        return Some((a, j + 1 + e + 1));
+                if before_ok && j < bytes.len() && bytes[j] == b'=' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let q = bytes[j];
+                        if let Some(e) = tag[j + 1..].bytes().position(|c| c == q) {
+                            return Some((a, j + 1 + e + 1));
+                        }
                     }
                 }
             }
-            i = a + name.len();
+            i += 1;
         }
         None
     }
@@ -346,7 +374,6 @@ pub(crate) fn write(text: &str, updates: &[(String, String)]) -> Result<WriteOut
     let updated = splices.len();
     let inserted = inserts.len();
     if !inserts.is_empty() {
-        let root_end = doc.root_end.ok_or(FormatError::NoRoot)?;
         let nl = newline(text);
         let indent = doc
             .spans
@@ -357,16 +384,32 @@ pub(crate) fn write(text: &str, updates: &[(String, String)]) -> Result<WriteOut
         for (k, v) in &inserts {
             block.push_str(&format!("{indent}<{k}>{}</{k}>{nl}", escape(v)));
         }
-        let at = if indent_before(text, root_end).is_some() {
-            line_start(text, root_end)
+        if let Some(root_end) = doc.root_end {
+            let at = if indent_before(text, root_end).is_some() {
+                line_start(text, root_end)
+            } else {
+                block.insert_str(0, nl);
+                root_end
+            };
+            splices.push(Splice {
+                range: at..at,
+                with: block,
+            });
+        } else if let Some((name, range)) = &doc.root_empty {
+            // 自闭合根元素（`<infotexts/>`）与开/闭标签对等价：展开后插入，
+            // 属性原样保留，标签之后的字节（换行、注释）不动。
+            let tag = &text[range.clone()];
+            let open = tag
+                .strip_suffix("/>")
+                .expect("自闭合标签以 /> 结尾")
+                .trim_end();
+            splices.push(Splice {
+                range: range.clone(),
+                with: format!("{open}>{nl}{block}</{name}>"),
+            });
         } else {
-            block.insert_str(0, nl);
-            root_end
-        };
-        splices.push(Splice {
-            range: at..at,
-            with: block,
-        });
+            return Err(FormatError::NoRoot);
+        }
     }
 
     Ok(WriteOutcome {
@@ -470,6 +513,38 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn insert_into_self_closing_root_expands_it() {
+        // 自闭合根与开/闭标签对等价，插入不能报 NoRoot。
+        for (src, want) in [
+            ("<infotexts/>", "<infotexts>\n  <k>v</k>\n</infotexts>"),
+            ("<infotexts />", "<infotexts>\n  <k>v</k>\n</infotexts>"),
+            (
+                "<infotexts language=\"English\"/>\n",
+                "<infotexts language=\"English\">\n  <k>v</k>\n</infotexts>\n",
+            ),
+            (
+                "\u{feff}<?xml version=\"1.0\"?>\r\n<infotexts/>\r\n",
+                "\u{feff}<?xml version=\"1.0\"?>\r\n<infotexts>\r\n  <k>v</k>\r\n</infotexts>\r\n",
+            ),
+        ] {
+            let out = write(src, &[("k".into(), "v".into())]).unwrap();
+            assert_eq!(out.inserted, 1, "{src}");
+            assert_eq!(out.text, want, "{src}");
+            let re = parse(&out.text).unwrap();
+            assert_eq!(kv(&re.parsed), vec![("k", "v")], "{src}");
+        }
+        // 健康对照：无插入时自闭合根原样不动；真没有根仍报错。
+        let noop = write("<infotexts/>", &[]).unwrap();
+        assert!(!noop.changed());
+        assert_eq!(noop.text, "<infotexts/>");
+        assert!(matches!(
+            write("<!-- c -->", &[("k".into(), "v".into())]),
+            Err(FormatError::NoRoot)
+        ));
+    }
+
     #[test]
     fn self_closing_update_preserves_attributes() {
         let src = "<r>\n  <a.empty lang=\"en\" note=\"x &amp; y\"/>\n  <b.spaced  />\n  <c.plain/>\n</r>\n";
@@ -570,6 +645,24 @@ mod root_attr_tests {
         assert_eq!(
             out,
             src.replace("language=\"English\" nowhitespace='false' translatedname=\"English\"", "language=\"Simplified Chinese\" nowhitespace=\"true\" translatedname=\"English\" extra=\"1\"")
+        );
+    }
+
+    #[test]
+    fn attr_name_inside_another_value_is_not_the_attribute() {
+        // note 的值里有 ` language='en'`：不能改它，要另加真正的 language。
+        let src = "<infotexts note=\" language='en'\"/>\n";
+        let out = set_root_attrs(src, &[("language", "Simplified Chinese")]).unwrap();
+        assert_eq!(
+            out,
+            "<infotexts note=\" language='en'\" language=\"Simplified Chinese\"/>\n"
+        );
+        // 值里有假的、后面有真的：只改真的。
+        let src = "<infotexts note=' language=\"en\"' language=\"fr\">\n</infotexts>\n";
+        let out = set_root_attrs(src, &[("language", "zh")]).unwrap();
+        assert_eq!(
+            out,
+            "<infotexts note=' language=\"en\"' language=\"zh\">\n</infotexts>\n"
         );
     }
 }
