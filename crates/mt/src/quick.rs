@@ -42,7 +42,35 @@ struct BingAuth {
     fetched_at: Instant,
 }
 
-type QuickCache = Mutex<HashMap<(String, String, String, String), QuickResult>>;
+struct CachedQuick {
+    result: QuickResult,
+    /// `None` 表示完整结果，可长期复用；降级结果带过期时刻，过期后重新请求，
+    /// 避免某个免费源一次瞬时故障把单源/兜底结果永久钉在缓存里。
+    expires_at: Option<Instant>,
+}
+
+type QuickCache = Mutex<HashMap<(String, String, String, String), CachedQuick>>;
+
+/// 降级结果的缓存时长：够挡住短时间重复划词，又能在源恢复后很快重试。
+const DEGRADED_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// 判断一次结果是否降级，降级则返回其缓存时长，完整结果返回 `None`（长期缓存）。
+/// - compare / auto 单词并行：两个源都命中才完整；只命中一个、或落到 MyMemory 兜底都是降级。
+/// - auto 顺序回退：首选 Bing 命中完整；Google/MyMemory 兜底是降级。
+/// - 用户显式指定单个源：结果即所求，完整。
+fn degraded_ttl(requested: &str, result: &QuickResult) -> Option<Duration> {
+    let degraded = match requested {
+        "compare" => result.alts.len() < 2,
+        "auto" if !result.alts.is_empty() => result.alts.len() < 2,
+        "auto" => result.provider != "bing",
+        _ => false,
+    };
+    degraded.then_some(DEGRADED_CACHE_TTL)
+}
+
+fn cache_is_fresh(expires_at: Option<Instant>, now: Instant) -> bool {
+    expires_at.is_none_or(|e| now < e)
+}
 
 static CACHE: OnceLock<QuickCache> = OnceLock::new();
 static BING_AUTH: OnceLock<Mutex<Option<BingAuth>>> = OnceLock::new();
@@ -332,18 +360,32 @@ pub async fn translate(
         trimmed.to_owned(),
     );
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(mut hit) = cache.lock().unwrap().get(&cache_key).cloned() {
-        hit.cached = true;
-        return Ok(hit);
+    {
+        let mut guard = cache.lock().unwrap();
+        if let Some(hit) = guard.get(&cache_key) {
+            if cache_is_fresh(hit.expires_at, Instant::now()) {
+                let mut result = hit.result.clone();
+                result.cached = true;
+                return Ok(result);
+            }
+            guard.remove(&cache_key);
+        }
     }
 
     let client = http_client()?;
     let store_cache = |res: QuickResult| -> QuickResult {
+        let expires_at = degraded_ttl(prov, &res).map(|ttl| Instant::now() + ttl);
         let mut guard = cache.lock().unwrap();
         if guard.len() >= 512 {
             guard.clear();
         }
-        guard.insert(cache_key.clone(), res.clone());
+        guard.insert(
+            cache_key.clone(),
+            CachedQuick {
+                result: res.clone(),
+                expires_at,
+            },
+        );
         res
     };
 
@@ -474,5 +516,49 @@ mod tests {
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].pos, "名词");
         assert_eq!(d[0].meanings, vec!["船体", "外壳", "壳体"]);
+    }
+
+    fn result(provider: &str, alts: &[&str]) -> QuickResult {
+        QuickResult {
+            text: "x".into(),
+            provider: provider.into(),
+            cached: false,
+            alts: alts
+                .iter()
+                .map(|p| ProviderHit {
+                    provider: (*p).into(),
+                    text: "x".into(),
+                })
+                .collect(),
+            dict: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn degraded_results_get_short_ttl_full_results_do_not() {
+        // compare / auto 单词并行：双源完整，单源与 MyMemory 兜底降级。
+        assert_eq!(degraded_ttl("compare", &result("compare", &["bing", "google"])), None);
+        assert_eq!(degraded_ttl("compare", &result("google", &["google"])), Some(DEGRADED_CACHE_TTL));
+        assert_eq!(degraded_ttl("compare", &result("bing", &["bing"])), Some(DEGRADED_CACHE_TTL));
+        assert_eq!(degraded_ttl("compare", &result("mymemory", &[])), Some(DEGRADED_CACHE_TTL));
+        assert_eq!(degraded_ttl("auto", &result("compare", &["bing", "google"])), None);
+        assert_eq!(degraded_ttl("auto", &result("google", &["google"])), Some(DEGRADED_CACHE_TTL));
+        assert_eq!(degraded_ttl("auto", &result("mymemory", &[])), Some(DEGRADED_CACHE_TTL));
+        // auto 顺序回退：首选 Bing 完整，兜底降级。
+        assert_eq!(degraded_ttl("auto", &result("bing", &[])), None);
+        assert_eq!(degraded_ttl("auto", &result("google", &[])), Some(DEGRADED_CACHE_TTL));
+        // 显式指定单个源：健康路径原样长期缓存。
+        for p in ["bing", "google", "mymemory"] {
+            assert_eq!(degraded_ttl(p, &result(p, &[])), None);
+        }
+    }
+
+    #[test]
+    fn cache_freshness_respects_expiry() {
+        let now = Instant::now();
+        assert!(cache_is_fresh(None, now + Duration::from_secs(86_400)));
+        assert!(cache_is_fresh(Some(now + DEGRADED_CACHE_TTL), now));
+        assert!(!cache_is_fresh(Some(now), now));
+        assert!(!cache_is_fresh(Some(now - Duration::from_secs(1)), now));
     }
 }
