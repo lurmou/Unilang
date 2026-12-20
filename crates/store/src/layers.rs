@@ -188,32 +188,56 @@ impl Store {
         }))
     }
 
-    /// 同一游戏里原文完全相同的其他有效条目。
+    /// 同一游戏、同一语言对里原文完全相同的其他有效条目。
+    ///
+    /// 语言对必须两侧都对齐：只对齐 target_lang 时，另一源语言里恰好
+    /// 同形的原文（如英文 Gift=礼物、德文 Gift=毒药）会被当成同原文
+    /// 条目，同步译文会把译文写进错误语言的条目并锁定。标签写法
+    /// （en/en_us、zh/zh_cn）按 canonical 归一后比较，与 TM 口径一致；
+    /// 故语言过滤在 Rust 侧做，limit 在过滤后截断。
     pub fn siblings(&self, unit_id: i64, limit: usize) -> Result<Vec<Sibling>> {
         let mut st = self.conn.prepare(
-            "SELECT u2.id, m2.id, m2.name, u2.key, t2.text, COALESCE(t2.locked, 0)
+            "SELECT u2.id, m2.id, m2.name, u2.key, t2.text, COALESCE(t2.locked, 0),
+                    r.source_lang, r.target_lang, r2.source_lang, r2.target_lang
              FROM unit u
              JOIN resource r ON r.id = u.resource_id
              JOIN mod m ON m.id = r.mod_id
              JOIN unit u2 ON u2.source = u.source AND u2.id <> u.id AND u2.obsolete = 0
-             JOIN resource r2 ON r2.id = u2.resource_id AND r2.target_lang = r.target_lang
+             JOIN resource r2 ON r2.id = u2.resource_id
              JOIN mod m2 ON m2.id = r2.mod_id AND m2.game_id = m.game_id
              LEFT JOIN translation t2 ON t2.unit_id = u2.id AND t2.lang = r2.target_lang
              WHERE u.id = ?1
-             ORDER BY (m2.id = m.id) DESC, u2.key
-             LIMIT ?2",
+             ORDER BY (m2.id = m.id) DESC, u2.key",
         )?;
-        let rows = st.query_map(params![unit_id, limit as i64], |r| {
-            Ok(Sibling {
-                unit_id: r.get(0)?,
-                mod_id: r.get(1)?,
-                mod_name: r.get(2)?,
-                key: r.get(3)?,
-                text: r.get(4)?,
-                locked: r.get::<_, i64>(5)? != 0,
-            })
+        let rows = st.query_map([unit_id], |r| {
+            Ok((
+                Sibling {
+                    unit_id: r.get(0)?,
+                    mod_id: r.get(1)?,
+                    mod_name: r.get(2)?,
+                    key: r.get(3)?,
+                    text: r.get(4)?,
+                    locked: r.get::<_, i64>(5)? != 0,
+                },
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+            ))
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut out = Vec::new();
+        for row in rows {
+            let (sib, sl, tl, sl2, tl2) = row?;
+            if unilang_core::lang::canonical(&sl) == unilang_core::lang::canonical(&sl2)
+                && unilang_core::lang::canonical(&tl) == unilang_core::lang::canonical(&tl2)
+            {
+                out.push(sib);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// 忽略（或恢复）某条的某个检查项。忽略时记下当前原文哈希。
@@ -298,5 +322,38 @@ mod tests {
         let last = s.last_delivery(m).unwrap().unwrap();
         assert_eq!(last.id, good);
         assert_eq!(last.units.len(), 2);
+    }
+
+    #[test]
+    fn siblings_require_same_language_pair() {
+        // 同游戏同原文：源语言不同（de 的 Gift）不是同原文条目，
+        // 同步译文不能写进去；标签异写法（en_us/zh_cn）是同一语言对，
+        // 不能被排除；目标语言不同同样排除。健康形态（en/zh）照常返回。
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_game("g", "G").unwrap();
+        let mk = |name: &str, sl: &str, tl: &str| {
+            let m = s.upsert_mod("g", name, &format!("/{name}")).unwrap();
+            let r = s
+                .upsert_resource(m, 0, "json", "src.json", "tgt.json", sl, tl)
+                .unwrap();
+            s.insert_unit(r, 0, "k", "Gift", "h").unwrap()
+        };
+        let me = mk("M1", "en", "zh");
+        let de = mk("M2", "de", "zh");
+        let variant = mk("M3", "en_us", "zh_cn");
+        let other_target = mk("M4", "en", "ja");
+        let same = mk("M5", "en", "zh");
+        let ids: Vec<i64> = s
+            .siblings(me, 30)
+            .unwrap()
+            .into_iter()
+            .map(|x| x.unit_id)
+            .collect();
+        assert!(!ids.contains(&de), "源语言不同不能算同原文：{ids:?}");
+        assert!(!ids.contains(&other_target), "目标语言不同不能算：{ids:?}");
+        assert!(ids.contains(&variant), "标签异写法应算同一语言对：{ids:?}");
+        assert!(ids.contains(&same), "健康形态照常返回：{ids:?}");
+        // limit 在语言过滤后截断：排在前面的异语言条目不占名额。
+        assert_eq!(s.siblings(me, 1).unwrap().len(), 1);
     }
 }
