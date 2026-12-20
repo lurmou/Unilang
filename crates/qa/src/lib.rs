@@ -284,6 +284,11 @@ fn find_repetition(text: &str) -> Option<String> {
 }
 
 /// 检测中/日/韩译文中残留的整段原文英文（连续 >= 4 个英文单词且原样出现在原文中）。
+///
+/// 按词序列匹配最长的连续公共片段，而不是把整个英文 run 拼成字符串去
+/// 原文里找子串：残留短语前混有专名等非原文英文词时，整 run 永远拼不中；
+/// 原文词间是换行、双空格或标点时，单空格拼接同样拼不中。词的取舍与
+/// 断行规则（单字母、数字、全大写缩写、占位符）与此前一致。
 fn find_foreign_residual(source: &str, target: &str, pats: &[Regex]) -> Option<String> {
     if !has_cjk(target) {
         return None;
@@ -292,20 +297,26 @@ fn find_foreign_residual(source: &str, target: &str, pats: &[Regex]) -> Option<S
     for re in pats {
         cleaned = re.replace_all(&cleaned, " ").into_owned();
     }
-    let src_lower = source.to_lowercase();
+    let is_word_char = |c: char| c.is_ascii_alphanumeric() || c == '\'' || c == '-';
+    let src_words: Vec<String> = source
+        .split(|c: char| !is_word_char(c))
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect();
+    if src_words.len() < 4 {
+        return None;
+    }
+    // 原文 4-gram 索引：候选片段的起点只可能是 4-gram 命中的位置。
+    let mut grams: HashMap<(&str, &str, &str, &str), Vec<usize>> = HashMap::new();
+    for (i, w) in src_words.windows(4).enumerate() {
+        grams
+            .entry((w[0].as_str(), w[1].as_str(), w[2].as_str(), w[3].as_str()))
+            .or_default()
+            .push(i);
+    }
+    let mut runs: Vec<Vec<&str>> = Vec::new();
     let mut run: Vec<&str> = Vec::new();
-    let check_run = |run: &[&str]| -> Option<String> {
-        if run.len() < 4 {
-            return None;
-        }
-        let phrase = run.join(" ");
-        if src_lower.contains(&phrase.to_lowercase()) {
-            Some(phrase)
-        } else {
-            None
-        }
-    };
-    for raw in cleaned.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '-') {
+    for raw in cleaned.split(|c: char| !is_word_char(c)) {
         let letters = raw.chars().filter(|c| c.is_ascii_alphabetic()).count();
         let all_upper = letters > 0
             && raw
@@ -314,11 +325,44 @@ fn find_foreign_residual(source: &str, target: &str, pats: &[Regex]) -> Option<S
                 .all(|c| c.is_ascii_uppercase());
         if letters >= 2 && !all_upper {
             run.push(raw);
-            if let Some(hit) = check_run(&run) {
-                return Some(hit);
+        } else if !run.is_empty() {
+            runs.push(std::mem::take(&mut run));
+        }
+    }
+    if !run.is_empty() {
+        runs.push(run);
+    }
+    for run in runs {
+        if run.len() < 4 {
+            continue;
+        }
+        let lower: Vec<String> = run.iter().map(|w| w.to_lowercase()).collect();
+        let (mut best_start, mut best_len) = (0, 0);
+        for start in 0..=run.len() - 4 {
+            let key = (
+                lower[start].as_str(),
+                lower[start + 1].as_str(),
+                lower[start + 2].as_str(),
+                lower[start + 3].as_str(),
+            );
+            let Some(positions) = grams.get(&key) else {
+                continue;
+            };
+            for &pos in positions {
+                let mut len = 4;
+                while start + len < run.len()
+                    && pos + len < src_words.len()
+                    && lower[start + len] == src_words[pos + len]
+                {
+                    len += 1;
+                }
+                if len > best_len {
+                    (best_start, best_len) = (start, len);
+                }
             }
-        } else {
-            run.clear();
+        }
+        if best_len >= 4 {
+            return Some(run[best_start..best_start + best_len].join(" "));
         }
     }
     None
@@ -599,6 +643,62 @@ mod tests {
         assert!(kinds.contains(&(Kind::InvisibleChar, "inv")));
         assert!(kinds.contains(&(Kind::EdgeWhitespace, "spc")));
         assert!(!kinds.iter().any(|(_, k)| *k == "ok"));
+    }
+
+    #[test]
+    fn foreign_residual_matches_subrun_and_source_word_boundaries() {
+        let src = "Warning: the reactor core is overheating right now.";
+        // 健康对照：残留短语在 run 开头，报出完整短语而非仅前四词。
+        assert_eq!(
+            find_foreign_residual(src, "警告：the reactor core is overheating 现在。", &[])
+                .as_deref(),
+            Some("the reactor core is overheating")
+        );
+        // 残留短语前混有非原文英文词（专名），仍须检出其后的原文片段。
+        assert_eq!(
+            find_foreign_residual(
+                src,
+                "警告 Alpha Bravo the reactor core is overheating 现在。",
+                &[]
+            )
+            .as_deref(),
+            Some("the reactor core is overheating")
+        );
+        // 原文词间是换行/双空格或标点，词序列相同即检出。
+        assert_eq!(
+            find_foreign_residual(
+                "Warning: the reactor core\nis  overheating right now.",
+                "警告：the reactor core is overheating 现在。",
+                &[]
+            )
+            .as_deref(),
+            Some("the reactor core is overheating")
+        );
+        assert_eq!(
+            find_foreign_residual(
+                "Status: reactor core, is overheating badly today.",
+                "状态：reactor core is overheating badly 今天。",
+                &[]
+            )
+            .as_deref(),
+            Some("reactor core is overheating badly")
+        );
+        // 全大写缩写仍是断行符，其后的残留短语照常检出。
+        assert_eq!(
+            find_foreign_residual(src, "警告 HUD the reactor core is overheating 现在。", &[])
+                .as_deref(),
+            Some("the reactor core is overheating")
+        );
+        // 健康对照：只有三个原文词、或四个词并非原文片段，不报。
+        assert_eq!(
+            find_foreign_residual(src, "警告 Alpha the reactor core 现在。", &[]),
+            None
+        );
+        assert_eq!(
+            find_foreign_residual(src, "警告 Alpha Bravo Charlie Delta 现在。", &[]),
+            None
+        );
+        assert_eq!(find_foreign_residual(src, "警告：反应堆核心现在过热。", &[]), None);
     }
 
     #[test]
