@@ -564,6 +564,7 @@ mod tests {
             key: key.into(),
             value: value.into(),
             line,
+            is_override: false,
         }
     }
 

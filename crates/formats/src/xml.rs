@@ -30,6 +30,7 @@ fn is_container(name: &str) -> bool {
 
 struct Open {
     key: String,
+    is_override: bool,
     /// 打开这个条目时元素栈的深度（含自身）。
     depth: usize,
     tag_start: usize,
@@ -55,6 +56,8 @@ pub(crate) fn parse(text: &str) -> Result<XmlDoc, FormatError> {
     // 元素栈：true 表示透明容器（或根）。
     let mut stack: Vec<bool> = Vec::new();
     let mut open: Option<Open> = None;
+    // 根元素本身是 <Override> 时，其子条目在游戏里同样是覆盖条目。
+    let mut root_is_override = false;
     let mut seen = HashSet::new();
     // 当前位置能否开始一个条目：在根里、且根到这里之间全是透明容器。
     let entry_level = |stack: &[bool]| !stack.is_empty() && stack.iter().all(|c| *c);
@@ -78,11 +81,16 @@ pub(crate) fn parse(text: &str) -> Result<XmlDoc, FormatError> {
                     stack.push(false);
                 } else if stack.is_empty() || (entry_level(&stack) && is_container(name)) {
                     // 根元素，或根下的透明容器。
+                    if stack.is_empty() {
+                        root_is_override = is_container(name);
+                    }
                     stack.push(true);
                 } else if entry_level(&stack) {
                     stack.push(false);
                     open = Some(Open {
                         key: name.to_owned(),
+                        // 栈里除根外还有透明容器（或根本身是 Override）即覆盖条目。
+                        is_override: root_is_override || stack.len() > 2,
                         depth: stack.len(),
                         tag_start: before,
                         inner_start: after,
@@ -123,6 +131,7 @@ pub(crate) fn parse(text: &str) -> Result<XmlDoc, FormatError> {
                                     key: o.key,
                                     value,
                                     line,
+                                    is_override: o.is_override,
                                 },
                                 XSpan {
                                     tag_start: o.tag_start + off,
@@ -148,6 +157,7 @@ pub(crate) fn parse(text: &str) -> Result<XmlDoc, FormatError> {
                             key,
                             value: String::new(),
                             line,
+                            is_override: root_is_override || stack.len() > 1,
                         },
                         XSpan {
                             tag_start: before + off,
@@ -508,6 +518,34 @@ mod override_tests {
     use super::*;
 
     const OV: &str = "<infotexts language=\"English\">\n  <Override>\n    <!-- Items -->\n    <entityname.a>Acid Tank</entityname.a>\n    <entityname.b/>\n  </Override>\n  <plain.c>Plain</plain.c>\n</infotexts>\n";
+
+    #[test]
+    fn override_flag_marks_only_container_entries() {
+        let src = "<infotexts>\
+          <plain.a>甲</plain.a>\
+          <Override><ov.b>乙</ov.b><ov.c/></Override>\
+          <override><Override><ov.d>丁</ov.d></Override></override>\
+          </infotexts>";
+        let d = parse(src).unwrap();
+        let flags: Vec<_> = d
+            .parsed
+            .entries
+            .iter()
+            .map(|e| (e.key.as_str(), e.is_override))
+            .collect();
+        assert_eq!(
+            flags,
+            vec![
+                ("plain.a", false),
+                ("ov.b", true),
+                ("ov.c", true),
+                ("ov.d", true)
+            ]
+        );
+        // 根元素本身是 Override 时，子条目同样是覆盖条目（与游戏一致）。
+        let d = parse("<Override><x.y>戊</x.y></Override>").unwrap();
+        assert!(d.parsed.entries[0].is_override);
+    }
 
     #[test]
     fn entries_inside_override_are_read_and_written_losslessly() {
