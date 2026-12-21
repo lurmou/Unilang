@@ -1240,13 +1240,13 @@ fn restore_masked_translation(
 /// caller degrades them to free MT); the second return value reports whether
 /// any entry was dropped that way. Shared by the Kenshi sync job and the
 /// units endpoint so both apply the same acceptance rule.
-fn accept_mt_batch(
+fn accept_mt_batch<'a>(
     out: Vec<String>,
     masked: &[Masked],
     term_masked_pairs: &[(String, Vec<(String, String)>)],
     style: MaskStyle,
     matcher: &Matcher,
-    source_of: impl Fn(usize) -> &str,
+    source_of: impl Fn(usize) -> &'a str,
 ) -> (HashMap<usize, (String, Vec<String>)>, bool) {
     let mut results = HashMap::new();
     let mut restore_failed = false;
