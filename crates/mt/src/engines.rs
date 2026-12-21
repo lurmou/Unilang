@@ -62,6 +62,11 @@ impl DeepL {
             "zh-Hant" if target => "ZH-HANT".into(),
             "zh-Hans" | "zh-Hant" => "ZH".into(),
             "en" if target => "EN-US".into(),
+            // DeepL 目标语的葡萄牙语变体是 target-only 代码：pt-BR 必须原样保留，
+            // 规范标签 pt 表示欧洲葡萄牙语（core::lang 把 pt-PT 归一为 pt），对应 PT-PT。
+            // 两者都切成 PT 会落到「未指定变体」的兼容代码，译文变体不受控。
+            "pt-BR" if target => "PT-BR".into(),
+            "pt" if target => "PT-PT".into(),
             t => t.split('-').next().unwrap_or(t).to_ascii_uppercase(),
         }
     }
@@ -407,6 +412,8 @@ impl Tencent {
         match tag {
             "zh-Hans" => "zh",
             "zh-Hant" => "zh-TW",
+            // 腾讯云机器翻译只有 pt，没有 pt-BR 变体代码。
+            "pt-BR" => "pt",
             t => t,
         }
     }
@@ -534,6 +541,10 @@ impl Baidu {
             "zh-Hant" => "cht",
             "ja" => "jp",
             "ko" => "kor",
+            // 百度不用 ISO 代码的还有法语/西班牙语；葡萄牙语只有 pt，没有 pt-BR。
+            "fr" => "fra",
+            "es" => "spa",
+            "pt-BR" => "pt",
             t => t,
         }
     }
@@ -675,6 +686,29 @@ mod tests {
         assert_eq!(utc_date(0), "1970-01-01");
         assert_eq!(utc_date(1_551_113_065), "2019-02-25");
         assert_eq!(utc_date(1_796_126_017), "2026-12-01");
+    }
+
+    #[test]
+    fn engine_lang_codes_map_variants_and_non_iso_codes() {
+        // DeepL：目标语变体保留，源语切回基础代码。
+        assert_eq!(DeepL::lang("pt-BR", true), "PT-BR");
+        assert_eq!(DeepL::lang("pt", true), "PT-PT");
+        assert_eq!(DeepL::lang("pt-BR", false), "PT");
+        assert_eq!(DeepL::lang("pt", false), "PT");
+        // 健康形态不变。
+        assert_eq!(DeepL::lang("en", true), "EN-US");
+        assert_eq!(DeepL::lang("zh-Hans", true), "ZH-HANS");
+        assert_eq!(DeepL::lang("zh-Hant", false), "ZH");
+        assert_eq!(DeepL::lang("de", true), "DE");
+        // 腾讯/百度没有 pt-BR 代码；百度法语/西班牙语不用 ISO 代码。
+        assert_eq!(Tencent::lang("pt-BR"), "pt");
+        assert_eq!(Tencent::lang("pt"), "pt");
+        assert_eq!(Tencent::lang("fr"), "fr");
+        assert_eq!(Baidu::lang("fr"), "fra");
+        assert_eq!(Baidu::lang("es"), "spa");
+        assert_eq!(Baidu::lang("pt-BR"), "pt");
+        assert_eq!(Baidu::lang("de"), "de");
+        assert_eq!(Baidu::lang("ja"), "jp");
     }
 
     #[test]
