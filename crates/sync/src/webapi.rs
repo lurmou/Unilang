@@ -109,21 +109,95 @@ fn num<T: std::str::FromStr>(v: &Value) -> Option<T> {
     }
 }
 
+/// Steam 实际支持的 BBCode 标签名（小写）。不在表内的 `[...]` 是简介正文
+/// （如 `[WIP]`、`[E]` 按键提示、`[1]` 编号），必须原样保留，不能当标签吃掉。
+const BBCODE_TAGS: &[&str] = &[
+    "h1", "h2", "h3", "b", "i", "u", "strike", "spoiler", "noparse", "url", "img", "list",
+    "olist", "quote", "code", "table", "tr", "th", "td", "previewyoutube", "previewimg",
+    "screenshot", "pullquote", "hr",
+];
+
+/// 内容是媒体地址/编号而非正文的标签：连内容一起丢弃，否则横幅 URL 会
+/// 占掉简介的字数预算。找不到闭合标签时只丢标签本身，不吞后文。
+const BBCODE_MEDIA_TAGS: &[&str] = &["img", "previewyoutube", "previewimg", "screenshot"];
+
+/// 解析 `[...]` 内部：返回 (是否闭合标签, 小写标签名)；不是已知标签返回 None。
+fn bbcode_tag(inner: &str) -> Option<(bool, String)> {
+    if inner == "*" {
+        return Some((false, "*".into()));
+    }
+    let (closing, rest) = match inner.strip_prefix('/') {
+        Some(r) => (true, r),
+        None => (false, inner),
+    };
+    let name_end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(rest.len());
+    let (name, param) = rest.split_at(name_end);
+    if name.is_empty() || !(param.is_empty() || param.starts_with('=')) {
+        return None;
+    }
+    let name = name.to_ascii_lowercase();
+    BBCODE_TAGS.contains(&name.as_str()).then_some((closing, name))
+}
+
 /// 清理 Steam 工坊简介中的 BBCode 标签（`[h1]`、`[b]`、`[url=...]` 等）并压缩空白，截断到指定字数。
+/// 只剥已知标签；未知括号与未闭合的 `[` 按正文字面保留，`[noparse]` 内容原样保留。
 pub fn strip_bbcode(raw: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(raw.len().min(max_chars * 4));
-    let mut in_tag = false;
-    for ch in raw.chars() {
-        match ch {
-            '[' => in_tag = true,
-            ']' if in_tag => {
-                in_tag = false;
-                out.push(' ');
+    let lower = raw.to_ascii_lowercase();
+    let mut rest = raw;
+    let mut rest_lower = lower.as_str();
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find(']') else {
+            // 未闭合的 `[` 是正文，连同后文原样保留。
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        };
+        let Some((closing, name)) = bbcode_tag(&after[..close]) else {
+            out.push('[');
+            rest = after;
+            rest_lower = &rest_lower[open + 1..];
+            continue;
+        };
+        let tail = &after[close + 1..];
+        let tail_lower = &rest_lower[open + 1 + close + 1..];
+        out.push(' ');
+        if !closing && name == "noparse" {
+            // noparse 内容在 Steam 上字面显示，不再剥里面的标签。
+            match tail_lower.find("[/noparse]") {
+                Some(end) => {
+                    out.push_str(&tail[..end]);
+                    out.push(' ');
+                    rest = &tail[end + "[/noparse]".len()..];
+                    rest_lower = &tail_lower[end + "[/noparse]".len()..];
+                }
+                None => {
+                    out.push_str(tail);
+                    rest = "";
+                }
             }
-            _ if !in_tag => out.push(ch),
-            _ => {}
+        } else if !closing && BBCODE_MEDIA_TAGS.contains(&name.as_str()) {
+            let close_tag = format!("[/{name}]");
+            match tail_lower.find(&close_tag) {
+                Some(end) => {
+                    rest = &tail[end + close_tag.len()..];
+                    rest_lower = &tail_lower[end + close_tag.len()..];
+                }
+                None => {
+                    rest = tail;
+                    rest_lower = tail_lower;
+                }
+            }
+        } else {
+            rest = tail;
+            rest_lower = tail_lower;
         }
     }
+    out.push_str(rest);
     let cleaned = out
         .replace("\r\n", "\n")
         .lines()
@@ -200,6 +274,51 @@ mod tests {
     use super::*;
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+
+    #[test]
+    fn strip_bbcode_keeps_literal_brackets() {
+        // 字面括号不是标签：状态标记、按键提示、编号、数组下标都保留。
+        assert_eq!(
+            strip_bbcode("[h1]Features[/h1] Adds [guns] and [armor]", 400),
+            "Features Adds [guns] and [armor]"
+        );
+        assert_eq!(
+            strip_bbcode("[WIP] New mod, see [1], press [E], a[0]", 400),
+            "[WIP] New mod, see [1], press [E], a[0]"
+        );
+        // 未闭合的 `[` 不吞后文；未知带参括号同样保留。
+        assert_eq!(
+            strip_bbcode("Unclosed [b bold and [note=x] after", 400),
+            "Unclosed [b bold and [note=x] after"
+        );
+        // 健康形态：已知标签（含大写、带参、列表项）照常剥掉，正文保留。
+        assert_eq!(
+            strip_bbcode("[B]Bold[/B] [url=https://x]link[/url] [*] item", 400),
+            "Bold link item"
+        );
+        assert_eq!(
+            strip_bbcode("[quote=Author]quoted[/quote] [spoiler]s[/spoiler]", 400),
+            "quoted s"
+        );
+        // noparse 内容字面保留；媒体标签连 URL 一起丢，不占字数。
+        assert_eq!(
+            strip_bbcode("[noparse][b]literal[/b][/noparse] end", 400),
+            "[b]literal[/b] end"
+        );
+        assert_eq!(
+            strip_bbcode("[img]https://x/banner.png[/img]Real text", 400),
+            "Real text"
+        );
+        assert_eq!(
+            strip_bbcode("[previewyoutube=abc;left][/previewyoutube]Text", 400),
+            "Text"
+        );
+        // 媒体标签未闭合时只丢标签，不吞后文。
+        assert_eq!(strip_bbcode("[img]orphan text", 400), "orphan text");
+        // 无括号的普通简介原样保留（空白压缩除外）。
+        assert_eq!(strip_bbcode("Plain  description", 400), "Plain description");
+    }
 
     #[tokio::test]
     async fn parses_found_and_missing() {
