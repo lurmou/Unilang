@@ -11,16 +11,16 @@ dirs = "7.0.0"
 regex = "1.13.2"
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["rt", "time"] }
-unilang-core = { version = "0.2.2", path = "../core" }
-unilang-formats = { version = "0.2.2", path = "../formats" }
-unilang-games = { version = "0.2.2", path = "../games" }
-unilang-mt = { version = "0.2.2", path = "../mt" }
-unilang-profiles = { version = "0.2.2", path = "../profiles" }
-unilang-qa = { version = "0.2.2", path = "../qa" }
-unilang-store = { version = "0.2.2", path = "../store" }
-unilang-sync = { version = "0.2.2", path = "../sync" }
-unilang-termbase = { version = "0.2.2", path = "../termbase" }
-unilang-tm = { version = "0.2.2", path = "../tm" }
+unilang-core = { version = "0.2.3", path = "../core" }
+unilang-formats = { version = "0.2.3", path = "../formats" }
+unilang-games = { version = "0.2.3", path = "../games" }
+unilang-mt = { version = "0.2.3", path = "../mt" }
+unilang-profiles = { version = "0.2.3", path = "../profiles" }
+unilang-qa = { version = "0.2.3", path = "../qa" }
+unilang-store = { version = "0.2.3", path = "../store" }
+unilang-sync = { version = "0.2.3", path = "../sync" }
+unilang-termbase = { version = "0.2.3", path = "../termbase" }
+unilang-tm = { version = "0.2.3", path = "../tm" }
 zhconv = { version = "0.4.2", default-features = false, features = ["mediawiki"] }
 
 [dev-dependencies]

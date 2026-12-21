@@ -47,11 +47,13 @@ fn qa_for(
         key: v.key.clone(),
         value: v.source.clone(),
         line: 0,
+        is_override: false,
     }];
     let tgt = [Entry {
         key: v.key.clone(),
         value: text.to_owned(),
         line: 0,
+        is_override: false,
     }];
     let ignored = store.qa_ignored(v.unit_id)?;
     Ok(unilang_qa::check(

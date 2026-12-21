@@ -29,7 +29,8 @@ use unilang_games::kenshi::{
 };
 use unilang_mt::llm::{Context as LlmContext, Item as LlmItem, OpenAiCompat};
 use unilang_mt::{
-    Batch, Built, Engine, EngineError, EnginesConfig, MaskStyle, Masker, translate_with_retry,
+    Batch, Built, Engine, EngineError, EnginesConfig, MaskStyle, Masked, Masker,
+    translate_with_retry,
 };
 use unilang_ops::terms::{self, Langs};
 use unilang_ops::tm as ops_tm;
@@ -100,10 +101,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .unwrap_or("unilang.json");
     let tmp = path.with_file_name(format!("{name}.tmp"));
     std::fs::write(&tmp, bytes)?;
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
+    // std rename 在 Windows 上同样替换已有文件；先删再 rename 只会留下
+    // 两步之间崩溃时名片消失的窗口。
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path)
+    Ok(())
 }
 
 fn detect_launch_binaries() -> (Option<HeadlessLaunch>, Option<String>) {
@@ -811,26 +815,16 @@ fn run_kenshi_sync_job(
                         };
                         match rt.block_on(translate_with_retry(eng.as_ref(), &batch, 2)) {
                             Ok(out) if out.len() == chunk.len() => {
-                                for (local_i, ((zh, m), (_, slots))) in out
-                                    .into_iter()
-                                    .zip(masked.iter())
-                                    .zip(term_masked_pairs.iter())
-                                    .enumerate()
-                                {
-                                    let restored_terms = if !slots.is_empty() {
-                                        unmask_proper_noun_terms(&zh, slots).unwrap_or(zh)
-                                    } else {
-                                        zh
-                                    };
-                                    let unmasked = Masker::unmask(&restored_terms, m, style)
-                                        .unwrap_or(restored_terms);
-                                    let warnings = qa_check_termbase(
-                                        &matcher,
-                                        &chunk[local_i].text,
-                                        &unmasked,
-                                    );
-                                    chunk_results.insert(local_i, (unmasked, warnings));
-                                }
+                                // 令牌完整性失败的条目不落库，留给下方免费 MT 降级。
+                                let (accepted, _) = accept_mt_batch(
+                                    out,
+                                    &masked,
+                                    &term_masked_pairs,
+                                    style,
+                                    &matcher,
+                                    |local_i| &chunk[local_i].text,
+                                );
+                                chunk_results = accepted;
                                 break;
                             }
                             _ => engine_idx += 1,
@@ -859,8 +853,9 @@ fn run_kenshi_sync_job(
                 } else {
                     rt.block_on(translate_free_with_chunking(&m.text, "zh-Hans"))
                 };
-                if let Some(zh) = raw {
-                    let unmasked = Masker::unmask(&zh, &m, MaskStyle::Brackets).unwrap_or(zh);
+                if let Some(zh) = raw
+                    && let Ok(unmasked) = Masker::unmask(&zh, &m, MaskStyle::Brackets)
+                {
                     let warnings = qa_check_termbase(&matcher, &entry.text, &unmasked);
                     chunk_results.insert(local_i, (unmasked, warnings));
                 }
@@ -1186,7 +1181,9 @@ fn unmask_proper_noun_terms(translated: &str, slots: &[(String, String)]) -> Opt
     let mut out = translated.to_owned();
     for (token, target) in slots {
         let token_upper = token.to_ascii_uppercase();
-        if !out.to_ascii_uppercase().contains(&token_upper) {
+        // 每个槽位令牌必须恰好出现一次：丢失、重复都算完整性失败，
+        // 不能把重复出现当成两次合法引用一并替换。
+        if out.to_ascii_uppercase().matches(&token_upper).count() != 1 {
             return None;
         }
         let target_starts_cj = target.chars().next().is_some_and(is_zh_ja_char);
@@ -1222,6 +1219,54 @@ fn unmask_proper_noun_terms(translated: &str, slots: &[(String, String)]) -> Opt
         return None;
     }
     Some(out)
+}
+
+/// 还原一整条 MT 结果的全部掩码（专名 XUT 槽位 + 占位符 ⟦n⟧）。
+/// 任一令牌丢失/重复/损坏都返回 `None`：调用方必须放弃这条结果
+/// （走降级或记未翻译），绝不能把带令牌的原文落库/写进补丁包。
+fn restore_masked_translation(
+    zh: &str,
+    slots: &[(String, String)],
+    masked: &Masked,
+    style: MaskStyle,
+) -> Option<String> {
+    let restored_terms = if slots.is_empty() {
+        zh.to_owned()
+    } else {
+        unmask_proper_noun_terms(zh, slots)?
+    };
+    Masker::unmask(&restored_terms, masked, style).ok()
+}
+
+/// Accept one configured-MT batch: restore every entry's masks and run the
+/// termbase QA. Entries whose mask tokens did not survive are dropped (the
+/// caller degrades them to free MT); the second return value reports whether
+/// any entry was dropped that way. Shared by the Kenshi sync job and the
+/// units endpoint so both apply the same acceptance rule.
+fn accept_mt_batch<'a>(
+    out: Vec<String>,
+    masked: &[Masked],
+    term_masked_pairs: &[(String, Vec<(String, String)>)],
+    style: MaskStyle,
+    matcher: &Matcher,
+    source_of: impl Fn(usize) -> &'a str,
+) -> (HashMap<usize, (String, Vec<String>)>, bool) {
+    let mut results = HashMap::new();
+    let mut restore_failed = false;
+    for (local_i, ((zh, m), (_, slots))) in out
+        .into_iter()
+        .zip(masked.iter())
+        .zip(term_masked_pairs.iter())
+        .enumerate()
+    {
+        let Some(unmasked) = restore_masked_translation(&zh, slots, m, style) else {
+            restore_failed = true;
+            continue;
+        };
+        let warnings = qa_check_termbase(matcher, source_of(local_i), &unmasked);
+        results.insert(local_i, (unmasked, warnings));
+    }
+    (results, restore_failed)
 }
 
 /// Post-MT safety net for CJK targets: if an unmasked fallback translation still
@@ -1621,6 +1666,7 @@ pub(crate) async fn v1_units_translate(
                 let mut engine_idx = 0usize;
                 for chunk in pending.chunks(chunk_cap) {
                     let mut chunk_results: HashMap<usize, (String, Vec<String>)> = HashMap::new();
+                    let mut mask_restore_failed = false;
                     while engine_idx < engines.len() {
                         match &engines[engine_idx] {
                             Built::Llm(llm) => {
@@ -1692,27 +1738,17 @@ pub(crate) async fn v1_units_translate(
                                 };
                                 match rt.block_on(translate_with_retry(eng.as_ref(), &batch, 2)) {
                                     Ok(out) if out.len() == chunk.len() => {
-                                        for (local_i, ((zh, m), (_, slots))) in out
-                                            .into_iter()
-                                            .zip(masked.iter())
-                                            .zip(term_masked_pairs.iter())
-                                            .enumerate()
-                                        {
-                                            let restored_terms = if !slots.is_empty() {
-                                                unmask_proper_noun_terms(&zh, slots).unwrap_or(zh)
-                                            } else {
-                                                zh
-                                            };
-                                            let unmasked =
-                                                Masker::unmask(&restored_terms, m, style)
-                                                    .unwrap_or(restored_terms);
-                                            let warnings = qa_check_termbase(
-                                                &matcher,
-                                                &chunk[local_i].2.source,
-                                                &unmasked,
-                                            );
-                                            chunk_results.insert(local_i, (unmasked, warnings));
-                                        }
+                                        // 令牌完整性失败的条目不落库，整块走免费 MT 降级补齐。
+                                        let (accepted, restore_failed) = accept_mt_batch(
+                                            out,
+                                            &masked,
+                                            &term_masked_pairs,
+                                            style,
+                                            &matcher,
+                                            |local_i| &chunk[local_i].2.source,
+                                        );
+                                        chunk_results = accepted;
+                                        mask_restore_failed = restore_failed;
                                         break;
                                     }
                                     Err(EngineError::RateLimited { .. }) => {
@@ -1732,9 +1768,12 @@ pub(crate) async fn v1_units_translate(
                     }
                     // Configured engines all failed (non-429): automatically degrade
                     // to built-in free web MT with glossary placeholder locking.
-                    if chunk_results.is_empty() {
+                    if chunk_results.is_empty() || mask_restore_failed {
                         degraded_to_free_mt = true;
                         for (local_i, (_, _, u)) in chunk.iter().enumerate() {
+                            if chunk_results.contains_key(&local_i) {
+                                continue;
+                            }
                             let masked = masker.mask(&u.source, MaskStyle::Brackets);
                             let translated = rt.block_on(async {
                                 if local_i > 0 {
@@ -1758,10 +1797,10 @@ pub(crate) async fn v1_units_translate(
                                 }
                                 translate_free_with_chunking(&masked.text, &target_lang).await
                             });
-                            if let Some(zh_masked) = translated {
-                                let unmasked =
+                            if let Some(zh_masked) = translated
+                                && let Ok(unmasked) =
                                     Masker::unmask(&zh_masked, &masked, MaskStyle::Brackets)
-                                        .unwrap_or(zh_masked);
+                            {
                                 let warnings = if !cjk_target {
                                     qa_check_termbase(&matcher, &u.source, &unmasked)
                                 } else {
@@ -1828,9 +1867,10 @@ pub(crate) async fn v1_units_translate(
                         }
                         translate_free_with_chunking(&masked.text, &target_lang).await
                     });
-                    if let Some(zh_masked) = translated {
-                        let unmasked_raw = Masker::unmask(&zh_masked, &masked, MaskStyle::Brackets)
-                            .unwrap_or(zh_masked);
+                    if let Some(zh_masked) = translated
+                        && let Ok(unmasked_raw) =
+                            Masker::unmask(&zh_masked, &masked, MaskStyle::Brackets)
+                    {
                         let unmasked = if cjk_target {
                             repair_mt_forbidden_terms(&matcher, &u.source, &unmasked_raw)
                         } else {
@@ -2250,7 +2290,9 @@ async fn refine_chunk_with_qa_and_salvage(
         if let Some(p) = qa_check_translation(&masked[i].text, &zh_masked, target_lang) {
             warnings.push(p);
         }
-        let unmasked = Masker::unmask(&zh_masked, &masked[i], style).unwrap_or(zh_masked);
+        let Ok(unmasked) = Masker::unmask(&zh_masked, &masked[i], style) else {
+            continue;
+        };
         warnings.extend(qa_check_termbase(matcher, &chunk[i].2.source, &unmasked));
         accepted.insert(i, (unmasked, warnings));
     }
@@ -2558,6 +2600,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn write_atomic_replaces_existing_and_keeps_old_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unilang.json");
+        write_atomic(&path, b"old").unwrap();
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert!(!dir.path().join("unilang.json.tmp").exists());
+
+        std::fs::create_dir(dir.path().join("unilang.json.tmp")).unwrap();
+        assert!(write_atomic(&path, b"bad").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
     fn qa_catches_dropped_placeholders_untranslated_sentences_and_runaway_output() {
         assert!(qa_check_translation("Hit ⟦0⟧ for ⟦1⟧ damage", "造成伤害", "zh-Hans").is_some());
         assert!(
@@ -2685,6 +2741,15 @@ mod tests {
         // Corrupted / dropped token -> returns None so caller falls back to unmasked MT
         assert!(unmask_proper_noun_terms("一名 XUT0X 袭击了圣地。", &slots).is_none());
         assert!(unmask_proper_noun_terms("一名 XUT0X 袭击了 XUT1X 和 XUT9X。", &slots).is_none());
+        // Duplicated token -> also corruption (doc contract), not two replacements.
+        assert!(
+            unmask_proper_noun_terms("XUT0X 和 XUT0X 袭击了 XUT1X。", &slots).is_none()
+        );
+        // Lowercase token from MT still restores exactly once.
+        assert_eq!(
+            unmask_proper_noun_terms("一名 xut0x 袭击了 XUT1X。", &slots).as_deref(),
+            Some("一名沙尘盗贼袭击了圣国。")
+        );
 
         // CJK vs inflected language detection
         assert!(is_cjk_target_lang("zh-Hans"));
@@ -2694,5 +2759,37 @@ mod tests {
         assert!(!is_cjk_target_lang("de"));
         assert!(!is_cjk_target_lang("es"));
         assert!(!is_cjk_target_lang("ru"));
+    }
+
+    #[test]
+    fn accept_mt_batch_drops_entries_with_broken_mask_tokens() {
+        let matcher = Matcher::new(vec![Term::new("Holy Nation", "圣国")]);
+        let masker = Masker::default_mod_placeholders();
+        let sources = ["Holy Nation {0}", "Holy Nation {0}", "Plain text"];
+        let masked: Vec<_> = sources
+            .iter()
+            .map(|src| masker.mask(src, MaskStyle::Brackets))
+            .collect();
+        let pairs: Vec<(String, Vec<(String, String)>)> = masked
+            .iter()
+            .map(|m| mask_proper_noun_terms(&m.text, &matcher))
+            .collect();
+        // Healthy entry restores both token layers; the second entry lost its
+        // placeholder token and must be dropped, not accepted with raw tokens.
+        let healthy = pairs[0].0.replace("Holy Nation", "圣国");
+        let broken = pairs[1].0.replace("⟦0⟧", "");
+        let (results, restore_failed) = accept_mt_batch(
+            vec![healthy, broken, "纯文本".into()],
+            &masked,
+            &pairs,
+            MaskStyle::Brackets,
+            &matcher,
+            |i| sources[i],
+        );
+        assert!(restore_failed);
+        assert_eq!(results.len(), 2);
+        assert!(results[&0].0.contains("圣国") && results[&0].0.contains("{0}"));
+        assert!(!results.contains_key(&1));
+        assert_eq!(results[&2].0, "纯文本");
     }
 }

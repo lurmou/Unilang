@@ -68,12 +68,22 @@ fn load_config(data_dir: &Path) -> SyncConfig {
 fn save_config(data_dir: &Path, cfg: &SyncConfig) -> Result<(), ApiError> {
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    std::fs::write(config_path(data_dir), json).map_err(|e| {
+    // 配置里有会话 cookie/token：先写同目录临时文件再 rename 替换，
+    // 避免原地截断写到一半崩溃后配置损坏、被 load_config 当作未登录。
+    let path = config_path(data_dir);
+    let tmp = data_dir.join("cloud_sync.json.tmp");
+    let fail = |e: std::io::Error| {
         ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("保存同步配置失败：{e}"),
         )
-    })
+    };
+    std::fs::write(&tmp, json).map_err(fail)?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(fail(e));
+    }
+    Ok(())
 }
 
 fn normalize_url(raw: &str) -> Result<String, ApiError> {
@@ -198,6 +208,28 @@ fn attach_auth(req: reqwest::RequestBuilder, cfg: &SyncConfig) -> reqwest::Reque
     }
 }
 
+/// 下次同步的 `since`：水位线往回退 5 秒重叠，边界同秒的变更靠 LWW 幂等吸收。
+fn since_for(last_sync_at: i64) -> i64 {
+    if last_sync_at > 5 {
+        last_sync_at - 5
+    } else {
+        0
+    }
+}
+
+/// 同步成功后推进到的水位线：本地导出快照的时刻（`export_sync_bundle` 开头取的
+/// 本机时间），不是同步完成时刻、更不是远端回的 `server_time`。
+///
+/// 下次 push 用 `since` 过滤本机 `updated_at`（本机时钟打的戳），水位线必须和它
+/// 同一时钟域、且钉在快照开始：同步进行中途的本地编辑不在本次包里，若水位线取
+/// 完成时刻（同步超过 5 秒重叠窗）或远端时钟（远端快几十秒），这些编辑的
+/// `updated_at` 永远 `<= since`，之后再也不会被推送，且没有任何报错。
+/// 取快照时刻则中途编辑 `updated_at` 必大于下次 `since`，下一轮必然带上；
+/// 代价只是重叠窗内重复推送，LWW 应用幂等。
+fn next_last_sync_at(local_export_server_time: i64) -> i64 {
+    local_export_server_time
+}
+
 /// 双向增量同步：先把本地变更 push 到中转服务端，再 pull 远端变更合并回本地。
 pub(crate) async fn sync_now(State(st): S) -> R<Value> {
     let mut cfg = load_config(&st.data_dir);
@@ -207,11 +239,7 @@ pub(crate) async fn sync_now(State(st): S) -> R<Value> {
             "请先登录同步服务端".into(),
         ));
     }
-    let since = if cfg.last_sync_at > 5 {
-        cfg.last_sync_at - 5
-    } else {
-        0
-    };
+    let since = since_for(cfg.last_sync_at);
 
     // 1. 导出本地增量
     let local_bundle = db_read(&st, move |s, _| Ok(s.export_sync_bundle(since)?)).await?;
@@ -268,7 +296,8 @@ pub(crate) async fn sync_now(State(st): S) -> R<Value> {
         .json()
         .await
         .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("解析拉取数据失败：{e}")))?;
-    let new_sync_at = remote_bundle.server_time.max(push_stats.server_time);
+    // 水位线取本地导出快照时刻（见 next_last_sync_at），不用远端回的 server_time。
+    let new_sync_at = next_last_sync_at(local_bundle.server_time);
 
     // 4. 合并回本地
     let pull_stats = db(&st, move |s, _| Ok(s.apply_sync_bundle(&remote_bundle)?)).await?;
@@ -300,4 +329,53 @@ pub(crate) async fn sync_now(State(st): S) -> R<Value> {
         "last_sync_at": new_sync_at,
         "summary": summary,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_config_replaces_existing_and_keeps_old_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SyncConfig {
+            server_url: "https://example.invalid".into(),
+            cookie: "unilang_session=abc".into(),
+            last_sync_at: 42,
+            ..Default::default()
+        };
+        assert!(save_config(dir.path(), &cfg).is_ok()); // ApiError 无 Debug，不能 unwrap
+        let loaded = load_config(dir.path());
+        assert_eq!(loaded.cookie, "unilang_session=abc");
+        assert_eq!(loaded.last_sync_at, 42);
+        assert!(!dir.path().join("cloud_sync.json.tmp").exists());
+
+        // 临时路径被目录占用时保存失败，已有配置（含凭据）必须原样保留，
+        // 不能被截断成损坏 JSON 后被当作未登录。
+        std::fs::create_dir(dir.path().join("cloud_sync.json.tmp")).unwrap();
+        let newer = SyncConfig {
+            last_sync_at: 99,
+            ..cfg.clone()
+        };
+        assert!(save_config(dir.path(), &newer).is_err());
+        assert_eq!(load_config(dir.path()).last_sync_at, 42);
+    }
+
+    #[test]
+    fn watermark_is_local_snapshot_time_not_completion_or_remote_clock() {
+        let t = 1_700_000_000; // 本地导出快照时刻
+        // 健康形态：无中途编辑、时钟一致，水位线推进到快照时刻，下次带 5 秒重叠。
+        assert_eq!(next_last_sync_at(t), t);
+        assert_eq!(since_for(t), t - 5);
+        // 首次同步没有水位线：全量。
+        assert_eq!(since_for(0), 0);
+        // 同步耗时 30 秒、第 2 秒有本地编辑：编辑不在本次包里，
+        // 下次 since 必须小于编辑时刻，否则永远推不出去。
+        let edit_during_sync = t + 2;
+        assert!(edit_during_sync > since_for(next_last_sync_at(t)));
+        // 远端时钟快 60 秒也不影响：水位线只认本地快照时刻，
+        // 同步后 10 秒的本地编辑下次仍会被推送。
+        let edit_after_sync = t + 10;
+        assert!(edit_after_sync > since_for(next_last_sync_at(t)));
+    }
 }

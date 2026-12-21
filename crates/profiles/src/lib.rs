@@ -124,6 +124,36 @@ pub struct Rule {
 }
 
 impl Rule {
+    /// 由原文相对路径推导译文相对路径（`/` 分隔）。
+    ///
+    /// `rename.from` 是语言标记而非任意子串：目录段只在整段相等时替换
+    /// （`English/Items.xml` → `ChineseSimplified/Items.xml`，但
+    /// `EnglishTexts/English.xml` 的目录名不改）；文件名段只替换有边界的
+    /// 标记（分隔符 `_-.`、驼峰大小写转换或数字相邻），如
+    /// `x_l_english.yml`、`EnglishFoo.xml`。含 `/` 的 `from`
+    /// （如 `locales/en.json`）本身已是路径片段，保持原样替换。
+    pub fn target_for(&self, rel: &str) -> String {
+        if self.rename_from.contains('/') {
+            return rel.replace(&self.rename_from, &self.rename_to);
+        }
+        let segs: Vec<&str> = rel.split('/').collect();
+        segs.iter()
+            .enumerate()
+            .map(|(i, seg)| {
+                if i + 1 < segs.len() {
+                    if *seg == self.rename_from {
+                        self.rename_to.clone()
+                    } else {
+                        seg.to_string()
+                    }
+                } else {
+                    replace_token(seg, &self.rename_from, &self.rename_to)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
     /// 新建目标文件时的初始内容。
     pub fn template(&self) -> Option<&str> {
         match (&self.target_template, self.format) {
@@ -142,6 +172,46 @@ pub struct Discovered {
     pub rule: usize,
     pub source_rel: String,
     pub target_rel: String,
+}
+
+/// 只替换文件名里有词边界的 `from` 标记：相邻字符为分隔符 `_-.`、数字，
+/// 或大小写转换（`EnglishFoo`、`fooEnglish`）时才算标记的一部分。
+fn replace_token(s: &str, from: &str, to: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    let mut prev_char: Option<char> = None;
+    while let Some(pos) = rest.find(from) {
+        let prev = if pos > 0 {
+            rest[..pos].chars().next_back()
+        } else {
+            prev_char
+        };
+        let after = &rest[pos + from.len()..];
+        let next = after.chars().next();
+        let prev_ok = match prev {
+            None => true,
+            Some(c) => {
+                matches!(c, '_' | '-' | '.')
+                    || (c.is_lowercase()
+                        && from.chars().next().is_some_and(|f| f.is_uppercase()))
+            }
+        };
+        let next_ok = match next {
+            None => true,
+            Some(c) => {
+                matches!(c, '_' | '-' | '.')
+                    || c.is_ascii_digit()
+                    || (c.is_uppercase()
+                        && from.chars().next_back().is_some_and(|f| f.is_lowercase()))
+            }
+        };
+        out.push_str(&rest[..pos]);
+        out.push_str(if prev_ok && next_ok { to } else { from });
+        prev_char = from.chars().next_back();
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn build_globs(file: &str, pats: &[String]) -> Result<GlobSet, ProfileError> {
@@ -245,7 +315,7 @@ impl Profile {
                 .replace('\\', "/");
             for (i, rule) in self.rules.iter().enumerate() {
                 if rule.include.is_match(&rel) && !rule.exclude.is_match(&rel) {
-                    let mut target = rel.replace(&rule.rename_from, &rule.rename_to);
+                    let mut target = rule.target_for(&rel);
                     if let Some(want) = &rule.target_lang_attr
                         && !root.join(&target).exists()
                         && let Some(found) = find_by_lang(root, &rel, want)
@@ -400,6 +470,7 @@ mod tests {
             "Content/Texts/English.xml",
             "Content/Texts/ChineseSimplified.xml",
             "bin/Content/Texts/English.xml",
+            "EnglishTexts/English.xml",
         ] {
             let p = dir.join(f);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -410,11 +481,77 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(
             found,
-            vec![Discovered {
-                rule: 0,
-                source_rel: "Content/Texts/English.xml".into(),
-                target_rel: "Content/Texts/ChineseSimplified.xml".into(),
-            }]
+            vec![
+                Discovered {
+                    rule: 0,
+                    source_rel: "Content/Texts/English.xml".into(),
+                    target_rel: "Content/Texts/ChineseSimplified.xml".into(),
+                },
+                Discovered {
+                    rule: 0,
+                    source_rel: "EnglishTexts/English.xml".into(),
+                    target_rel: "EnglishTexts/ChineseSimplified.xml".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rename_replaces_tokens_not_substrings() {
+        let r = Registry::builtin().unwrap();
+        let b = &r.get("barotrauma").unwrap().rules[0];
+        // 健康形态：文件名、整段目录、目录+文件名、驼峰与下划线后缀。
+        assert_eq!(
+            b.target_for("Content/Texts/English.xml"),
+            "Content/Texts/ChineseSimplified.xml"
+        );
+        assert_eq!(
+            b.target_for("Content/Texts/English/Items.xml"),
+            "Content/Texts/ChineseSimplified/Items.xml"
+        );
+        assert_eq!(
+            b.target_for("Content/Texts/English/English.xml"),
+            "Content/Texts/ChineseSimplified/ChineseSimplified.xml"
+        );
+        assert_eq!(
+            b.target_for("Texts/EnglishFoo.xml"),
+            "Texts/ChineseSimplifiedFoo.xml"
+        );
+        assert_eq!(
+            b.target_for("Texts/English_Foo.xml"),
+            "Texts/ChineseSimplified_Foo.xml"
+        );
+        // 目录名只是含语言词子串时不改，只改文件名标记。
+        assert_eq!(
+            b.target_for("EnglishTexts/English.xml"),
+            "EnglishTexts/ChineseSimplified.xml"
+        );
+        assert_eq!(
+            b.target_for("MyEnglishMod/Texts/English.xml"),
+            "MyEnglishMod/Texts/ChineseSimplified.xml"
+        );
+        let s = &r.get("stellaris").unwrap().rules[0];
+        assert_eq!(
+            s.target_for("localisation/english/x_l_english.yml"),
+            "localisation/simp_chinese/x_l_simp_chinese.yml"
+        );
+        assert_eq!(
+            s.target_for("localisation/x_l_english.yml"),
+            "localisation/x_l_simp_chinese.yml"
+        );
+        assert_eq!(
+            s.target_for("english_patch/localisation/english/x_l_english.yml"),
+            "english_patch/localisation/simp_chinese/x_l_simp_chinese.yml"
+        );
+        let m = &r.get("minecraft").unwrap().rules[0];
+        assert_eq!(
+            m.target_for("assets/mod/lang/en_us.json"),
+            "assets/mod/lang/zh_cn.json"
+        );
+        let a = &r.get("app-json").unwrap().rules[0];
+        assert_eq!(
+            a.target_for("renderer/locales/en.json"),
+            "renderer/locales/zh.json"
         );
     }
 
