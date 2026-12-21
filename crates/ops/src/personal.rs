@@ -269,7 +269,7 @@ pub fn sync(
             .map(|f| Discovered {
                 rule: 0,
                 source_rel: f.clone(),
-                target_rel: f.replace(&rule.rename_from, &rule.rename_to),
+                target_rel: rule.target_for(f),
             })
             .filter(|d| d.target_rel != d.source_rel)
             .collect();
