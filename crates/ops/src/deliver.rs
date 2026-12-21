@@ -31,17 +31,47 @@ pub struct MirrorOptions {
 }
 
 fn backup(file: &Path, dir: &Path) -> Result<PathBuf> {
-    std::fs::create_dir_all(dir).with_context(|| format!("创建 {}", dir.display()))?;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
+    backup_at(file, dir, ts)
+}
+
+/// 备份到平铺的备份目录：多个资源常同名（如各子目录的 `SimplifiedChinese.xml`），
+/// 同一毫秒内先后备份时追加序号并以独占方式创建，绝不覆盖已有备份。
+fn backup_at(file: &Path, dir: &Path, ts: u128) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir).with_context(|| format!("创建 {}", dir.display()))?;
     let name = file
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
-    let dest = dir.join(format!("{name}.{ts}.bak"));
-    std::fs::copy(file, &dest).with_context(|| format!("备份 {}", file.display()))?;
+    let mut seq = 0u32;
+    let (dest, mut out) = loop {
+        let dest = if seq == 0 {
+            dir.join(format!("{name}.{ts}.bak"))
+        } else {
+            dir.join(format!("{name}.{ts}.{seq}.bak"))
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+        {
+            Ok(f) => break (dest, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => seq += 1,
+            Err(e) => {
+                return Err(e).with_context(|| format!("备份 {}", file.display()));
+            }
+        }
+    };
+    let copied = std::fs::File::open(file)
+        .and_then(|mut src| std::io::copy(&mut src, &mut out));
+    if let Err(e) = copied {
+        drop(out);
+        let _ = std::fs::remove_file(&dest);
+        return Err(e).with_context(|| format!("备份 {}", file.display()));
+    }
     Ok(dest)
 }
 
@@ -426,5 +456,22 @@ mod tests {
         assert!(md.contains("| `b` | Bed | 床 | 睡床 第二行 |"), "{md}");
         let (_, st2) = changelog(&s, id, Against::LastDelivery, true).unwrap();
         assert_eq!((st2.added, st2.modified), (0, 0), "刚交过稿：没有新改动");
+    }
+
+    #[test]
+    fn backup_same_millisecond_never_overwrites() {
+        let d = tempfile::tempdir().unwrap();
+        let bk = d.path().join("bk");
+        let mut dests = Vec::new();
+        for (sub, content) in [("a", "first"), ("b", "second")] {
+            let dir = d.path().join(sub);
+            std::fs::create_dir_all(&dir).unwrap();
+            let f = dir.join("SimplifiedChinese.xml");
+            std::fs::write(&f, content).unwrap();
+            dests.push(backup_at(&f, &bk, 1_700_000_000_000).unwrap());
+        }
+        assert_ne!(dests[0], dests[1]);
+        assert_eq!(std::fs::read_to_string(&dests[0]).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(&dests[1]).unwrap(), "second");
     }
 }
