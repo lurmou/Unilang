@@ -183,7 +183,14 @@ pub(crate) fn write(text: &str, updates: &[(String, String)]) -> Result<WriteOut
     let mut inserts = Vec::new();
     let mut updated = 0usize;
 
+    let mut seen = HashSet::new();
     for (k, v) in updates {
+        // 同一个 key 出现多次时只取第一次（与 json/xml 写回一致）：
+        // 重复已有 key 会生成同区间双 splice，第二次替换切进新值中间
+        // 甚至吃掉闭合引号与注释；重复新 key 会插入两条同名条目。
+        if !seen.insert(k.as_str()) {
+            continue;
+        }
         if let Some(range) = doc.value_ranges.get(k) {
             if existing
                 .get(k.as_str())
@@ -296,5 +303,49 @@ mod tests {
         let out = write(src, &[("k2".into(), r#"a\"b"#.into())]).unwrap();
         let reparsed = parse(&out.text).unwrap();
         assert_eq!(reparsed.entries[1].value, r#"a\"b"#);
+    }
+
+    #[test]
+    fn write_duplicate_update_keys_first_wins() {
+        // 重复已有 key：只取第一次，闭合引号与注释不被第二次 splice 吃掉。
+        let src = "l_english:\n k:0 \"old\" # c\n";
+        let out = write(
+            src,
+            &[("k".into(), "x".into()), ("k".into(), "yy".into())],
+        )
+        .unwrap();
+        assert_eq!(out.updated, 1);
+        assert_eq!(out.text, "l_english:\n k:0 \"x\" # c\n");
+
+        // 多字节首值同样只替换一次，不切进字符中间。
+        let out = write(
+            src,
+            &[("k".into(), "红色激光".into()), ("k".into(), "蓝".into())],
+        )
+        .unwrap();
+        assert_eq!(out.updated, 1);
+        assert_eq!(parse(&out.text).unwrap().entries[0].value, "红色激光");
+
+        // 重复新 key：只插入一条。
+        let out = write(
+            src,
+            &[("n".into(), "甲".into()), ("n".into(), "乙".into())],
+        )
+        .unwrap();
+        assert_eq!(out.inserted, 1);
+        let reparsed = parse(&out.text).unwrap();
+        assert_eq!(reparsed.entries.len(), 2);
+        assert!(reparsed.duplicates.is_empty());
+        assert_eq!(reparsed.entries[1].value, "甲");
+
+        // 健康形态：唯一 key 的更新与新增原样保留。
+        let out = write(
+            src,
+            &[("k".into(), "红色".into()), ("n".into(), "新".into())],
+        )
+        .unwrap();
+        assert_eq!((out.updated, out.inserted), (1, 1));
+        assert!(out.text.contains("k:0 \"红色\" # c"));
+        assert!(out.text.contains(" n:0 \"新\"\n"));
     }
 }
