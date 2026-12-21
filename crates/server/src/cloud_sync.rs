@@ -68,12 +68,22 @@ fn load_config(data_dir: &Path) -> SyncConfig {
 fn save_config(data_dir: &Path, cfg: &SyncConfig) -> Result<(), ApiError> {
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    std::fs::write(config_path(data_dir), json).map_err(|e| {
+    // 配置里有会话 cookie/token：先写同目录临时文件再 rename 替换，
+    // 避免原地截断写到一半崩溃后配置损坏、被 load_config 当作未登录。
+    let path = config_path(data_dir);
+    let tmp = data_dir.join("cloud_sync.json.tmp");
+    let fail = |e: std::io::Error| {
         ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("保存同步配置失败：{e}"),
         )
-    })
+    };
+    std::fs::write(&tmp, json).map_err(fail)?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(fail(e));
+    }
+    Ok(())
 }
 
 fn normalize_url(raw: &str) -> Result<String, ApiError> {
@@ -300,4 +310,35 @@ pub(crate) async fn sync_now(State(st): S) -> R<Value> {
         "last_sync_at": new_sync_at,
         "summary": summary,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_config_replaces_existing_and_keeps_old_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SyncConfig {
+            server_url: "https://example.invalid".into(),
+            cookie: "unilang_session=abc".into(),
+            last_sync_at: 42,
+            ..Default::default()
+        };
+        assert!(save_config(dir.path(), &cfg).is_ok()); // ApiError 无 Debug，不能 unwrap
+        let loaded = load_config(dir.path());
+        assert_eq!(loaded.cookie, "unilang_session=abc");
+        assert_eq!(loaded.last_sync_at, 42);
+        assert!(!dir.path().join("cloud_sync.json.tmp").exists());
+
+        // 临时路径被目录占用时保存失败，已有配置（含凭据）必须原样保留，
+        // 不能被截断成损坏 JSON 后被当作未登录。
+        std::fs::create_dir(dir.path().join("cloud_sync.json.tmp")).unwrap();
+        let newer = SyncConfig {
+            last_sync_at: 99,
+            ..cfg.clone()
+        };
+        assert!(save_config(dir.path(), &newer).is_err());
+        assert_eq!(load_config(dir.path()).last_sync_at, 42);
+    }
 }
