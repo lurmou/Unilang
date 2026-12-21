@@ -72,23 +72,32 @@ pub fn placeholders(store: &Store, reg: &Registry, unit_id: i64) -> Result<Vec<S
     let (mod_id, _, v) = load(store, unit_id)?;
     let m = store.get_mod(mod_id)?.context("条目所属的 mod 不存在")?;
     let profile = reg.get(&m.game_id)?;
-    let mut hits: Vec<(usize, String)> = profile
-        .placeholders
+    Ok(placeholder_list(&v.source, &profile.placeholders))
+}
+
+/// 原文里的占位符（按出现顺序去重）。多个模式命中重叠时与遮罩层同一口径：
+/// 先出现者优先、同起点取更长者。否则 `{{name}}` 会同时列出内层 `{name}`，
+/// 界面编号插入会把不存在的单层形态插进译文。
+fn placeholder_list(source: &str, pats: &[regex::Regex]) -> Vec<String> {
+    let mut hits: Vec<(usize, usize, &str)> = pats
         .iter()
-        .flat_map(|re| {
-            re.find_iter(&v.source)
-                .map(|h| (h.start(), h.as_str().to_owned()))
-                .collect::<Vec<_>>()
-        })
+        .flat_map(|re| re.find_iter(source))
+        .filter(|h| h.end() > h.start())
+        .map(|h| (h.start(), h.end(), h.as_str()))
         .collect();
-    hits.sort();
+    hits.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     let mut out: Vec<String> = Vec::new();
-    for (_, h) in hits {
-        if !out.contains(&h) {
-            out.push(h);
+    let mut covered_until = 0;
+    for (start, end, hit) in hits {
+        if start < covered_until {
+            continue;
+        }
+        covered_until = end;
+        if !out.iter().any(|h| h == hit) {
+            out.push(hit.to_owned());
         }
     }
-    Ok(out)
+    out
 }
 
 fn apply(
@@ -178,6 +187,23 @@ pub fn set_doubt(store: &mut Store, unit_id: i64, on: bool, actor: &str) -> Resu
 mod tests {
     use super::*;
     use unilang_core::State;
+
+    #[test]
+    fn placeholder_list_drops_nested_pattern_hits() {
+        let pats = vec![
+            regex::Regex::new(r"\{\{[^}]+\}\}").unwrap(),
+            regex::Regex::new(r"\{[A-Za-z0-9_]+\}").unwrap(),
+        ];
+        // 嵌套：只列外层；相邻单/双层都列；重复去重、按出现顺序。
+        assert_eq!(placeholder_list("Hello {{name}}", &pats), vec!["{{name}}"]);
+        assert_eq!(
+            placeholder_list("{a} {{b}} {a}", &pats),
+            vec!["{a}", "{{b}}"]
+        );
+        // 健康对照：无占位符与普通单层不变。
+        assert!(placeholder_list("Hello", &pats).is_empty());
+        assert_eq!(placeholder_list("Hi {name}", &pats), vec!["{name}"]);
+    }
 
     #[test]
     fn edit_review_finalize_flow_with_qa() {

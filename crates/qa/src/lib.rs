@@ -106,11 +106,25 @@ pub struct Options {
 }
 
 fn placeholders(text: &str, pats: &[Regex]) -> BTreeMap<String, usize> {
+    // 多个模式可命中同一占位符的内外层（如 app-json 的 `{{name}}` 同时被
+    // `\{\{[^}]+\}\}` 与 `\{[A-Za-z0-9_]+\}` 命中内层 `{name}`）。
+    // 与遮罩层同一口径：先出现者优先、同起点取更长者，重叠命中只算一次，
+    // 否则一个占位符会被计成两个，detail 也会报出原文里不存在的内层形态。
+    let mut hits: Vec<(usize, usize, &str)> = pats
+        .iter()
+        .flat_map(|re| re.find_iter(text))
+        .filter(|h| h.end() > h.start())
+        .map(|h| (h.start(), h.end(), h.as_str()))
+        .collect();
+    hits.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     let mut m = BTreeMap::new();
-    for re in pats {
-        for hit in re.find_iter(text) {
-            *m.entry(hit.as_str().to_owned()).or_insert(0) += 1;
+    let mut covered_until = 0;
+    for (start, end, hit) in hits {
+        if start < covered_until {
+            continue;
         }
+        covered_until = end;
+        *m.entry(hit.to_owned()).or_insert(0) += 1;
     }
     m
 }
@@ -612,6 +626,37 @@ mod tests {
         let pats = vec![Regex::new(r"%(\d+\$)?[sd]").unwrap()];
         let src = vec![e("a", "%1$s has %2$d", 1)];
         let tgt = vec![e("a", "%2$d 个属于 %1$s", 1)];
+        assert!(check(&src, &tgt, &[], &pats, None, Options::default()).is_empty());
+    }
+
+    #[test]
+    fn nested_placeholder_patterns_count_once() {
+        // app-json 的两条模式：`{{name}}` 的内层 `{name}` 不是第二个占位符。
+        let pats = vec![
+            Regex::new(r"\{\{[^}]+\}\}").unwrap(),
+            Regex::new(r"\{[A-Za-z0-9_]+\}").unwrap(),
+        ];
+        assert_eq!(
+            placeholders("Hello {{name}}", &pats),
+            BTreeMap::from([("{{name}}".to_owned(), 1)])
+        );
+        // 相邻的单层与双层各算一个；重复出现按次数计。
+        assert_eq!(
+            placeholders("{a} {{b}} {{b}}", &pats),
+            BTreeMap::from([
+                ("{a}".to_owned(), 1),
+                ("{{b}}".to_owned(), 2),
+            ])
+        );
+        // 译文把双层写成单层仍是真不匹配，detail 只报真实形态。
+        let src = vec![e("a", "Hello {{name}}", 1)];
+        let tgt = vec![e("a", "你好 {name}", 1)];
+        let f = check(&src, &tgt, &[], &pats, None, Options::default());
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].kind, Kind::PlaceholderMismatch);
+        assert!(f[0].detail.contains("{{name}}"), "{}", f[0].detail);
+        // 健康对照：原样保留双层不报错。
+        let tgt = vec![e("a", "你好 {{name}}", 1)];
         assert!(check(&src, &tgt, &[], &pats, None, Options::default()).is_empty());
     }
 
