@@ -141,7 +141,14 @@ pub(crate) fn write(text: &str, updates: &[(String, String)]) -> Result<WriteOut
     let mut updated = 0usize;
     let mut inserted = 0usize;
 
+    let mut seen = HashSet::new();
     for (k, v) in updates {
+        // 同一个 key 出现多次时只取第一次（与 json/xml 写回一致）：
+        // 重复已有 key 会生成同区间双 splice，第二次替换切进新值中间
+        // 甚至吃掉后续内容；重复新 key 会插入两条同名条目。
+        if !seen.insert(k.as_str()) {
+            continue;
+        }
         let clean_v = v.replace('\r', "").replace('\n', "\\n");
         if let Some((range, quoted)) = doc.value_ranges.get(k) {
             if existing
@@ -430,5 +437,52 @@ mod tests {
             reparsed_keys(&out.text),
             ["Items.sword", "Quests.intro"]
         );
+    }
+
+    #[test]
+    fn write_duplicate_update_keys_first_wins() {
+        // 重复已有 key：只取第一次，后续行不被第二次 splice 吃掉。
+        let src = "[Items]\nsword=Iron\nshield=Oak\n";
+        let out = write(
+            src,
+            &[
+                ("Items.sword".into(), "x".into()),
+                ("Items.sword".into(), "yy".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out.updated, 1);
+        let reparsed = parse(&out.text).unwrap();
+        assert_eq!(reparsed.entries[0].value, "x");
+        assert_eq!(reparsed.entries[1].value, "Oak");
+
+        // 重复新 key：只插入一条。
+        let out = write(
+            src,
+            &[
+                ("Items.bow".into(), "甲".into()),
+                ("Items.bow".into(), "乙".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out.inserted, 1);
+        let reparsed = parse(&out.text).unwrap();
+        assert_eq!(reparsed.entries.len(), 3);
+        assert!(reparsed.duplicates.is_empty());
+        assert_eq!(reparsed.entries[2].value, "甲");
+
+        // 健康形态：唯一 key 的更新与新增原样保留。
+        let out = write(
+            src,
+            &[
+                ("Items.sword".into(), "钢剑".into()),
+                ("Items.bow".into(), "长弓".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!((out.updated, out.inserted), (1, 1));
+        let reparsed = parse(&out.text).unwrap();
+        assert_eq!(reparsed.entries[0].value, "钢剑");
+        assert_eq!(reparsed.entries[2].value, "长弓");
     }
 }
