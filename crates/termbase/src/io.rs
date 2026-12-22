@@ -273,7 +273,10 @@ fn read_json_glossary(trimmed: &str) -> Result<Vec<Term>, TermIoError> {
 
 /// 读取 TBX：每个 `<termEntry>`（或 TBX v3 的 `<conceptEntry>`）里，
 /// 取 `source_lang` 的第一个 `<term>` 作原文、`target_lang` 的第一个 `<term>` 作译文。
-/// 语言比较前先做 `unilang_core` 风格的小写与 `_`→`-` 处理，并接受前缀匹配（`zh` 匹配 `zh-CN`）。
+/// 语言比较前两侧都经 `unilang_core::lang::canonical` 归一：调用方传的是规范标签
+/// （简体为 `zh-Hans`、繁体为 `zh-Hant`），TBX 文件里却常见地区写法
+/// （`zh-CN`/`zh-TW`/`zh-HK`），只做小写与 `_`→`-` 时前缀匹配不上，译文会被整条丢掉。
+/// 归一后仍接受前缀匹配，兜住 `de` 对 `de-AT`、`pt` 对 `pt-BR` 这类地区变体。
 pub fn read_tbx(
     text: &str,
     source_lang: &str,
@@ -282,7 +285,8 @@ pub fn read_tbx(
     use quick_xml::Reader;
     use quick_xml::events::Event;
 
-    let norm = |s: &str| s.trim().to_ascii_lowercase().replace('_', "-");
+    // canonical 的输出带规范大小写（zh-Hans/pt-BR），比较前统一小写。
+    let norm = |s: &str| unilang_core::lang::canonical(s).to_ascii_lowercase();
     let (sl, tl) = (norm(source_lang), norm(target_lang));
     let lang_is = |have: &str, want: &str| {
         have == want
@@ -401,6 +405,50 @@ mod tests {
                 Term::new("Storage Bus", "存储总线"),
                 Term::new("Reactor & Core", "")
             ]
+        );
+    }
+
+    #[test]
+    fn tbx_matches_canonical_tags_against_regional_file_tags() {
+        // 调用方（ops::terms::Langs）传规范标签 zh-Hans/zh-Hant，文件里是地区写法。
+        let tbx = r#"<?xml version="1.0"?>
+<martif type="TBX-Basic"><text><body>
+<termEntry id="1">
+  <langSet xml:lang="en-US"><tig><term>Storage Bus</term></tig></langSet>
+  <langSet xml:lang="zh-CN"><tig><term>存储总线</term></tig></langSet>
+</termEntry>
+<termEntry id="2">
+  <langSet xml:lang="en"><tig><term>Reactor</term></tig></langSet>
+  <langSet xml:lang="zh-TW"><tig><term>反應爐</term></tig></langSet>
+</termEntry>
+<termEntry id="3">
+  <langSet xml:lang="en-GB"><tig><term>Coilgun</term></tig></langSet>
+  <langSet xml:lang="zh"><tig><term>电磁枪</term></tig></langSet>
+</termEntry>
+</body></text></martif>"#;
+        // 简体：zh-CN 与裸 zh 都归一到 zh-Hans；zh-TW 是繁体，不串进来。
+        let hans = read_tbx(tbx, "en", "zh-Hans").unwrap();
+        assert_eq!(
+            hans,
+            vec![
+                Term::new("Storage Bus", "存储总线"),
+                Term::new("Reactor", ""),
+                Term::new("Coilgun", "电磁枪"),
+            ]
+        );
+        // 繁体：zh-TW 归一到 zh-Hant；裸 zh 按规范口径是简体，不再被前缀误认成繁体。
+        let hant = read_tbx(tbx, "en", "zh-Hant").unwrap();
+        assert_eq!(hant[1], Term::new("Reactor", "反應爐"));
+        assert_eq!(hant[0].target, "");
+        assert_eq!(hant[2].target, "");
+        // 健康对照：文件与调用方同为规范写法、地区变体前缀兜底，都不变。
+        let de = r#"<martif><text><body><termEntry>
+  <langSet xml:lang="de-AT"><tig><term>Reaktor</term></tig></langSet>
+  <langSet xml:lang="zh-Hans"><tig><term>反应堆</term></tig></langSet>
+</termEntry></body></text></martif>"#;
+        assert_eq!(
+            read_tbx(de, "de", "zh-Hans").unwrap(),
+            vec![Term::new("Reaktor", "反应堆")]
         );
     }
 
