@@ -126,7 +126,9 @@ impl Store {
         if let Some(q) = f.query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
             if q.chars().count() >= 3 {
                 let phrase = fts_phrase(q);
-                wh.push("(u.id IN (SELECT rowid FROM unit_fts WHERE unit_fts MATCH ?) OR u.id IN (SELECT unit_id FROM translation_fts WHERE translation_fts MATCH ?))".into());
+                // translation_fts 不带 lang 列：回连 translation 按资源目标语言过滤，
+                // 否则同一 unit 的其他语言译文也会命中（短词 instr 路径只看目标语言，两条路径须一致）。
+                wh.push("(u.id IN (SELECT rowid FROM unit_fts WHERE unit_fts MATCH ?) OR u.id IN (SELECT translation_fts.unit_id FROM translation_fts JOIN translation tt ON tt.rowid = translation_fts.rowid WHERE translation_fts MATCH ? AND tt.lang = r.target_lang))".into());
                 args.push(Value::Text(phrase.clone()));
                 args.push(Value::Text(phrase));
             } else {
@@ -705,6 +707,47 @@ mod tests {
         assert_eq!(p2.items.len(), 50);
         assert_eq!(p1.items[49].key, "item.00049");
         assert_eq!(p2.items[0].key, "item.00050");
+    }
+
+    #[test]
+    fn fts_search_only_matches_target_language_translation() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_game("g", "G").unwrap();
+        let m = s.upsert_mod("g", "M", "/m").unwrap();
+        let r = s
+            .upsert_resource(m, 0, "json", "en.json", "zh.json", "en", "zh")
+            .unwrap();
+        let id = s.insert_unit(r, 0, "k1", "Quantum flux", "h").unwrap();
+        let st = Status::NEW.apply(Event::Import).unwrap();
+        s.put_translation(id, "zh", Some("量子通量"), st, Some(Origin::Import))
+            .unwrap();
+        s.put_translation(
+            id,
+            "ja",
+            Some("量子フラックス"),
+            st,
+            Some(Origin::Import),
+        )
+        .unwrap();
+        let search = |q: &str| {
+            s.browse_units(
+                m,
+                &UnitFilter {
+                    query: Some(q.into()),
+                    limit: 100,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .total
+        };
+        // 其他语言译文：FTS 路径（≥3 字符）与短词路径都不得命中。
+        assert_eq!(search("フラックス"), 0);
+        assert_eq!(search("フラ"), 0);
+        // 健康对照：目标语言译文与原文仍可搜到。
+        assert_eq!(search("量子通量"), 1);
+        assert_eq!(search("量子"), 1);
+        assert_eq!(search("Quantum"), 1);
     }
 
     #[test]
