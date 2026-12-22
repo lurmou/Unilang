@@ -1585,6 +1585,19 @@ impl Engine for OpenAiCompat {
     }
     fn fingerprint(&self) -> String {
         let mut fp = format!("openai:{}:{}:p{PROMPT_VERSION}", self.base_url, self.model);
+        // 采样参数（temperature/json_mode/thinking）改变输出，非默认时须进缓存
+        // 指纹；全默认保持旧指纹，存量缓存不失效。auth_header 只影响鉴权，不进。
+        if self.temperature.to_bits() != 0.2f32.to_bits()
+            || !self.json_mode
+            || self.thinking.is_some()
+        {
+            fp.push_str(&format!(
+                ":t{}:j{}:th{}",
+                self.temperature.to_bits(),
+                self.json_mode as u8,
+                self.thinking.as_deref().unwrap_or("")
+            ));
+        }
         if let Some(sp) = &self.custom_prompt {
             let h = unilang_core::hash::source_hash(sp);
             fp.push_str(&format!(":cp{}", &h[..8.min(h.len())]));
@@ -1703,6 +1716,31 @@ mod tests {
         let a = OpenAiCompat::new("x", "http://h".into(), "m1".into(), None).fingerprint();
         let b = OpenAiCompat::new("x", "http://h".into(), "m2".into(), None).fingerprint();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn fingerprint_covers_sampling_params_not_auth_header() {
+        let base = || OpenAiCompat::new("x", "http://h".into(), "m".into(), None);
+        // 改采样参数后不得命中旧参数的翻译缓存。
+        assert_ne!(base().fingerprint(), base().with_temperature(1.0).fingerprint());
+        assert_ne!(base().fingerprint(), base().with_json_mode(false).fingerprint());
+        assert_ne!(
+            base().fingerprint(),
+            base().with_thinking(Some("off".into())).fingerprint()
+        );
+        // 健康形态：同配置指纹稳定，显式写默认值与默认相同（存量缓存不失效）；
+        // 只换鉴权头不失效缓存。
+        assert_eq!(base().fingerprint(), base().fingerprint());
+        assert_eq!(
+            base().fingerprint(),
+            base().with_temperature(0.2).with_json_mode(true).fingerprint()
+        );
+        assert_eq!(
+            base().fingerprint(),
+            base()
+                .with_auth_header(Some("X-Api-Key".into()))
+                .fingerprint()
+        );
     }
 
     #[test]
