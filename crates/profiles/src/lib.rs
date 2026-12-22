@@ -129,8 +129,8 @@ impl Rule {
     /// `rename.from` 是语言标记而非任意子串：目录段只在整段相等时替换
     /// （`English/Items.xml` → `ChineseSimplified/Items.xml`，但
     /// `EnglishTexts/English.xml` 的目录名不改）；文件名段只替换有边界的
-    /// 标记（分隔符 `_-.`、驼峰大小写转换或数字相邻），如
-    /// `x_l_english.yml`、`EnglishFoo.xml`。含 `/` 的 `from`
+    /// 标记（非 ASCII 字母数字相邻、驼峰大小写转换或数字相邻），如
+    /// `x_l_english.yml`、`EnglishFoo.xml`、`English (1).xml`。含 `/` 的 `from`
     /// （如 `locales/en.json`）本身已是路径片段，保持原样替换。
     pub fn target_for(&self, rel: &str) -> String {
         if self.rename_from.contains('/') {
@@ -174,8 +174,21 @@ pub struct Discovered {
     pub target_rel: String,
 }
 
-/// 只替换文件名里有词边界的 `from` 标记：相邻字符为分隔符 `_-.`、数字，
-/// 或大小写转换（`EnglishFoo`、`fooEnglish`）时才算标记的一部分。
+/// 标记一侧是否构成词边界：相邻字符不是 ASCII 字母数字（空格、括号、
+/// `+`、CJK 等都算分隔，不只 `_-.`），或数字与字母相邻，或驼峰大小写
+/// 转换（`EnglishFoo`、`fooEnglish`）。同为 ASCII 字母且无大小写转换时
+/// 是词内子串（`Englishfoo`、`token` 里的 `en`），不算边界。
+fn token_boundary(adjacent: Option<char>, edge: char, before: bool) -> bool {
+    match adjacent {
+        None => true,
+        Some(c) if !c.is_ascii_alphanumeric() || !edge.is_ascii_alphanumeric() => true,
+        Some(c) if c.is_ascii_digit() != edge.is_ascii_digit() => true,
+        Some(c) if before => c.is_lowercase() && edge.is_uppercase(),
+        Some(c) => c.is_uppercase() && edge.is_lowercase(),
+    }
+}
+
+/// 只替换文件名里有词边界的 `from` 标记（见 [`token_boundary`]）。
 fn replace_token(s: &str, from: &str, to: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
@@ -188,23 +201,14 @@ fn replace_token(s: &str, from: &str, to: &str) -> String {
         };
         let after = &rest[pos + from.len()..];
         let next = after.chars().next();
-        let prev_ok = match prev {
-            None => true,
-            Some(c) => {
-                matches!(c, '_' | '-' | '.')
-                    || (c.is_lowercase()
-                        && from.chars().next().is_some_and(|f| f.is_uppercase()))
-            }
-        };
-        let next_ok = match next {
-            None => true,
-            Some(c) => {
-                matches!(c, '_' | '-' | '.')
-                    || c.is_ascii_digit()
-                    || (c.is_uppercase()
-                        && from.chars().next_back().is_some_and(|f| f.is_lowercase()))
-            }
-        };
+        let prev_ok = from
+            .chars()
+            .next()
+            .is_some_and(|edge| token_boundary(prev, edge, true));
+        let next_ok = from
+            .chars()
+            .next_back()
+            .is_some_and(|edge| token_boundary(next, edge, false));
         out.push_str(&rest[..pos]);
         out.push_str(if prev_ok && next_ok { to } else { from });
         prev_char = from.chars().next_back();
@@ -543,10 +547,36 @@ mod tests {
             s.target_for("english_patch/localisation/english/x_l_english.yml"),
             "english_patch/localisation/simp_chinese/x_l_simp_chinese.yml"
         );
+        // 非 `_-.` 分隔符相邻也算边界：`English (1).xml` 这类文件能被
+        // `**/English*.xml` 发现，推导不出译文路径时会被整条跳过。
+        for (src, want) in [
+            ("Texts/English (1).xml", "Texts/ChineseSimplified (1).xml"),
+            ("Texts/English+Patch.xml", "Texts/ChineseSimplified+Patch.xml"),
+            (
+                "Texts/English[Patch].xml",
+                "Texts/ChineseSimplified[Patch].xml",
+            ),
+            ("Texts/English中文.xml", "Texts/ChineseSimplified中文.xml"),
+            ("Texts/2English.xml", "Texts/2ChineseSimplified.xml"),
+            ("Texts/中文English.xml", "Texts/中文ChineseSimplified.xml"),
+            ("Texts/[English].xml", "Texts/[ChineseSimplified].xml"),
+        ] {
+            assert_eq!(b.target_for(src), want, "{src}");
+        }
+        // 健康对照：词内子串仍不替换。
+        assert_eq!(b.target_for("Texts/Englishfoo.xml"), "Texts/Englishfoo.xml");
+        assert_eq!(
+            s.target_for("localisation/fooenglish.yml"),
+            "localisation/fooenglish.yml"
+        );
         let m = &r.get("minecraft").unwrap().rules[0];
         assert_eq!(
             m.target_for("assets/mod/lang/en_us.json"),
             "assets/mod/lang/zh_cn.json"
+        );
+        assert_eq!(
+            m.target_for("assets/mod/lang/xen_us.json"),
+            "assets/mod/lang/xen_us.json"
         );
         let a = &r.get("app-json").unwrap().rules[0];
         assert_eq!(
