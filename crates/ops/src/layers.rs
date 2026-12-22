@@ -484,10 +484,10 @@ pub fn set_working(
         }
         None => None,
     };
-    if let Some(p) = &stored {
-        if !p.is_file() {
-            bail!("工作副本 {} 不是文件", p.display());
-        }
+    if let Some(p) = &stored
+        && !p.is_file()
+    {
+        bail!("工作副本 {} 不是文件", p.display());
     }
     // 预检必须排在清译文/切换路径之前：新工作副本损坏、原文已删或
     // 其他资源文件解析不了时，reimport 会失败；若先 reset 再失败，
