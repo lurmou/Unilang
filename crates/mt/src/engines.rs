@@ -29,6 +29,27 @@ fn bad(msg: impl Into<String>) -> EngineError {
     EngineError::BadResponse(msg.into())
 }
 
+/// 翻译缓存指纹：自定义端点（代理/自建兼容服务）与官方端点译文来源不同，
+/// 不得共用缓存，端点与地域须进指纹；官方默认端点保持旧指纹（地域不改变官方
+/// 服务的译文），存量缓存不失效。id 与密钥不影响译文，不进指纹。
+/// 尾斜杠与无尾斜杠是同一端点。
+fn endpoint_fingerprint(kind: &str, base_url: &str, region: Option<&str>) -> String {
+    let base = base_url.trim_end_matches('/');
+    let official: &[&str] = match kind {
+        "deepl" => &["https://api.deepl.com", "https://api-free.deepl.com"],
+        "microsoft" => &["https://api.cognitive.microsofttranslator.com"],
+        "google-v2" => &["https://translation.googleapis.com"],
+        "tencent-tmt" => &["https://tmt.tencentcloudapi.com"],
+        "baidu" => &["https://fanyi-api.baidu.com"],
+        _ => &[],
+    };
+    if official.contains(&base) {
+        kind.to_owned()
+    } else {
+        format!("{kind}\u{1f}{base}\u{1f}{}", region.unwrap_or(""))
+    }
+}
+
 // ───────────────────────────── DeepL ─────────────────────────────
 
 pub struct DeepL {
@@ -84,7 +105,7 @@ impl Engine for DeepL {
         MaskStyle::XmlTag
     }
     fn fingerprint(&self) -> String {
-        "deepl".into()
+        endpoint_fingerprint("deepl", &self.base_url, None)
     }
     async fn translate(&self, b: &Batch) -> Result<Vec<String>, EngineError> {
         let body = json!({
@@ -159,7 +180,7 @@ impl Engine for Microsoft {
         MaskStyle::XmlTag
     }
     fn fingerprint(&self) -> String {
-        "microsoft".into()
+        endpoint_fingerprint("microsoft", &self.base_url, self.region.as_deref())
     }
     fn max_batch(&self) -> usize {
         100
@@ -247,7 +268,7 @@ impl Engine for Google {
         MaskStyle::XmlTag
     }
     fn fingerprint(&self) -> String {
-        "google-v2".into()
+        endpoint_fingerprint("google-v2", &self.base_url, None)
     }
     fn max_batch(&self) -> usize {
         100
@@ -431,7 +452,7 @@ impl Engine for Tencent {
         MaskStyle::Brackets
     }
     fn fingerprint(&self) -> String {
-        "tencent-tmt".into()
+        endpoint_fingerprint("tencent-tmt", &self.base_url, Some(&self.region))
     }
     fn max_batch(&self) -> usize {
         30
@@ -625,7 +646,7 @@ impl Engine for Baidu {
         MaskStyle::Brackets
     }
     fn fingerprint(&self) -> String {
-        "baidu".into()
+        endpoint_fingerprint("baidu", &self.base_url, None)
     }
     fn max_batch(&self) -> usize {
         20
@@ -679,6 +700,71 @@ mod tests {
             source_lang: "en".into(),
             target_lang: "zh-Hans".into(),
         }
+    }
+
+
+    #[test]
+    fn fingerprint_covers_endpoint_and_region_not_id_or_key() {
+        // 自定义端点与官方端点不得共用翻译缓存。
+        assert_ne!(
+            DeepL::new("a", "k".into(), None).fingerprint(),
+            DeepL::new("a", "k".into(), Some("https://proxy.example".into())).fingerprint()
+        );
+        // 两个自定义端点之间也不得共用缓存。
+        assert_ne!(
+            DeepL::new("a", "k".into(), Some("https://proxy-a.example".into())).fingerprint(),
+            DeepL::new("a", "k".into(), Some("https://proxy-b.example".into())).fingerprint()
+        );
+        assert_ne!(
+            Google::new("a", "k".into(), None).fingerprint(),
+            Google::new("a", "k".into(), Some("https://proxy.example".into())).fingerprint()
+        );
+        assert_ne!(
+            Baidu::new("a", "app".into(), "k".into(), None).fingerprint(),
+            Baidu::new("a", "app".into(), "k".into(), Some("https://proxy.example".into()))
+                .fingerprint()
+        );
+        // 自定义端点下地域改变请求落点，须区分；无地域与有地域也须区分。
+        let custom = || Some("https://proxy.example".to_owned());
+        assert_ne!(
+            Microsoft::new("a", "k".into(), Some("eastasia".into()), custom()).fingerprint(),
+            Microsoft::new("a", "k".into(), Some("westeurope".into()), custom()).fingerprint()
+        );
+        assert_ne!(
+            Microsoft::new("a", "k".into(), None, custom()).fingerprint(),
+            Microsoft::new("a", "k".into(), Some("eastasia".into()), custom()).fingerprint()
+        );
+        assert_ne!(
+            Tencent::new("a", "id".into(), "k".into(), Some("ap-guangzhou".into()), custom())
+                .fingerprint(),
+            Tencent::new("a", "id".into(), "k".into(), Some("ap-shanghai".into()), custom())
+                .fingerprint()
+        );
+        // 健康形态：官方端点保持旧指纹（存量缓存不失效）——免费/付费域名、
+        // 官方端点下换地域、显式写默认端点（含尾斜杠）、换 id/密钥都不变。
+        assert_eq!(
+            DeepL::new("a", "k1".into(), None).fingerprint(),
+            DeepL::new("b", "k2".into(), Some("https://api.deepl.com/".into())).fingerprint()
+        );
+        assert_eq!(
+            DeepL::new("a", "k:fx".into(), None).fingerprint(),
+            DeepL::new("a", "k".into(), None).fingerprint()
+        );
+        assert_eq!(
+            Microsoft::new("a", "k".into(), Some("eastasia".into()), None).fingerprint(),
+            Microsoft::new("a", "k".into(), None, None).fingerprint()
+        );
+        assert_eq!(
+            Tencent::new("a", "id1".into(), "k1".into(), None, None).fingerprint(),
+            Tencent::new(
+                "b",
+                "id2".into(),
+                "k2".into(),
+                Some("ap-guangzhou".into()),
+                Some("https://tmt.tencentcloudapi.com/".into())
+            )
+            .fingerprint()
+        );
     }
 
     #[test]
