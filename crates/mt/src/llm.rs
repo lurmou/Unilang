@@ -970,18 +970,26 @@ impl OpenAiCompat {
 
     /// 发送 chat 请求；上游 400 点名可选参数时剥离后重试一次，
     /// 其余非成功状态按 `classify` 分类返回错误。
+    async fn post_chat_once(
+        &self,
+        url: &str,
+        body: &Value,
+    ) -> Result<reqwest::Response, EngineError> {
+        Ok(apply_auth(
+            self.http.post(url).json(body),
+            self.key.as_deref(),
+            self.auth_header.as_deref(),
+        )
+        .send()
+        .await?)
+    }
+
     async fn post_chat_with_param_fallback(
         &self,
         url: &str,
         body: &mut Value,
     ) -> Result<reqwest::Response, EngineError> {
-        let resp = apply_auth(
-            self.http.post(url).json(&*body),
-            self.key.as_deref(),
-            self.auth_header.as_deref(),
-        )
-        .send()
-        .await?;
+        let resp = self.post_chat_once(url, body).await?;
         if resp.status().is_success() {
             return Ok(resp);
         }
@@ -991,13 +999,7 @@ impl OpenAiCompat {
             && let EngineError::Client { body: ref eb, .. } = err
             && strip_unsupported_params(body, eb)
         {
-            let retry = apply_auth(
-                self.http.post(url).json(&*body),
-                self.key.as_deref(),
-                self.auth_header.as_deref(),
-            )
-            .send()
-            .await?;
+            let retry = self.post_chat_once(url, body).await?;
             if !retry.status().is_success() {
                 return Err(classify(retry, &[402]).await);
             }
