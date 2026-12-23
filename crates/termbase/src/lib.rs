@@ -413,11 +413,11 @@ mod tests {
         assert_eq!(mt.relevant("Core")[0].target, "窄层敏感");
         assert_eq!(mt.relevant("core")[0].target, "全局");
         // 健康对照：两层敏感但形态不同，各管各的。
-        let r = resolve(&[vec![cs("Core", "全局敏感")], vec![cs("CORE", "窄层敏感")]]);
+        let r = resolve(&[vec![cs("Core", "全局敏感")], vec![cs("CoRe", "窄层敏感")]]);
         assert_eq!(r.len(), 2);
         let mt = m(r);
         assert_eq!(mt.exact("Core").map(|t| t.target.as_str()), Some("全局敏感"));
-        assert_eq!(mt.exact("CORE").map(|t| t.target.as_str()), Some("窄层敏感"));
+        assert_eq!(mt.exact("CoRe").map(|t| t.target.as_str()), Some("窄层敏感"));
         // 首尾空白不算另一条术语（与存储层/Matcher 的 trim 口径一致）。
         let r = resolve(&[vec![cs(" Core ", "全局敏感")], vec![Term::new(" core ", "窄层")]]);
         assert_eq!(r.len(), 1);
