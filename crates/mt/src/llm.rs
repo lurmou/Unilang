@@ -736,6 +736,39 @@ fn strip_unsupported_params(body: &mut Value, err_body: &str) -> bool {
     true
 }
 
+
+/// 发送 chat 请求；上游 400 点名可选参数时剥离后重试一次，
+/// 其余非成功状态按 `classify` 分类返回错误。
+async fn post_chat_with_param_fallback(
+    http: &reqwest::Client,
+    url: &str,
+    body: &mut Value,
+    key: Option<&str>,
+    auth_header: Option<&str>,
+) -> Result<reqwest::Response, EngineError> {
+    let resp = apply_auth(http.post(url).json(&*body), key, auth_header)
+        .send()
+        .await?;
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let status = resp.status().as_u16();
+    let err = classify(resp, &[402]).await;
+    if status == 400
+        && let EngineError::Client { body: ref eb, .. } = err
+        && strip_unsupported_params(body, eb)
+    {
+        let retry = apply_auth(http.post(url).json(&*body), key, auth_header)
+            .send()
+            .await?;
+        if !retry.status().is_success() {
+            return Err(classify(retry, &[402]).await);
+        }
+        return Ok(retry);
+    }
+    Err(err)
+}
+
 fn looks_like_refusal(s: &str) -> bool {
     let lower = s.to_lowercase();
     [
@@ -998,38 +1031,14 @@ impl OpenAiCompat {
             }
         }
         let url = format!("{}/chat/completions", self.base_url);
-        let resp = apply_auth(
-            self.http.post(&url).json(&body),
+        let resp = post_chat_with_param_fallback(
+            &self.http,
+            &url,
+            &mut body,
             self.key.as_deref(),
             self.auth_header.as_deref(),
         )
-        .send()
         .await?;
-        let resp = if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let err = classify(resp, &[402]).await;
-            // 若上游不支持思考控制 / response_format 参数导致 400，剥离后重试一次。
-            if status == 400
-                && let EngineError::Client { body: ref eb, .. } = err
-                && strip_unsupported_params(&mut body, eb)
-            {
-                let retry = apply_auth(
-                    self.http.post(&url).json(&body),
-                    self.key.as_deref(),
-                    self.auth_header.as_deref(),
-                )
-                .send()
-                .await?;
-                if !retry.status().is_success() {
-                    return Err(classify(retry, &[402]).await);
-                }
-                retry
-            } else {
-                return Err(err);
-            }
-        } else {
-            resp
-        };
         let v: Value = resp.json().await?;
         let usage = TokenUsage {
             prompt: v["usage"]["prompt_tokens"]
@@ -1176,37 +1185,14 @@ impl OpenAiCompat {
             }
         }
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let resp = apply_auth(
-            self.http.post(&url).json(&body),
+        let resp = post_chat_with_param_fallback(
+            &self.http,
+            &url,
+            &mut body,
             self.key.as_deref(),
             self.auth_header.as_deref(),
         )
-        .send()
         .await?;
-        let resp = if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let err = classify(resp, &[402]).await;
-            if status == 400
-                && let EngineError::Client { body: ref eb, .. } = err
-                && strip_unsupported_params(&mut body, eb)
-            {
-                let retry = apply_auth(
-                    self.http.post(&url).json(&body),
-                    self.key.as_deref(),
-                    self.auth_header.as_deref(),
-                )
-                .send()
-                .await?;
-                if !retry.status().is_success() {
-                    return Err(classify(retry, &[402]).await);
-                }
-                retry
-            } else {
-                return Err(err);
-            }
-        } else {
-            resp
-        };
         let v: Value = resp.json().await?;
         let usage = TokenUsage {
             prompt: v["usage"]["prompt_tokens"]
@@ -1319,37 +1305,14 @@ impl OpenAiCompat {
             }
         }
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let resp = apply_auth(
-            self.http.post(&url).json(&body),
+        let resp = post_chat_with_param_fallback(
+            &self.http,
+            &url,
+            &mut body,
             self.key.as_deref(),
             self.auth_header.as_deref(),
         )
-        .send()
         .await?;
-        let resp = if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let err = classify(resp, &[402]).await;
-            if status == 400
-                && let EngineError::Client { body: ref eb, .. } = err
-                && strip_unsupported_params(&mut body, eb)
-            {
-                let retry = apply_auth(
-                    self.http.post(&url).json(&body),
-                    self.key.as_deref(),
-                    self.auth_header.as_deref(),
-                )
-                .send()
-                .await?;
-                if !retry.status().is_success() {
-                    return Err(classify(retry, &[402]).await);
-                }
-                retry
-            } else {
-                return Err(err);
-            }
-        } else {
-            resp
-        };
         let v: Value = resp.json().await?;
         let usage = TokenUsage {
             prompt: v["usage"]["prompt_tokens"]
@@ -1433,37 +1396,14 @@ impl OpenAiCompat {
             }
         }
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let resp = apply_auth(
-            self.http.post(&url).json(&body),
+        let resp = post_chat_with_param_fallback(
+            &self.http,
+            &url,
+            &mut body,
             self.key.as_deref(),
             self.auth_header.as_deref(),
         )
-        .send()
         .await?;
-        let resp = if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let err = classify(resp, &[402]).await;
-            if status == 400
-                && let EngineError::Client { body: ref eb, .. } = err
-                && strip_unsupported_params(&mut body, eb)
-            {
-                let retry = apply_auth(
-                    self.http.post(&url).json(&body),
-                    self.key.as_deref(),
-                    self.auth_header.as_deref(),
-                )
-                .send()
-                .await?;
-                if !retry.status().is_success() {
-                    return Err(classify(retry, &[402]).await);
-                }
-                retry
-            } else {
-                return Err(err);
-            }
-        } else {
-            resp
-        };
         let v: Value = resp.json().await?;
         let usage = TokenUsage {
             prompt: v["usage"]["prompt_tokens"]
