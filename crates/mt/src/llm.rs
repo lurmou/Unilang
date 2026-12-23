@@ -737,37 +737,6 @@ fn strip_unsupported_params(body: &mut Value, err_body: &str) -> bool {
 }
 
 
-/// 发送 chat 请求；上游 400 点名可选参数时剥离后重试一次，
-/// 其余非成功状态按 `classify` 分类返回错误。
-async fn post_chat_with_param_fallback(
-    http: &reqwest::Client,
-    url: &str,
-    body: &mut Value,
-    key: Option<&str>,
-    auth_header: Option<&str>,
-) -> Result<reqwest::Response, EngineError> {
-    let resp = apply_auth(http.post(url).json(&*body), key, auth_header)
-        .send()
-        .await?;
-    if resp.status().is_success() {
-        return Ok(resp);
-    }
-    let status = resp.status().as_u16();
-    let err = classify(resp, &[402]).await;
-    if status == 400
-        && let EngineError::Client { body: ref eb, .. } = err
-        && strip_unsupported_params(body, eb)
-    {
-        let retry = apply_auth(http.post(url).json(&*body), key, auth_header)
-            .send()
-            .await?;
-        if !retry.status().is_success() {
-            return Err(classify(retry, &[402]).await);
-        }
-        return Ok(retry);
-    }
-    Err(err)
-}
 
 fn looks_like_refusal(s: &str) -> bool {
     let lower = s.to_lowercase();
@@ -999,6 +968,44 @@ impl OpenAiCompat {
         (sys, user)
     }
 
+    /// 发送 chat 请求；上游 400 点名可选参数时剥离后重试一次，
+    /// 其余非成功状态按 `classify` 分类返回错误。
+    async fn post_chat_with_param_fallback(
+        &self,
+        url: &str,
+        body: &mut Value,
+    ) -> Result<reqwest::Response, EngineError> {
+        let resp = apply_auth(
+            self.http.post(url).json(&*body),
+            self.key.as_deref(),
+            self.auth_header.as_deref(),
+        )
+        .send()
+        .await?;
+        if resp.status().is_success() {
+            return Ok(resp);
+        }
+        let status = resp.status().as_u16();
+        let err = classify(resp, &[402]).await;
+        if status == 400
+            && let EngineError::Client { body: ref eb, .. } = err
+            && strip_unsupported_params(body, eb)
+        {
+            let retry = apply_auth(
+                self.http.post(url).json(&*body),
+                self.key.as_deref(),
+                self.auth_header.as_deref(),
+            )
+            .send()
+            .await?;
+            if !retry.status().is_success() {
+                return Err(classify(retry, &[402]).await);
+            }
+            return Ok(retry);
+        }
+        Err(err)
+    }
+
     /// 精修 / 翻译一批，返回 `(id → 译文, TokenUsage)`。
     pub async fn refine_with_usage(
         &self,
@@ -1031,14 +1038,7 @@ impl OpenAiCompat {
             }
         }
         let url = format!("{}/chat/completions", self.base_url);
-        let resp = post_chat_with_param_fallback(
-            &self.http,
-            &url,
-            &mut body,
-            self.key.as_deref(),
-            self.auth_header.as_deref(),
-        )
-        .await?;
+        let resp = self.post_chat_with_param_fallback(&url, &mut body).await?;
         let v: Value = resp.json().await?;
         let usage = TokenUsage {
             prompt: v["usage"]["prompt_tokens"]
@@ -1185,14 +1185,7 @@ impl OpenAiCompat {
             }
         }
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let resp = post_chat_with_param_fallback(
-            &self.http,
-            &url,
-            &mut body,
-            self.key.as_deref(),
-            self.auth_header.as_deref(),
-        )
-        .await?;
+        let resp = self.post_chat_with_param_fallback(&url, &mut body).await?;
         let v: Value = resp.json().await?;
         let usage = TokenUsage {
             prompt: v["usage"]["prompt_tokens"]
@@ -1305,14 +1298,7 @@ impl OpenAiCompat {
             }
         }
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let resp = post_chat_with_param_fallback(
-            &self.http,
-            &url,
-            &mut body,
-            self.key.as_deref(),
-            self.auth_header.as_deref(),
-        )
-        .await?;
+        let resp = self.post_chat_with_param_fallback(&url, &mut body).await?;
         let v: Value = resp.json().await?;
         let usage = TokenUsage {
             prompt: v["usage"]["prompt_tokens"]
@@ -1396,14 +1382,7 @@ impl OpenAiCompat {
             }
         }
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let resp = post_chat_with_param_fallback(
-            &self.http,
-            &url,
-            &mut body,
-            self.key.as_deref(),
-            self.auth_header.as_deref(),
-        )
-        .await?;
+        let resp = self.post_chat_with_param_fallback(&url, &mut body).await?;
         let v: Value = resp.json().await?;
         let usage = TokenUsage {
             prompt: v["usage"]["prompt_tokens"]
@@ -1672,15 +1651,14 @@ mod tests {
         // 主翻译路径与 assist/audit/extract 同口径：上游不支持
         // response_format 时剥离重试，而不是整批失败。
         let s = MockServer::start().await;
+        // 首请求（带 response_format）被 400 点名拒绝，剥离后的重试成功；
+        // 若重试仍带该字段，第二个 mock 也会应答——故另以请求体断言兜底。
         Mock::given(method("POST"))
-            .and(|r: &Request| {
-                serde_json::from_slice::<Value>(&r.body)
-                    .is_ok_and(|v| v.get("response_format").is_some())
-            })
             .respond_with(
                 ResponseTemplate::new(400)
                     .set_body_string("Unsupported parameter: response_format"),
             )
+            .up_to_n_times(1)
             .mount(&s)
             .await;
         Mock::given(method("POST"))
