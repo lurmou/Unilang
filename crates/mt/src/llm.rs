@@ -714,6 +714,28 @@ fn strip_think(s: &str) -> String {
     out
 }
 
+/// 上游 400 且错误信息点名了可选参数（思考控制 / `response_format`）时，
+/// 把这些字段一并剥离以便重试一次；无关 400 不动请求体、返回 false。
+/// 一并剥离而非只剥点名的那个：上游可能两个都不支持，只剥一个会在
+/// 重试时再吃一个 400，而重试只有一次。
+fn strip_unsupported_params(body: &mut Value, err_body: &str) -> bool {
+    const OPTIONAL: [&str; 4] = [
+        "chat_template_kwargs",
+        "reasoning_effort",
+        "enable_thinking",
+        "response_format",
+    ];
+    if !OPTIONAL.iter().any(|k| err_body.contains(k)) {
+        return false;
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("chat_template_kwargs");
+        obj.remove("reasoning_effort");
+        obj.remove("response_format");
+    }
+    true
+}
+
 fn looks_like_refusal(s: &str) -> bool {
     let lower = s.to_lowercase();
     [
@@ -964,16 +986,13 @@ impl OpenAiCompat {
         if self.json_mode {
             body["response_format"] = json!({"type": "json_object"});
         }
-        let mut applied_thinking = false;
         if let Some(th) = &self.thinking {
             match th.as_str() {
                 "off" => {
                     body["chat_template_kwargs"] = json!({ "enable_thinking": false });
-                    applied_thinking = true;
                 }
                 "low" | "medium" | "high" => {
                     body["reasoning_effort"] = json!(th);
-                    applied_thinking = true;
                 }
                 _ => {}
             }
@@ -989,18 +1008,11 @@ impl OpenAiCompat {
         let resp = if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let err = classify(resp, &[402]).await;
-            // 若上游不支持思考控制参数导致 400，自动剥离该字段重试一次。
-            if applied_thinking
-                && status == 400
+            // 若上游不支持思考控制 / response_format 参数导致 400，剥离后重试一次。
+            if status == 400
                 && let EngineError::Client { body: ref eb, .. } = err
-                && (eb.contains("chat_template_kwargs")
-                    || eb.contains("reasoning_effort")
-                    || eb.contains("enable_thinking"))
+                && strip_unsupported_params(&mut body, eb)
             {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("chat_template_kwargs");
-                    obj.remove("reasoning_effort");
-                }
                 let retry = apply_auth(
                     self.http.post(&url).json(&body),
                     self.key.as_deref(),
@@ -1176,16 +1188,8 @@ impl OpenAiCompat {
             let err = classify(resp, &[402]).await;
             if status == 400
                 && let EngineError::Client { body: ref eb, .. } = err
-                && (eb.contains("chat_template_kwargs")
-                    || eb.contains("reasoning_effort")
-                    || eb.contains("enable_thinking")
-                    || eb.contains("response_format"))
+                && strip_unsupported_params(&mut body, eb)
             {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("chat_template_kwargs");
-                    obj.remove("reasoning_effort");
-                    obj.remove("response_format");
-                }
                 let retry = apply_auth(
                     self.http.post(&url).json(&body),
                     self.key.as_deref(),
@@ -1327,16 +1331,8 @@ impl OpenAiCompat {
             let err = classify(resp, &[402]).await;
             if status == 400
                 && let EngineError::Client { body: ref eb, .. } = err
-                && (eb.contains("chat_template_kwargs")
-                    || eb.contains("reasoning_effort")
-                    || eb.contains("enable_thinking")
-                    || eb.contains("response_format"))
+                && strip_unsupported_params(&mut body, eb)
             {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("chat_template_kwargs");
-                    obj.remove("reasoning_effort");
-                    obj.remove("response_format");
-                }
                 let retry = apply_auth(
                     self.http.post(&url).json(&body),
                     self.key.as_deref(),
@@ -1449,16 +1445,8 @@ impl OpenAiCompat {
             let err = classify(resp, &[402]).await;
             if status == 400
                 && let EngineError::Client { body: ref eb, .. } = err
-                && (eb.contains("chat_template_kwargs")
-                    || eb.contains("reasoning_effort")
-                    || eb.contains("enable_thinking")
-                    || eb.contains("response_format"))
+                && strip_unsupported_params(&mut body, eb)
             {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("chat_template_kwargs");
-                    obj.remove("reasoning_effort");
-                    obj.remove("response_format");
-                }
                 let retry = apply_auth(
                     self.http.post(&url).json(&body),
                     self.key.as_deref(),
@@ -1709,6 +1697,69 @@ mod tests {
         assert!(
             matches!(e.translate(&b).await, Err(EngineError::BadResponse(m)) if m.contains("有效 JSON"))
         );
+    }
+
+    #[test]
+    fn strip_unsupported_params_covers_all_optional_fields() {
+        // 任一可选参数被点名，三类字段一并剥离（上游可能两个都不支持，
+        // 只剥点名的那个会在唯一一次重试时再吃 400）。
+        for eb in [
+            "Unsupported parameter: response_format",
+            "reasoning_effort is not supported",
+            "unknown field chat_template_kwargs",
+            "enable_thinking not allowed",
+        ] {
+            let mut body = json!({
+                "model": "m",
+                "response_format": {"type": "json_object"},
+                "reasoning_effort": "low",
+                "chat_template_kwargs": {"enable_thinking": false},
+            });
+            assert!(strip_unsupported_params(&mut body, eb), "{eb}");
+            assert_eq!(body, json!({"model": "m"}), "{eb}");
+        }
+        // 健康形态：无关 400 不动请求体、不触发重试。
+        let mut body = json!({"model": "m", "response_format": {"type": "json_object"}});
+        assert!(!strip_unsupported_params(&mut body, "model not found"));
+        assert_eq!(
+            body,
+            json!({"model": "m", "response_format": {"type": "json_object"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn refine_retries_without_response_format_when_upstream_rejects_it() {
+        // 主翻译路径与 assist/audit/extract 同口径：上游不支持
+        // response_format 时剥离重试，而不是整批失败。
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(|r: &Request| {
+                serde_json::from_slice::<Value>(&r.body)
+                    .is_ok_and(|v| v.get("response_format").is_some())
+            })
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_string("Unsupported parameter: response_format"),
+            )
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(|r: &Request| {
+                serde_json::from_slice::<Value>(&r.body)
+                    .is_ok_and(|v| v.get("response_format").is_none())
+            })
+            .respond_with(reply(
+                "{\"translations\":[{\"id\":\"0\",\"text\":\"甲\"}]}",
+            ))
+            .mount(&s)
+            .await;
+        let e = OpenAiCompat::new("o", s.uri(), "m".into(), None);
+        let b = Batch {
+            texts: vec!["a".into()],
+            source_lang: "en".into(),
+            target_lang: "zh-Hans".into(),
+        };
+        assert_eq!(e.translate(&b).await.unwrap(), vec!["甲"]);
     }
 
     #[test]
