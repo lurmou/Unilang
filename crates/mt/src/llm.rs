@@ -1002,10 +1002,12 @@ impl OpenAiCompat {
         &self,
         url: &str,
         body: &mut Value,
-    ) -> Result<reqwest::Response, EngineError> {
+    ) -> Result<(Value, TokenUsage), EngineError> {
         let resp = self.post_chat_once(url, body).await?;
         if resp.status().is_success() {
-            return Ok(resp);
+            let v: Value = resp.json().await?;
+            let usage = TokenUsage::from_response(&v);
+            return Ok((v, usage));
         }
         let status = resp.status().as_u16();
         let err = classify(resp, &[402]).await;
@@ -1017,7 +1019,9 @@ impl OpenAiCompat {
             if !retry.status().is_success() {
                 return Err(classify(retry, &[402]).await);
             }
-            return Ok(retry);
+            let v: Value = retry.json().await?;
+            let usage = TokenUsage::from_response(&v);
+            return Ok((v, usage));
         }
         Err(err)
     }
@@ -1054,9 +1058,7 @@ impl OpenAiCompat {
             }
         }
         let url = format!("{}/chat/completions", self.base_url);
-        let resp = self.post_chat_with_param_fallback(&url, &mut body).await?;
-        let v: Value = resp.json().await?;
-        let usage = TokenUsage::from_response(&v);
+        let (v, usage) = self.post_chat_with_param_fallback(&url, &mut body).await?;
         let finish_reason = v["choices"][0]["finish_reason"].as_str().unwrap_or("");
         if matches!(finish_reason, "content_filter" | "safety") {
             return Err(EngineError::Refused(format!(
@@ -1192,9 +1194,7 @@ impl OpenAiCompat {
             }
         }
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let resp = self.post_chat_with_param_fallback(&url, &mut body).await?;
-        let v: Value = resp.json().await?;
-        let usage = TokenUsage::from_response(&v);
+        let (v, usage) = self.post_chat_with_param_fallback(&url, &mut body).await?;
         let finish_reason = v["choices"][0]["finish_reason"].as_str().unwrap_or("");
         if matches!(finish_reason, "content_filter" | "safety") {
             return Err(EngineError::Refused(format!(
@@ -1296,9 +1296,7 @@ impl OpenAiCompat {
             }
         }
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let resp = self.post_chat_with_param_fallback(&url, &mut body).await?;
-        let v: Value = resp.json().await?;
-        let usage = TokenUsage::from_response(&v);
+        let (v, usage) = self.post_chat_with_param_fallback(&url, &mut body).await?;
         let content = v["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| EngineError::BadResponse("缺少 choices[0].message.content".into()))?;
@@ -1371,9 +1369,7 @@ impl OpenAiCompat {
             }
         }
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let resp = self.post_chat_with_param_fallback(&url, &mut body).await?;
-        let v: Value = resp.json().await?;
-        let usage = TokenUsage::from_response(&v);
+        let (v, usage) = self.post_chat_with_param_fallback(&url, &mut body).await?;
         let finish_reason = v["choices"][0]["finish_reason"].as_str().unwrap_or("");
         if matches!(finish_reason, "content_filter" | "safety") {
             return Err(EngineError::Refused(format!(
