@@ -41,10 +41,12 @@ impl Term {
     }
 
     fn key(&self) -> String {
+        // 与存储层 source_key、Matcher 的 trim 口径一致：首尾空白不算
+        // 另一条术语，否则分层覆盖会因空白形态不同而漏掉。
         if self.case_sensitive {
-            self.source.clone()
+            self.source.trim().to_owned()
         } else {
-            self.source.to_lowercase()
+            self.source.trim().to_lowercase()
         }
     }
 }
@@ -54,6 +56,15 @@ pub fn resolve(layers: &[Vec<Term>]) -> Vec<Term> {
     let mut map: BTreeMap<String, Term> = BTreeMap::new();
     for layer in layers {
         for t in layer {
+            if !t.case_sensitive {
+                // 不敏感术语覆盖全部大小写形态：更宽层里同名的大小写
+                // 敏感术语（key 带原样大小写）也必须被它取代，否则
+                // Matcher 对原样大小写文本仍命中宽层术语，窄层覆盖
+                // 只对其他大小写形态生效。反之窄层敏感术语只覆盖
+                // 同一形态，宽层不敏感术语继续管其余形态，两者共存。
+                let lower = t.source.trim().to_lowercase();
+                map.retain(|_, existing| existing.source.trim().to_lowercase() != lower);
+            }
             map.insert(t.key(), t.clone());
         }
     }
@@ -377,6 +388,40 @@ mod tests {
         let r = resolve(&[global, game]);
         assert_eq!(r.len(), 2);
         assert!(r.iter().any(|t| t.target == "堆芯"));
+    }
+
+    #[test]
+    fn resolve_case_sensitivity_override_forms() {
+        let cs = |src: &str, tgt: &str| {
+            let mut t = Term::new(src, tgt);
+            t.case_sensitive = true;
+            t
+        };
+        // 窄层不敏感覆盖宽层敏感：全部大小写形态（含复数）都用窄层译法。
+        let r = resolve(&[vec![cs("Core", "全局敏感")], vec![Term::new("core", "窄层")]]);
+        assert_eq!(r.len(), 1);
+        let mt = m(r);
+        assert_eq!(mt.exact("Core").map(|t| t.target.as_str()), Some("窄层"));
+        assert_eq!(mt.exact("core").map(|t| t.target.as_str()), Some("窄层"));
+        assert_eq!(mt.relevant("Core cores")[0].target, "窄层");
+        // 健康对照：窄层敏感只覆盖同一形态，宽层不敏感继续管其余形态。
+        let r = resolve(&[vec![Term::new("core", "全局")], vec![cs("Core", "窄层敏感")]]);
+        assert_eq!(r.len(), 2);
+        let mt = m(r);
+        assert_eq!(mt.exact("Core").map(|t| t.target.as_str()), Some("窄层敏感"));
+        assert_eq!(mt.exact("core").map(|t| t.target.as_str()), Some("全局"));
+        assert_eq!(mt.relevant("Core")[0].target, "窄层敏感");
+        assert_eq!(mt.relevant("core")[0].target, "全局");
+        // 健康对照：两层敏感但形态不同，各管各的。
+        let r = resolve(&[vec![cs("Core", "全局敏感")], vec![cs("CORE", "窄层敏感")]]);
+        assert_eq!(r.len(), 2);
+        let mt = m(r);
+        assert_eq!(mt.exact("Core").map(|t| t.target.as_str()), Some("全局敏感"));
+        assert_eq!(mt.exact("CORE").map(|t| t.target.as_str()), Some("窄层敏感"));
+        // 首尾空白不算另一条术语（与存储层/Matcher 的 trim 口径一致）。
+        let r = resolve(&[vec![cs(" Core ", "全局敏感")], vec![Term::new(" core ", "窄层")]]);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].target, "窄层");
     }
 
     #[test]
