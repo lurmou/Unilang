@@ -643,6 +643,20 @@ impl TokenUsage {
         self.completion += other.completion;
     }
 
+    /// 从 chat 响应体取 usage；兼容 prompt/completion 与 input/output 两套字段名。
+    fn from_response(v: &Value) -> TokenUsage {
+        TokenUsage {
+            prompt: v["usage"]["prompt_tokens"]
+                .as_u64()
+                .or_else(|| v["usage"]["input_tokens"].as_u64())
+                .unwrap_or(0),
+            completion: v["usage"]["completion_tokens"]
+                .as_u64()
+                .or_else(|| v["usage"]["output_tokens"].as_u64())
+                .unwrap_or(0),
+        }
+    }
+
     pub fn total(self) -> u64 {
         self.prompt + self.completion
     }
@@ -713,6 +727,30 @@ fn strip_think(s: &str) -> String {
     out.push_str(&s[pos..]);
     out
 }
+
+/// 上游 400 且错误信息点名了可选参数（思考控制 / `response_format`）时，
+/// 把这些字段一并剥离以便重试一次；无关 400 不动请求体、返回 false。
+/// 一并剥离而非只剥点名的那个：上游可能两个都不支持，只剥一个会在
+/// 重试时再吃一个 400，而重试只有一次。
+fn strip_unsupported_params(body: &mut Value, err_body: &str) -> bool {
+    const OPTIONAL: [&str; 4] = [
+        "chat_template_kwargs",
+        "reasoning_effort",
+        "enable_thinking",
+        "response_format",
+    ];
+    if !OPTIONAL.iter().any(|k| err_body.contains(k)) {
+        return false;
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("chat_template_kwargs");
+        obj.remove("reasoning_effort");
+        obj.remove("response_format");
+    }
+    true
+}
+
+
 
 fn looks_like_refusal(s: &str) -> bool {
     let lower = s.to_lowercase();
@@ -944,6 +982,50 @@ impl OpenAiCompat {
         (sys, user)
     }
 
+    /// 发送 chat 请求；上游 400 点名可选参数时剥离后重试一次，
+    /// 其余非成功状态按 `classify` 分类返回错误。
+    async fn post_chat_once(
+        &self,
+        url: &str,
+        body: &Value,
+    ) -> Result<reqwest::Response, EngineError> {
+        Ok(apply_auth(
+            self.http.post(url).json(body),
+            self.key.as_deref(),
+            self.auth_header.as_deref(),
+        )
+        .send()
+        .await?)
+    }
+
+    async fn post_chat_with_param_fallback(
+        &self,
+        url: &str,
+        body: &mut Value,
+    ) -> Result<(Value, TokenUsage), EngineError> {
+        let resp = self.post_chat_once(url, body).await?;
+        if resp.status().is_success() {
+            let v: Value = resp.json().await?;
+            let usage = TokenUsage::from_response(&v);
+            return Ok((v, usage));
+        }
+        let status = resp.status().as_u16();
+        let err = classify(resp, &[402]).await;
+        if status == 400
+            && let EngineError::Client { body: ref eb, .. } = err
+            && strip_unsupported_params(body, eb)
+        {
+            let retry = self.post_chat_once(url, body).await?;
+            if !retry.status().is_success() {
+                return Err(classify(retry, &[402]).await);
+            }
+            let v: Value = retry.json().await?;
+            let usage = TokenUsage::from_response(&v);
+            return Ok((v, usage));
+        }
+        Err(err)
+    }
+
     /// 精修 / 翻译一批，返回 `(id → 译文, TokenUsage)`。
     pub async fn refine_with_usage(
         &self,
@@ -964,71 +1046,19 @@ impl OpenAiCompat {
         if self.json_mode {
             body["response_format"] = json!({"type": "json_object"});
         }
-        let mut applied_thinking = false;
         if let Some(th) = &self.thinking {
             match th.as_str() {
                 "off" => {
                     body["chat_template_kwargs"] = json!({ "enable_thinking": false });
-                    applied_thinking = true;
                 }
                 "low" | "medium" | "high" => {
                     body["reasoning_effort"] = json!(th);
-                    applied_thinking = true;
                 }
                 _ => {}
             }
         }
         let url = format!("{}/chat/completions", self.base_url);
-        let resp = apply_auth(
-            self.http.post(&url).json(&body),
-            self.key.as_deref(),
-            self.auth_header.as_deref(),
-        )
-        .send()
-        .await?;
-        let resp = if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let err = classify(resp, &[402]).await;
-            // 若上游不支持思考控制参数导致 400，自动剥离该字段重试一次。
-            if applied_thinking
-                && status == 400
-                && let EngineError::Client { body: ref eb, .. } = err
-                && (eb.contains("chat_template_kwargs")
-                    || eb.contains("reasoning_effort")
-                    || eb.contains("enable_thinking"))
-            {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("chat_template_kwargs");
-                    obj.remove("reasoning_effort");
-                }
-                let retry = apply_auth(
-                    self.http.post(&url).json(&body),
-                    self.key.as_deref(),
-                    self.auth_header.as_deref(),
-                )
-                .send()
-                .await?;
-                if !retry.status().is_success() {
-                    return Err(classify(retry, &[402]).await);
-                }
-                retry
-            } else {
-                return Err(err);
-            }
-        } else {
-            resp
-        };
-        let v: Value = resp.json().await?;
-        let usage = TokenUsage {
-            prompt: v["usage"]["prompt_tokens"]
-                .as_u64()
-                .or_else(|| v["usage"]["input_tokens"].as_u64())
-                .unwrap_or(0),
-            completion: v["usage"]["completion_tokens"]
-                .as_u64()
-                .or_else(|| v["usage"]["output_tokens"].as_u64())
-                .unwrap_or(0),
-        };
+        let (v, usage) = self.post_chat_with_param_fallback(&url, &mut body).await?;
         let finish_reason = v["choices"][0]["finish_reason"].as_str().unwrap_or("");
         if matches!(finish_reason, "content_filter" | "safety") {
             return Err(EngineError::Refused(format!(
@@ -1164,56 +1194,7 @@ impl OpenAiCompat {
             }
         }
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let resp = apply_auth(
-            self.http.post(&url).json(&body),
-            self.key.as_deref(),
-            self.auth_header.as_deref(),
-        )
-        .send()
-        .await?;
-        let resp = if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let err = classify(resp, &[402]).await;
-            if status == 400
-                && let EngineError::Client { body: ref eb, .. } = err
-                && (eb.contains("chat_template_kwargs")
-                    || eb.contains("reasoning_effort")
-                    || eb.contains("enable_thinking")
-                    || eb.contains("response_format"))
-            {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("chat_template_kwargs");
-                    obj.remove("reasoning_effort");
-                    obj.remove("response_format");
-                }
-                let retry = apply_auth(
-                    self.http.post(&url).json(&body),
-                    self.key.as_deref(),
-                    self.auth_header.as_deref(),
-                )
-                .send()
-                .await?;
-                if !retry.status().is_success() {
-                    return Err(classify(retry, &[402]).await);
-                }
-                retry
-            } else {
-                return Err(err);
-            }
-        } else {
-            resp
-        };
-        let v: Value = resp.json().await?;
-        let usage = TokenUsage {
-            prompt: v["usage"]["prompt_tokens"]
-                .as_u64()
-                .or_else(|| v["usage"]["input_tokens"].as_u64())
-                .unwrap_or(0),
-            completion: v["usage"]["completion_tokens"]
-                .as_u64()
-                .or_else(|| v["usage"]["output_tokens"].as_u64())
-                .unwrap_or(0),
-        };
+        let (v, usage) = self.post_chat_with_param_fallback(&url, &mut body).await?;
         let finish_reason = v["choices"][0]["finish_reason"].as_str().unwrap_or("");
         if matches!(finish_reason, "content_filter" | "safety") {
             return Err(EngineError::Refused(format!(
@@ -1315,56 +1296,7 @@ impl OpenAiCompat {
             }
         }
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let resp = apply_auth(
-            self.http.post(&url).json(&body),
-            self.key.as_deref(),
-            self.auth_header.as_deref(),
-        )
-        .send()
-        .await?;
-        let resp = if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let err = classify(resp, &[402]).await;
-            if status == 400
-                && let EngineError::Client { body: ref eb, .. } = err
-                && (eb.contains("chat_template_kwargs")
-                    || eb.contains("reasoning_effort")
-                    || eb.contains("enable_thinking")
-                    || eb.contains("response_format"))
-            {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("chat_template_kwargs");
-                    obj.remove("reasoning_effort");
-                    obj.remove("response_format");
-                }
-                let retry = apply_auth(
-                    self.http.post(&url).json(&body),
-                    self.key.as_deref(),
-                    self.auth_header.as_deref(),
-                )
-                .send()
-                .await?;
-                if !retry.status().is_success() {
-                    return Err(classify(retry, &[402]).await);
-                }
-                retry
-            } else {
-                return Err(err);
-            }
-        } else {
-            resp
-        };
-        let v: Value = resp.json().await?;
-        let usage = TokenUsage {
-            prompt: v["usage"]["prompt_tokens"]
-                .as_u64()
-                .or_else(|| v["usage"]["input_tokens"].as_u64())
-                .unwrap_or(0),
-            completion: v["usage"]["completion_tokens"]
-                .as_u64()
-                .or_else(|| v["usage"]["output_tokens"].as_u64())
-                .unwrap_or(0),
-        };
+        let (v, usage) = self.post_chat_with_param_fallback(&url, &mut body).await?;
         let content = v["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| EngineError::BadResponse("缺少 choices[0].message.content".into()))?;
@@ -1437,56 +1369,7 @@ impl OpenAiCompat {
             }
         }
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let resp = apply_auth(
-            self.http.post(&url).json(&body),
-            self.key.as_deref(),
-            self.auth_header.as_deref(),
-        )
-        .send()
-        .await?;
-        let resp = if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let err = classify(resp, &[402]).await;
-            if status == 400
-                && let EngineError::Client { body: ref eb, .. } = err
-                && (eb.contains("chat_template_kwargs")
-                    || eb.contains("reasoning_effort")
-                    || eb.contains("enable_thinking")
-                    || eb.contains("response_format"))
-            {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("chat_template_kwargs");
-                    obj.remove("reasoning_effort");
-                    obj.remove("response_format");
-                }
-                let retry = apply_auth(
-                    self.http.post(&url).json(&body),
-                    self.key.as_deref(),
-                    self.auth_header.as_deref(),
-                )
-                .send()
-                .await?;
-                if !retry.status().is_success() {
-                    return Err(classify(retry, &[402]).await);
-                }
-                retry
-            } else {
-                return Err(err);
-            }
-        } else {
-            resp
-        };
-        let v: Value = resp.json().await?;
-        let usage = TokenUsage {
-            prompt: v["usage"]["prompt_tokens"]
-                .as_u64()
-                .or_else(|| v["usage"]["input_tokens"].as_u64())
-                .unwrap_or(0),
-            completion: v["usage"]["completion_tokens"]
-                .as_u64()
-                .or_else(|| v["usage"]["output_tokens"].as_u64())
-                .unwrap_or(0),
-        };
+        let (v, usage) = self.post_chat_with_param_fallback(&url, &mut body).await?;
         let finish_reason = v["choices"][0]["finish_reason"].as_str().unwrap_or("");
         if matches!(finish_reason, "content_filter" | "safety") {
             return Err(EngineError::Refused(format!(
@@ -1709,6 +1592,68 @@ mod tests {
         assert!(
             matches!(e.translate(&b).await, Err(EngineError::BadResponse(m)) if m.contains("有效 JSON"))
         );
+    }
+
+    #[test]
+    fn strip_unsupported_params_covers_all_optional_fields() {
+        // 任一可选参数被点名，三类字段一并剥离（上游可能两个都不支持，
+        // 只剥点名的那个会在唯一一次重试时再吃 400）。
+        for eb in [
+            "Unsupported parameter: response_format",
+            "reasoning_effort is not supported",
+            "unknown field chat_template_kwargs",
+            "enable_thinking not allowed",
+        ] {
+            let mut body = json!({
+                "model": "m",
+                "response_format": {"type": "json_object"},
+                "reasoning_effort": "low",
+                "chat_template_kwargs": {"enable_thinking": false},
+            });
+            assert!(strip_unsupported_params(&mut body, eb), "{eb}");
+            assert_eq!(body, json!({"model": "m"}), "{eb}");
+        }
+        // 健康形态：无关 400 不动请求体、不触发重试。
+        let mut body = json!({"model": "m", "response_format": {"type": "json_object"}});
+        assert!(!strip_unsupported_params(&mut body, "model not found"));
+        assert_eq!(
+            body,
+            json!({"model": "m", "response_format": {"type": "json_object"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn refine_retries_without_response_format_when_upstream_rejects_it() {
+        // 主翻译路径与 assist/audit/extract 同口径：上游不支持
+        // response_format 时剥离重试，而不是整批失败。
+        let s = MockServer::start().await;
+        // 首请求（带 response_format）被 400 点名拒绝，剥离后的重试成功；
+        // 若重试仍带该字段，第二个 mock 也会应答——故另以请求体断言兜底。
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_string("Unsupported parameter: response_format"),
+            )
+            .up_to_n_times(1)
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(|r: &Request| {
+                serde_json::from_slice::<Value>(&r.body)
+                    .is_ok_and(|v| v.get("response_format").is_none())
+            })
+            .respond_with(reply(
+                "{\"translations\":[{\"id\":\"0\",\"text\":\"甲\"}]}",
+            ))
+            .mount(&s)
+            .await;
+        let e = OpenAiCompat::new("o", s.uri(), "m".into(), None);
+        let b = Batch {
+            texts: vec!["a".into()],
+            source_lang: "en".into(),
+            target_lang: "zh-Hans".into(),
+        };
+        assert_eq!(e.translate(&b).await.unwrap(), vec!["甲"]);
     }
 
     #[test]
