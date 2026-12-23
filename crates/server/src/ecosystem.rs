@@ -34,6 +34,7 @@ use unilang_mt::{
 };
 use unilang_ops::terms::{self, Langs};
 use unilang_ops::tm as ops_tm;
+use unilang_ops::translate::sanity_check;
 use unilang_store::{Store, TmNew};
 use unilang_termbase::{Matcher, Term, Violation, eligible_for_glossary_exact};
 use unilang_tm::{norm_hash, normalize};
@@ -842,21 +843,30 @@ fn run_kenshi_sync_job(
                 let m = masker.mask(&entry.text, MaskStyle::Brackets);
                 let (term_masked, slots) = mask_proper_noun_terms(&m.text, &matcher);
                 let raw = if !slots.is_empty() {
-                    if let Some(res) =
-                        rt.block_on(translate_free_with_chunking(&term_masked, "zh-Hans"))
-                        && let Some(restored) = unmask_proper_noun_terms(&res, &slots)
+                    if let Some(res) = rt.block_on(translate_free_with_chunking(
+                        &term_masked,
+                        "en",
+                        "zh-Hans",
+                    )) && let Some(restored) = unmask_proper_noun_terms(&res, &slots)
                     {
                         Some(restored)
                     } else {
-                        rt.block_on(translate_free_with_chunking(&m.text, "zh-Hans"))
+                        rt.block_on(translate_free_with_chunking(&m.text, "en", "zh-Hans"))
                     }
                 } else {
-                    rt.block_on(translate_free_with_chunking(&m.text, "zh-Hans"))
+                    rt.block_on(translate_free_with_chunking(&m.text, "en", "zh-Hans"))
                 };
                 if let Some(zh) = raw
-                    && let Ok(unmasked) = Masker::unmask(&zh, &m, MaskStyle::Brackets)
+                    && let Ok(unmasked_raw) = Masker::unmask(&zh, &m, MaskStyle::Brackets)
                 {
-                    let warnings = qa_check_termbase(&matcher, &entry.text, &unmasked);
+                    let (unmasked, warnings) = finalize_free_mt_translation(
+                        &matcher,
+                        &entry.text,
+                        &unmasked_raw,
+                        "en",
+                        "zh-Hans",
+                        &entry.mod_id,
+                    );
                     chunk_results.insert(local_i, (unmasked, warnings));
                 }
             }
@@ -975,12 +985,18 @@ pub struct UnitsTranslateOptions {
     pub use_mt: bool,
 }
 
+fn default_source_lang() -> String {
+    "en".to_owned()
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnitsTranslateReq {
     pub game: String,
     pub mod_key: String,
     pub mod_name: String,
+    #[serde(default = "default_source_lang")]
+    pub source_lang: String,
     #[serde(default = "default_target_lang")]
     pub target_lang: String,
     #[serde(default)]
@@ -1103,6 +1119,16 @@ fn with_kenshi_core_terms(base: Arc<Matcher>, target_lang: &str) -> Arc<Matcher>
             terms.push(term);
         }
     }
+    if let Some(&cats_idx) = idx_by_lower.get("cats")
+        && !terms
+            .iter()
+            .any(|t| t.source.trim() == "Cat" && t.case_sensitive)
+    {
+        let mut singular_cat = Term::new("Cat", terms[cats_idx].target.clone());
+        singular_cat.forbidden = terms[cats_idx].forbidden.clone();
+        singular_cat.case_sensitive = true;
+        terms.push(singular_cat);
+    }
     Arc::new(Matcher::new(terms))
 }
 
@@ -1113,11 +1139,200 @@ fn is_cjk_target_lang(target_lang: &str) -> bool {
     )
 }
 
+/// Common English words that may collide with capitalized single-word proper
+/// nouns in game glossaries (e.g. `Light` armor vs. "light source"). Terms with
+/// explicit `forbidden` mistranslation traps bypass this guard.
+fn is_common_word_collision(lower: &str) -> bool {
+    matches!(
+        lower,
+        "light"
+            | "heavy"
+            | "dark"
+            | "iron"
+            | "steel"
+            | "blood"
+            | "stone"
+            | "bone"
+            | "sand"
+            | "dust"
+            | "fog"
+            | "black"
+            | "white"
+            | "green"
+            | "blue"
+            | "red"
+            | "gold"
+            | "silver"
+            | "dead"
+            | "lost"
+            | "free"
+            | "new"
+            | "old"
+            | "high"
+            | "low"
+            | "east"
+            | "west"
+            | "north"
+            | "south"
+            | "star"
+            | "sun"
+            | "moon"
+            | "wind"
+            | "rain"
+            | "fire"
+            | "ice"
+            | "water"
+            | "wood"
+            | "skin"
+            | "head"
+            | "hand"
+            | "back"
+            | "side"
+            | "name"
+            | "time"
+            | "day"
+            | "night"
+            | "life"
+            | "death"
+            | "home"
+            | "town"
+            | "city"
+            | "camp"
+            | "base"
+            | "gate"
+            | "wall"
+            | "door"
+            | "road"
+            | "path"
+            | "hill"
+            | "lake"
+            | "port"
+            | "fort"
+            | "keep"
+            | "king"
+            | "lord"
+            | "lady"
+            | "boss"
+            | "hero"
+            | "pack"
+            | "ring"
+            | "band"
+            | "mark"
+            | "edge"
+            | "fall"
+            | "rise"
+            | "hunt"
+            | "raid"
+            | "test"
+            | "item"
+            | "none"
+            | "null"
+            | "true"
+            | "false"
+            | "start"
+            | "stop"
+            | "open"
+            | "close"
+            | "save"
+            | "load"
+            | "exit"
+            | "quit"
+            | "help"
+            | "info"
+            | "menu"
+            | "list"
+            | "map"
+            | "book"
+            | "note"
+            | "text"
+            | "word"
+            | "line"
+            | "page"
+            | "type"
+            | "mode"
+            | "size"
+            | "cost"
+            | "sell"
+            | "buy"
+            | "use"
+            | "get"
+            | "set"
+            | "run"
+            | "wait"
+            | "look"
+            | "move"
+            | "hold"
+            | "rest"
+            | "wake"
+            | "read"
+            | "talk"
+            | "give"
+            | "take"
+            | "drop"
+            | "make"
+            | "find"
+            | "kill"
+            | "hurt"
+            | "heal"
+            | "food"
+            | "meat"
+            | "fish"
+            | "salt"
+            | "silk"
+            | "wool"
+            | "hide"
+            | "bark"
+            | "seed"
+            | "crop"
+            | "farm"
+            | "mine"
+            | "shop"
+            | "work"
+            | "task"
+            | "plan"
+            | "safe"
+            | "sure"
+            | "fair"
+            | "fine"
+            | "good"
+            | "best"
+            | "real"
+            | "hard"
+            | "soft"
+            | "fast"
+            | "slow"
+            | "warm"
+            | "cool"
+            | "cold"
+            | "heat"
+            | "burn"
+            | "cut"
+            | "hit"
+            | "own"
+            | "any"
+            | "all"
+    )
+}
+
+fn has_whole_word_boundaries(text: &str, start: usize, end: usize) -> bool {
+    let before_ok = text[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+    let after_ok = text[end..]
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+    before_ok && after_ok
+}
+
 /// Proper-noun & high-risk term masker for MT / built-in free web MT on CJK targets:
-/// masks multi-word capitalized proper nouns (e.g. `Holy Nation`, `Dust Bandit`) AND
+/// masks multi-word capitalized proper nouns (e.g. `Holy Nation`, `Dust Bandit`),
 /// single-word terms that declare explicit `forbidden` mistranslation traps (e.g.
-/// `cats`, `Skeleton`, `Shek`, `Mongrel`, `Meitou`) with ASCII tokens `XUT{i}X` so
-/// machine translation preserves official terminology.
+/// `cats`, `Skeleton`, `Shek`, `Mongrel`, `Meitou`), and approved capitalized
+/// single-word proper nouns when the matched occurrence itself is capitalized and
+/// passes whole-word boundary and common-word collision guards (so `"cross the desert"`
+/// is not over-replaced by a `Cross` manufacturer term).
 fn mask_proper_noun_terms(text: &str, matcher: &Matcher) -> (String, Vec<(String, String)>) {
     if matcher.is_empty() || text.trim().is_empty() {
         return (text.to_owned(), Vec::new());
@@ -1134,15 +1349,27 @@ fn mask_proper_noun_terms(text: &str, matcher: &Matcher) -> (String, Vec<(String
             continue;
         }
         let term = &matcher.terms()[h.term];
+        if !term.approved {
+            continue;
+        }
         let src = term.source.trim();
+        let src_len = src.chars().count();
         let is_multi_word = src.contains(' ');
         let starts_upper = src.chars().next().is_some_and(|c| c.is_ascii_uppercase());
         let is_all_caps = src
             .chars()
             .filter(|c| c.is_ascii_alphabetic())
             .all(|c| c.is_ascii_uppercase());
-        let has_forbidden = !term.forbidden.is_empty() && src.chars().count() >= 3;
-        let eligible = (is_multi_word && starts_upper) || has_forbidden;
+        let matched = &text[h.range.start..h.range.end];
+        let matched_starts_upper = matched.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+        let has_forbidden = !term.forbidden.is_empty() && src_len >= 3;
+        let is_single_proper = !is_multi_word
+            && starts_upper
+            && matched_starts_upper
+            && src_len >= 4
+            && !is_common_word_collision(&src.to_ascii_lowercase())
+            && has_whole_word_boundaries(text, h.range.start, h.range.end);
+        let eligible = (is_multi_word && starts_upper) || has_forbidden || is_single_proper;
         if !eligible || is_all_caps || term.target.contains("XUT") {
             continue;
         }
@@ -1290,6 +1517,184 @@ fn repair_mt_forbidden_terms(matcher: &Matcher, source: &str, translated: &str) 
     out
 }
 
+/// Normalize stray ASCII spaces and punctuation around CJK characters after MT.
+/// Conservative by design: preserves Korean word spacing, decimals (`1.5`),
+/// ellipses (`...`), filenames (`.mod`), and tag/placeholder tokens.
+fn normalize_cjk_post(text: &str, target_lang: &str) -> String {
+    let canon = unilang_core::lang::canonical(target_lang);
+    if !matches!(canon.as_str(), "zh-Hans" | "zh-Hant" | "ja") {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let is_cjk_open_punct = |c: char| matches!(c, '（' | '【' | '《' | '「' | '『' | '“' | '‘');
+    let is_cjk_close_punct = |c: char| {
+        matches!(
+            c,
+            '，' | '。' | '！' | '？' | '；' | '：' | '、' | '）' | '】' | '》' | '」' | '』' | '”' | '’'
+        )
+    };
+    let mut out = String::with_capacity(text.len());
+    for i in 0..chars.len() {
+        let c = chars[i];
+        let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+        let next = chars.get(i + 1).copied();
+
+        if c == ' ' {
+            let prev_emitted = out.chars().next_back();
+            let prev_cj = prev_emitted.is_some_and(is_zh_ja_char);
+            let next_cj = next.is_some_and(is_zh_ja_char);
+            let prev_cjk_punct = prev_emitted
+                .is_some_and(|p| is_cjk_open_punct(p) || is_cjk_close_punct(p));
+            let next_close = next.is_some_and(is_cjk_close_punct);
+            if (prev_cj && next_cj) || prev_cjk_punct || next_close {
+                continue;
+            }
+        }
+
+        if let Some(p) = prev
+            && is_zh_ja_char(p)
+            && !is_cjk_open_punct(p)
+        {
+            match c {
+                ',' => {
+                    out.push('，');
+                    continue;
+                }
+                '!' => {
+                    out.push('！');
+                    continue;
+                }
+                '?' => {
+                    out.push('？');
+                    continue;
+                }
+                ';' => {
+                    out.push('；');
+                    continue;
+                }
+                ':' => {
+                    out.push('：');
+                    continue;
+                }
+                '.' => {
+                    let neighbor_dot = next == Some('.') || p == '.';
+                    let next_alnum = next.is_some_and(|n| n.is_ascii_alphanumeric());
+                    if !neighbor_dot && !next_alnum {
+                        out.push('。');
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Extract normalized `XUT{n}X` sentinel tokens (case-insensitive) for parity checks.
+fn extract_xut_tokens(s: &str) -> Vec<String> {
+    let bytes = s.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i + 5 <= bytes.len() {
+        if bytes[i..i + 3].eq_ignore_ascii_case(b"XUT") {
+            let mut j = i + 3;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 3 && j < bytes.len() && bytes[j].eq_ignore_ascii_case(&b'X') {
+                tokens.push(s[i..=j].to_ascii_uppercase());
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    tokens.sort_unstable();
+    tokens
+}
+
+/// Strict sentinel-parity check ensuring MT neither dropped, duplicated, nor
+/// corrupted any `⟦n⟧` placeholder token or `XUT{n}X` term sentinel.
+fn sentinels_preserved(src: &str, tgt: &str) -> bool {
+    extract_mask_tokens(src) == extract_mask_tokens(tgt)
+        && extract_xut_tokens(src) == extract_xut_tokens(tgt)
+}
+
+/// Collect byte spans of placeholder / sentinel tokens so chunk splitting never bisects them.
+fn protected_token_spans(s: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // ⟦n⟧
+        if s[i..].starts_with('⟦') {
+            let after_start = i + '⟦'.len_utf8();
+            if let Some(rel_end) = s[after_start..].find('⟧') {
+                let inner = &s[after_start..after_start + rel_end];
+                if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()) {
+                    let end = after_start + rel_end + '⟧'.len_utf8();
+                    spans.push((i, end));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        // XUTnX
+        if i + 5 <= bytes.len() && bytes[i..i + 3].eq_ignore_ascii_case(b"XUT") {
+            let mut j = i + 3;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 3 && j < bytes.len() && bytes[j].eq_ignore_ascii_case(&b'X') {
+                spans.push((i, j + 1));
+                i = j + 1;
+                continue;
+            }
+        }
+        // /[A-Z0-9_]{2,}/
+        if bytes[i] == b'/' {
+            let mut j = i + 1;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_uppercase() || bytes[j].is_ascii_digit() || bytes[j] == b'_')
+            {
+                j += 1;
+            }
+            if j >= i + 3 && j < bytes.len() && bytes[j] == b'/' {
+                spans.push((i, j + 1));
+                i = j + 1;
+                continue;
+            }
+        }
+        // {placeholder}
+        if bytes[i] == b'{' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] != b'}' && bytes[j] != b'\n' && bytes[j] != b'\r' {
+                j += 1;
+            }
+            if j > i + 1 && j < bytes.len() && bytes[j] == b'}' {
+                spans.push((i, j + 1));
+                i = j + 1;
+                continue;
+            }
+        }
+        // <color=...> / </color>
+        if (s[i..].starts_with("<color=") || s[i..].starts_with("</color>"))
+            && let Some(rel_end) = s[i..].find('>')
+        {
+            let end = i + rel_end + 1;
+            spans.push((i, end));
+            i = end;
+            continue;
+        }
+        // Advance to next UTF-8 char boundary
+        let step = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i += step;
+    }
+    spans
+}
+
 fn split_text_chunks(s: &str, max_chars: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut rest = s.trim();
@@ -1304,7 +1709,7 @@ fn split_text_chunks(s: &str, max_chars: usize) -> Vec<String> {
             .map(|(i, _)| i)
             .unwrap_or(rest.len());
         let window = &rest[..end_byte];
-        let cut = window
+        let mut cut = window
             .rfind(['.', '!', '?', '。', '！', '？', ';'])
             .map(|i| i + rest[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1))
             .filter(|&pos| pos >= end_byte / 2)
@@ -1314,6 +1719,22 @@ fn split_text_chunks(s: &str, max_chars: usize) -> Vec<String> {
                     .filter(|&pos| pos >= end_byte / 2)
             })
             .unwrap_or(end_byte);
+        let spans = protected_token_spans(rest);
+        for (start, end) in spans {
+            if start < cut && cut < end {
+                // Back up before the token when possible; if the token starts at 0,
+                // keep it whole by advancing past its closing boundary.
+                cut = if start > 0 { start } else { end };
+                break;
+            }
+        }
+        if cut == 0 {
+            cut = rest
+                .char_indices()
+                .nth(1)
+                .map(|(i, _)| i)
+                .unwrap_or(rest.len());
+        }
         let piece = rest[..cut].trim();
         if !piece.is_empty() {
             chunks.push(piece.to_string());
@@ -1323,34 +1744,73 @@ fn split_text_chunks(s: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
+fn chunk_join_sep(target_lang: &str) -> &'static str {
+    if is_cjk_target_lang(target_lang) {
+        ""
+    } else {
+        " "
+    }
+}
+
+/// Shared post-processing for free MT results (zero-config, degraded fallback, and Kenshi sync):
+/// repairs forbidden CJK mistranslations, normalizes CJK spacing/punctuation, runs termbase QA
+/// for all target languages (including CJK), and runs `sanity_check`.
+fn finalize_free_mt_translation(
+    matcher: &Matcher,
+    source: &str,
+    unmasked_raw: &str,
+    source_lang: &str,
+    target_lang: &str,
+    mod_name: &str,
+) -> (String, Vec<String>) {
+    let cleaned = if is_cjk_target_lang(target_lang) {
+        let repaired = repair_mt_forbidden_terms(matcher, source, unmasked_raw);
+        normalize_cjk_post(&repaired, target_lang)
+    } else {
+        unmasked_raw.to_owned()
+    };
+    let mut warnings = qa_check_termbase(matcher, source, &cleaned);
+    if let Some(issue) = sanity_check(source, &cleaned, source_lang, target_lang, mod_name) {
+        warnings.push(format!("SanityCheck: {issue}"));
+    }
+    (cleaned, warnings)
+}
+
 /// `POST /api/v1/units/translate`: game-agnostic entry stream translation backed by Unilang's SSOT store.
-async fn translate_free_with_chunking(text: &str, target_lang: &str) -> Option<String> {
+/// Splits by line (`\n`) before chunking so newlines are preserved even on shorter multiline strings,
+/// joins CJK chunks with `""`, and strictly checks sentinel parity per chunk.
+async fn translate_free_with_chunking(
+    text: &str,
+    source_lang: &str,
+    target_lang: &str,
+) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.chars().count() <= 480 {
-        return unilang_mt::quick::translate(trimmed, "en", target_lang, "auto")
-            .await
-            .ok()
-            .map(|r| r.text);
-    }
+    let join_sep = chunk_join_sep(target_lang);
     let mut parts = Vec::new();
     for seg in trimmed.split('\n') {
-        let s = seg.trim();
+        let s = seg.trim_end_matches('\r').trim();
         if s.is_empty() {
             parts.push(String::new());
             continue;
         }
         let mut translated_chunks = Vec::new();
-        for chunk in split_text_chunks(s, 480) {
-            let r = unilang_mt::quick::translate(&chunk, "en", target_lang, "auto")
+        let chunks = split_text_chunks(s, 480);
+        for (ci, chunk) in chunks.iter().enumerate() {
+            let r = unilang_mt::quick::translate(chunk, source_lang, target_lang, "auto")
                 .await
                 .ok()?;
+            if !sentinels_preserved(chunk, &r.text) {
+                return None;
+            }
             translated_chunks.push(r.text);
-            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            if ci + 1 < chunks.len() {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
         }
-        parts.push(translated_chunks.join(" "));
+        parts.push(translated_chunks.join(join_sep));
     }
     Some(parts.join("\n"))
 }
@@ -1373,6 +1833,14 @@ pub(crate) async fn v1_units_translate(
             .get(&game_id)
             .map(|p| p.name.clone())
             .unwrap_or_else(|_| req.game.clone());
+        let source_lang = {
+            let raw = req.source_lang.trim();
+            if raw.is_empty() {
+                "en".to_owned()
+            } else {
+                unilang_core::lang::canonical(raw)
+            }
+        };
         let target_lang = unilang_core::lang::canonical(&req.target_lang);
         let mod_name = if req.mod_name.trim().is_empty() {
             req.mod_key.clone()
@@ -1434,12 +1902,12 @@ pub(crate) async fn v1_units_translate(
                     "external",
                     &req.mod_key,
                     &req.mod_key,
-                    "en",
+                    &source_lang,
                     &target_lang,
                 )
                 .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-            let langs = Langs::new("en", &target_lang);
+            let langs = Langs::new(&source_lang, &target_lang);
             let base_matcher = terms::matcher(&store, &game_id, Some(mod_id), &langs)
                 .unwrap_or_else(|_| Arc::new(Matcher::new(Vec::new())));
             let matcher = if game_id == "kenshi" {
@@ -1533,7 +2001,7 @@ pub(crate) async fn v1_units_translate(
                     }));
                     continue;
                 }
-                if let Ok(hits) = store.tm_exact(&shash, "en", &target_lang, &game_id)
+                if let Ok(hits) = store.tm_exact(&shash, &source_lang, &target_lang, &game_id)
                     && let Some(hit) = hits.first()
                 {
                     let _ = store.put_translation(
@@ -1599,7 +2067,7 @@ pub(crate) async fn v1_units_translate(
                         &store,
                         ops_tm::Query {
                             source: &u.source,
-                            source_lang: "en",
+                            source_lang: &source_lang,
                             target_lang: &target_lang,
                             game_id: &game_id,
                             key: Some(&u.key),
@@ -1733,7 +2201,7 @@ pub(crate) async fn v1_units_translate(
                                         .iter()
                                         .map(|(t, _)| t.clone())
                                         .collect(),
-                                    source_lang: "en".into(),
+                                    source_lang: source_lang.clone(),
                                     target_lang: target_lang.clone(),
                                 };
                                 match rt.block_on(translate_with_retry(eng.as_ref(), &batch, 2)) {
@@ -1783,9 +2251,12 @@ pub(crate) async fn v1_units_translate(
                                     let (term_masked, slots) =
                                         mask_proper_noun_terms(&masked.text, &matcher);
                                     if !slots.is_empty() {
-                                        if let Some(res) =
-                                            translate_free_with_chunking(&term_masked, &target_lang)
-                                                .await
+                                        if let Some(res) = translate_free_with_chunking(
+                                            &term_masked,
+                                            &source_lang,
+                                            &target_lang,
+                                        )
+                                        .await
                                             && let Some(restored) =
                                                 unmask_proper_noun_terms(&res, &slots)
                                         {
@@ -1795,23 +2266,47 @@ pub(crate) async fn v1_units_translate(
                                             .await;
                                     }
                                 }
-                                translate_free_with_chunking(&masked.text, &target_lang).await
+                                translate_free_with_chunking(
+                                    &masked.text,
+                                    &source_lang,
+                                    &target_lang,
+                                )
+                                .await
                             });
                             if let Some(zh_masked) = translated
-                                && let Ok(unmasked) =
+                                && let Ok(unmasked_raw) =
                                     Masker::unmask(&zh_masked, &masked, MaskStyle::Brackets)
                             {
-                                let warnings = if !cjk_target {
-                                    qa_check_termbase(&matcher, &u.source, &unmasked)
-                                } else {
-                                    Vec::new()
-                                };
+                                let (unmasked, warnings) = finalize_free_mt_translation(
+                                    &matcher,
+                                    &u.source,
+                                    &unmasked_raw,
+                                    &source_lang,
+                                    &target_lang,
+                                    &mod_name,
+                                );
                                 chunk_results.insert(local_i, (unmasked, warnings));
                             }
                         }
                     }
                     for (local_i, (idx, uid, u)) in chunk.iter().enumerate() {
-                        if let Some((zh, warnings)) = chunk_results.remove(&local_i) {
+                        if let Some((zh_raw, mut warnings)) = chunk_results.remove(&local_i) {
+                            let zh = if cjk_target {
+                                normalize_cjk_post(&zh_raw, &target_lang)
+                            } else {
+                                zh_raw
+                            };
+                            if !warnings.iter().any(|w| w.starts_with("SanityCheck:"))
+                                && let Some(issue) = sanity_check(
+                                    &u.source,
+                                    &zh,
+                                    &source_lang,
+                                    &target_lang,
+                                    &mod_name,
+                                )
+                            {
+                                warnings.push(format!("SanityCheck: {issue}"));
+                            }
                             let doubt = !warnings.is_empty();
                             if doubt {
                                 doubt_count += 1;
@@ -1855,8 +2350,12 @@ pub(crate) async fn v1_units_translate(
                             let (term_masked, slots) =
                                 mask_proper_noun_terms(&masked.text, &matcher);
                             if !slots.is_empty() {
-                                if let Some(res) =
-                                    translate_free_with_chunking(&term_masked, &target_lang).await
+                                if let Some(res) = translate_free_with_chunking(
+                                    &term_masked,
+                                    &source_lang,
+                                    &target_lang,
+                                )
+                                .await
                                     && let Some(restored) = unmask_proper_noun_terms(&res, &slots)
                                 {
                                     return Some(restored);
@@ -1865,18 +2364,20 @@ pub(crate) async fn v1_units_translate(
                                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                             }
                         }
-                        translate_free_with_chunking(&masked.text, &target_lang).await
+                        translate_free_with_chunking(&masked.text, &source_lang, &target_lang).await
                     });
                     if let Some(zh_masked) = translated
                         && let Ok(unmasked_raw) =
                             Masker::unmask(&zh_masked, &masked, MaskStyle::Brackets)
                     {
-                        let unmasked = if cjk_target {
-                            repair_mt_forbidden_terms(&matcher, &u.source, &unmasked_raw)
-                        } else {
-                            unmasked_raw
-                        };
-                        let warnings = qa_check_termbase(&matcher, &u.source, &unmasked);
+                        let (unmasked, warnings) = finalize_free_mt_translation(
+                            &matcher,
+                            &u.source,
+                            &unmasked_raw,
+                            &source_lang,
+                            &target_lang,
+                            &mod_name,
+                        );
                         let doubt = !warnings.is_empty();
                         if doubt {
                             doubt_count += 1;
@@ -1926,7 +2427,7 @@ pub(crate) async fn v1_units_translate(
                     Some(Origin::Mt),
                 );
                 let _ = store.tm_upsert(&TmNew {
-                    source_lang: "en",
+                    source_lang: &source_lang,
                     target_lang: &target_lang,
                     source: &source,
                     norm: &norm,
@@ -1956,6 +2457,7 @@ pub(crate) async fn v1_units_translate(
             "modKey": req.mod_key,
             "degraded": degraded_to_free_mt,
             "modName": mod_name,
+            "sourceLang": source_lang,
             "targetLang": target_lang,
             "reviewUrl": format!("/#/mod/{mod_id}?f=doubt"),
             "units": out_units,
@@ -2155,6 +2657,41 @@ fn collect_chunk_examples(
     out
 }
 
+/// Returns true when a `TermMissing` violation comes from a capitalized
+/// single-word proper noun (without explicit `forbidden` traps) whose hits in
+/// `source` are all lowercase (e.g. `"cross the desert"` vs. smith `"Cross"`),
+/// matching `mask_proper_noun_terms`'s homonym guard to avoid false `doubt`.
+fn is_skipped_lowercase_homonym(matcher: &Matcher, source: &str, term_source: &str) -> bool {
+    let trimmed = term_source.trim();
+    if trimmed.contains(' ')
+        || !trimmed.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+    {
+        return false;
+    }
+    let is_all_caps = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .all(|c| c.is_ascii_uppercase());
+    if is_all_caps {
+        return false;
+    }
+    let mut saw_hit = false;
+    for h in matcher.find(source) {
+        let term = &matcher.terms()[h.term];
+        if term.source.trim().eq_ignore_ascii_case(trimmed) {
+            if !term.forbidden.is_empty() {
+                return false;
+            }
+            saw_hit = true;
+            let matched = &source[h.range.start..h.range.end];
+            if matched.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                return false;
+            }
+        }
+    }
+    saw_hit
+}
+
 /// Check unmasked translation against approved glossary terms (`TermForbidden` / `TermMissing`).
 fn qa_check_termbase(matcher: &Matcher, source: &str, target_unmasked: &str) -> Vec<String> {
     if matcher.is_empty() {
@@ -2162,14 +2699,25 @@ fn qa_check_termbase(matcher: &Matcher, source: &str, target_unmasked: &str) -> 
     }
     unilang_termbase::check(matcher, source, target_unmasked)
         .into_iter()
-        .map(|v| match v {
+        .filter_map(|v| match v {
             Violation::Forbidden {
                 source,
                 used,
                 expected,
-            } => format!("TermForbidden: '{source}' must use '{expected}', never '{used}'"),
-            Violation::Missing { source, expected } => {
-                format!("TermMissing: '{source}' must be translated as '{expected}'")
+            } => Some(format!(
+                "TermForbidden: '{source}' must use '{expected}', never '{used}'"
+            )),
+            Violation::Missing {
+                source: term_src,
+                expected,
+            } => {
+                if is_skipped_lowercase_homonym(matcher, source, &term_src) {
+                    None
+                } else {
+                    Some(format!(
+                        "TermMissing: '{term_src}' must be translated as '{expected}'"
+                    ))
+                }
             }
         })
         .collect()
@@ -2791,5 +3339,220 @@ mod tests {
         assert!(results[&0].0.contains("圣国") && results[&0].0.contains("{0}"));
         assert!(!results.contains_key(&1));
         assert_eq!(results[&2].0, "纯文本");
+    }
+
+    #[test]
+    fn kenshi_profile_placeholders_cover_printf_and_color_without_abc_false_match() {
+        let reg = unilang_profiles::Registry::builtin().expect("builtin registry");
+        let kenshi = reg.get("kenshi").expect("builtin kenshi profile");
+        let masker = Masker::new(kenshi.placeholders.clone());
+
+        let src = "Option A/B/C: /YOURNAME/ (%s) lost %d <color=#ff0000>cats</color>!";
+        let masked = masker.mask(src, MaskStyle::Brackets);
+        assert!(
+            masked.spans.contains(&"/YOURNAME/".to_owned()),
+            "{:?}",
+            masked.spans
+        );
+        assert!(masked.spans.contains(&"%s".to_owned()), "{:?}", masked.spans);
+        assert!(masked.spans.contains(&"%d".to_owned()), "{:?}", masked.spans);
+        assert!(
+            masked.spans.contains(&"<color=#ff0000>".to_owned()),
+            "{:?}",
+            masked.spans
+        );
+        assert!(
+            masked.spans.contains(&"</color>".to_owned()),
+            "{:?}",
+            masked.spans
+        );
+        assert!(
+            !masked.spans.iter().any(|s| s.contains("/B/")),
+            "slash-delimited uppercase A/B/C must not be masked: {:?}",
+            masked.spans
+        );
+        assert!(masked.text.contains("A/B/C"));
+        assert_eq!(
+            Masker::unmask(&masked.text, &masked, MaskStyle::Brackets).unwrap(),
+            src
+        );
+
+        // Two-letter Kenshi dialog pronouns like /HE/ remain protected.
+        let he = masker.mask("Tell /HE/ to wait.", MaskStyle::Brackets);
+        assert_eq!(he.spans, vec!["/HE/"]);
+    }
+
+    #[test]
+    fn split_text_chunks_never_bisects_sentinels_and_cjk_join_is_empty() {
+        assert_eq!(chunk_join_sep("zh-Hans"), "");
+        assert_eq!(chunk_join_sep("ja"), "");
+        assert_eq!(chunk_join_sep("ko"), "");
+        assert_eq!(chunk_join_sep("de"), " ");
+
+        let prefix = "a".repeat(26);
+        let text = format!("{prefix} /YOURNAME/ {prefix} ⟦12⟧ {prefix} XUT0X {prefix}");
+        let chunks = split_text_chunks(&text, 34);
+        let rejoined = chunks.join(" ");
+        for tok in ["/YOURNAME/", "⟦12⟧", "XUT0X"] {
+            assert!(
+                chunks.iter().any(|c| c.contains(tok)),
+                "token {tok} was bisected across chunks: {chunks:?}"
+            );
+            assert!(rejoined.contains(tok));
+        }
+    }
+
+    #[test]
+    fn sentinels_preserved_detects_swallowed_and_duplicated_tokens() {
+        assert!(sentinels_preserved("你好 ⟦0⟧ 和 XUT1X", "Hello ⟦0⟧ and XUT1X"));
+        assert!(sentinels_preserved("A ⟦0⟧ XUT0X", "甲 ⟦0⟧ xut0x"));
+        assert!(!sentinels_preserved("A ⟦0⟧ XUT0X", "甲 XUT0X"));
+        assert!(!sentinels_preserved("A ⟦0⟧ XUT0X", "甲 ⟦0⟧"));
+        assert!(!sentinels_preserved("A ⟦0⟧", "甲 ⟦0⟧ ⟦0⟧"));
+    }
+
+    #[test]
+    fn single_word_proper_noun_masking_and_cross_homonym_guard() {
+        let mut unapproved = Term::new("Squin", "斯奎因");
+        unapproved.approved = false;
+        let matcher = Matcher::new(vec![
+            Term::new("Cross", "克洛斯"),
+            Term::new("Mongrel", "蒙格勒"),
+            Term::new("Light", "轻甲"),
+            unapproved,
+        ]);
+
+        // Lowercase common verb "cross" must NOT be masked.
+        let (plain, plain_slots) = mask_proper_noun_terms("We must cross the desert.", &matcher);
+        assert!(plain_slots.is_empty(), "{plain_slots:?}");
+        assert_eq!(plain, "We must cross the desert.");
+
+        // Capitalized proper noun "Cross" and approved single-word "Mongrel" ARE masked.
+        // Unapproved "Squin" and common-word collision "Light" are NOT masked.
+        let src = "A katana forged by Cross in Mongrel under Light in Squin.";
+        let (masked, slots) = mask_proper_noun_terms(src, &matcher);
+        assert_eq!(slots.len(), 2, "{slots:?}");
+        assert!(masked.contains("XUT0X") && masked.contains("XUT1X"));
+        assert!(masked.contains("Light"));
+        assert!(masked.contains("Squin"));
+        assert_eq!(
+            unmask_proper_noun_terms(
+                &masked.replace("A katana forged by", "一把由").replace(" in ", "在").replace(" under ", "于"),
+                &slots
+            ),
+            Some("一把由克洛斯在蒙格勒于Light在Squin.".to_owned())
+        );
+    }
+
+    #[test]
+    fn normalize_cjk_post_strips_stray_spaces_and_normalizes_punct() {
+        assert_eq!(
+            normalize_cjk_post("沙克 战士, 你好! 等一下.", "zh-Hans"),
+            "沙克战士，你好！等一下。"
+        );
+        // Preserves ellipsis, decimals, filenames, and Korean word spacing.
+        assert_eq!(normalize_cjk_post("等等... 版本1.5 foo.mod", "zh-Hans"), "等等... 版本1.5 foo.mod");
+        assert_eq!(normalize_cjk_post("안녕하세요 세계", "ko"), "안녕하세요 세계");
+    }
+
+    #[test]
+    fn finalize_free_mt_repairs_forbidden_terms_and_runs_cjk_qa_and_sanity() {
+        let mut cats = Term::new("cats", "凯特币");
+        cats.forbidden = vec!["猫咪".into(), "猫".into()];
+        let matcher = Matcher::new(vec![cats]);
+
+        // Forbidden mistranslation gets repaired to canonical target and passes QA cleanly.
+        let (repaired, warnings) = finalize_free_mt_translation(
+            &matcher,
+            "Pay 200 cats now.",
+            "现在支付 200 猫咪。",
+            "en",
+            "zh-Hans",
+            "TestMod",
+        );
+        assert_eq!(repaired, "现在支付 200 凯特币。");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // Untranslated echo on zh-Hans triggers SanityCheck warning -> doubt = true.
+        let (_, echo_warnings) = finalize_free_mt_translation(
+            &matcher,
+            "Heavy Desert Armor",
+            "Heavy Desert Armor",
+            "en",
+            "zh-Hans",
+            "TestMod",
+        );
+        assert!(
+            echo_warnings.iter().any(|w| w.starts_with("SanityCheck:")),
+            "{echo_warnings:?}"
+        );
+    }
+
+    #[test]
+    fn units_translate_req_defaults_source_lang_and_accepts_override() {
+        let def: UnitsTranslateReq = serde_json::from_value(json!({
+            "game": "kenshi",
+            "modKey": "m1",
+            "modName": "Mod 1",
+            "units": []
+        }))
+        .unwrap();
+        assert_eq!(def.source_lang, "en");
+
+        let custom: UnitsTranslateReq = serde_json::from_value(json!({
+            "game": "kenshi",
+            "modKey": "m1",
+            "modName": "Mod 1",
+            "sourceLang": "ja",
+            "targetLang": "zh-Hans",
+            "units": []
+        }))
+        .unwrap();
+        assert_eq!(custom.source_lang, "ja");
+    }
+
+    #[test]
+    fn qa_check_termbase_suppresses_skipped_lowercase_homonym_only() {
+        let matcher = Matcher::new(vec![Term::new("Cross", "克罗斯")]);
+        // Lowercase verb usage must NOT trigger a false-positive TermMissing warning.
+        assert!(
+            qa_check_termbase(
+                &matcher,
+                "Don't cross the desert alone at night.",
+                "不要在夜晚独自穿越沙漠。"
+            )
+            .is_empty()
+        );
+        // Capitalized proper-noun usage MUST still trigger TermMissing when absent.
+        let issues = qa_check_termbase(
+            &matcher,
+            "A Meitou blade forged by Cross.",
+            "一把未知工匠锻造的铭刀。",
+        );
+        assert!(
+            issues.iter().any(|w| w.starts_with("TermMissing: 'Cross'")),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn kenshi_core_terms_handle_capitalized_singular_cat_without_matching_animal_or_catun() {
+        let mut user_cats = Term::new("Cats", "开特币");
+        user_cats.forbidden = vec!["猫".into(), "猫咪".into()];
+        let base = Arc::new(Matcher::new(vec![user_cats]));
+        let matcher = with_kenshi_core_terms(base, "zh-Hans");
+
+        // Capitalized singular "Cat" inherits user's "Cats" target and gets masked.
+        let (masked, slots) =
+            mask_proper_noun_terms("Traders count every single Cat before leaving.", &matcher);
+        assert_eq!(slots.len(), 1, "{slots:?}");
+        assert_eq!(slots[0].1, "开特币");
+        assert!(masked.contains("XUT0X"));
+
+        // Lowercase animal "cat" and place name "Catun" do NOT falsely match singular "Cat".
+        let (animal, animal_slots) =
+            mask_proper_noun_terms("A small cat slept near Catun.", &matcher);
+        assert!(animal_slots.is_empty(), "{animal_slots:?}");
+        assert_eq!(animal, "A small cat slept near Catun.");
     }
 }
