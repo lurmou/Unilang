@@ -68,6 +68,43 @@ fn degraded_ttl(requested: &str, result: &QuickResult) -> Option<Duration> {
     degraded.then_some(DEGRADED_CACHE_TTL)
 }
 
+const QUICK_CACHE_MAX_ENTRIES: usize = 512;
+
+fn evict_cache_overflow<K: Eq + std::hash::Hash + Clone>(
+    cache: &mut HashMap<K, CachedQuick>,
+    max_entries: usize,
+    now: Instant,
+) {
+    if cache.len() < max_entries {
+        return;
+    }
+    cache.retain(|_, v| cache_is_fresh(v.expires_at, now));
+    if cache.len() < max_entries {
+        return;
+    }
+    // Evict a quarter of the cache (preferring expiring degraded entries) instead of wiping all 512 entries.
+    let drop_count = (max_entries / 4).max(1);
+    let mut keys_to_drop: Vec<K> = cache
+        .iter()
+        .filter(|(_, v)| v.expires_at.is_some())
+        .map(|(k, _)| k.clone())
+        .take(drop_count)
+        .collect();
+    if keys_to_drop.len() < drop_count {
+        let need = drop_count - keys_to_drop.len();
+        keys_to_drop.extend(
+            cache
+                .iter()
+                .filter(|(_, v)| v.expires_at.is_none())
+                .map(|(k, _)| k.clone())
+                .take(need),
+        );
+    }
+    for k in keys_to_drop {
+        cache.remove(&k);
+    }
+}
+
 fn cache_is_fresh(expires_at: Option<Instant>, now: Instant) -> bool {
     expires_at.is_none_or(|e| now < e)
 }
@@ -376,9 +413,8 @@ pub async fn translate(
     let store_cache = |res: QuickResult| -> QuickResult {
         let expires_at = degraded_ttl(prov, &res).map(|ttl| Instant::now() + ttl);
         let mut guard = cache.lock().unwrap();
-        if guard.len() >= 512 {
-            guard.clear();
-        }
+        let now = Instant::now();
+        evict_cache_overflow(&mut guard, QUICK_CACHE_MAX_ENTRIES, now);
         guard.insert(
             cache_key.clone(),
             CachedQuick {
@@ -560,5 +596,44 @@ mod tests {
         assert!(cache_is_fresh(Some(now + DEGRADED_CACHE_TTL), now));
         assert!(!cache_is_fresh(Some(now), now));
         assert!(!cache_is_fresh(Some(now - Duration::from_secs(1)), now));
+    }
+
+    #[test]
+    fn cache_overflow_evicts_subset_instead_of_wiping_all() {
+        let now = Instant::now();
+        let mut cache = HashMap::new();
+        for i in 0..QUICK_CACHE_MAX_ENTRIES {
+            let expires_at = if i < 10 {
+                Some(now - Duration::from_secs(1))
+            } else {
+                None
+            };
+            cache.insert(
+                i,
+                CachedQuick {
+                    result: result("bing", &[]),
+                    expires_at,
+                },
+            );
+        }
+        evict_cache_overflow(&mut cache, QUICK_CACHE_MAX_ENTRIES, now);
+        assert_eq!(cache.len(), QUICK_CACHE_MAX_ENTRIES - 10);
+        for i in 0..10 {
+            assert!(!cache.contains_key(&i));
+        }
+
+        // Fill back up with non-expiring entries and ensure partial eviction preserves majority.
+        for i in QUICK_CACHE_MAX_ENTRIES..QUICK_CACHE_MAX_ENTRIES + 10 {
+            cache.insert(
+                i,
+                CachedQuick {
+                    result: result("bing", &[]),
+                    expires_at: None,
+                },
+            );
+        }
+        evict_cache_overflow(&mut cache, QUICK_CACHE_MAX_ENTRIES, now);
+        assert!(cache.len() > QUICK_CACHE_MAX_ENTRIES / 2);
+        assert!(cache.len() < QUICK_CACHE_MAX_ENTRIES);
     }
 }
