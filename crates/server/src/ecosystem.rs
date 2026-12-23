@@ -1119,6 +1119,16 @@ fn with_kenshi_core_terms(base: Arc<Matcher>, target_lang: &str) -> Arc<Matcher>
             terms.push(term);
         }
     }
+    if let Some(&cats_idx) = idx_by_lower.get("cats")
+        && !terms
+            .iter()
+            .any(|t| t.source.trim() == "Cat" && t.case_sensitive)
+    {
+        let mut singular_cat = Term::new("Cat", terms[cats_idx].target.clone());
+        singular_cat.forbidden = terms[cats_idx].forbidden.clone();
+        singular_cat.case_sensitive = true;
+        terms.push(singular_cat);
+    }
     Arc::new(Matcher::new(terms))
 }
 
@@ -1670,13 +1680,13 @@ fn protected_token_spans(s: &str) -> Vec<(usize, usize)> {
             }
         }
         // <color=...> / </color>
-        if s[i..].starts_with("<color=") || s[i..].starts_with("</color>") {
-            if let Some(rel_end) = s[i..].find('>') {
-                let end = i + rel_end + 1;
-                spans.push((i, end));
-                i = end;
-                continue;
-            }
+        if (s[i..].starts_with("<color=") || s[i..].starts_with("</color>"))
+            && let Some(rel_end) = s[i..].find('>')
+        {
+            let end = i + rel_end + 1;
+            spans.push((i, end));
+            i = end;
+            continue;
         }
         // Advance to next UTF-8 char boundary
         let step = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
@@ -2647,6 +2657,41 @@ fn collect_chunk_examples(
     out
 }
 
+/// Returns true when a `TermMissing` violation comes from a capitalized
+/// single-word proper noun (without explicit `forbidden` traps) whose hits in
+/// `source` are all lowercase (e.g. `"cross the desert"` vs. smith `"Cross"`),
+/// matching `mask_proper_noun_terms`'s homonym guard to avoid false `doubt`.
+fn is_skipped_lowercase_homonym(matcher: &Matcher, source: &str, term_source: &str) -> bool {
+    let trimmed = term_source.trim();
+    if trimmed.contains(' ')
+        || !trimmed.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+    {
+        return false;
+    }
+    let is_all_caps = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .all(|c| c.is_ascii_uppercase());
+    if is_all_caps {
+        return false;
+    }
+    let mut saw_hit = false;
+    for h in matcher.find(source) {
+        let term = &matcher.terms()[h.term];
+        if term.source.trim().eq_ignore_ascii_case(trimmed) {
+            if !term.forbidden.is_empty() {
+                return false;
+            }
+            saw_hit = true;
+            let matched = &source[h.range.start..h.range.end];
+            if matched.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                return false;
+            }
+        }
+    }
+    saw_hit
+}
+
 /// Check unmasked translation against approved glossary terms (`TermForbidden` / `TermMissing`).
 fn qa_check_termbase(matcher: &Matcher, source: &str, target_unmasked: &str) -> Vec<String> {
     if matcher.is_empty() {
@@ -2654,14 +2699,25 @@ fn qa_check_termbase(matcher: &Matcher, source: &str, target_unmasked: &str) -> 
     }
     unilang_termbase::check(matcher, source, target_unmasked)
         .into_iter()
-        .map(|v| match v {
+        .filter_map(|v| match v {
             Violation::Forbidden {
                 source,
                 used,
                 expected,
-            } => format!("TermForbidden: '{source}' must use '{expected}', never '{used}'"),
-            Violation::Missing { source, expected } => {
-                format!("TermMissing: '{source}' must be translated as '{expected}'")
+            } => Some(format!(
+                "TermForbidden: '{source}' must use '{expected}', never '{used}'"
+            )),
+            Violation::Missing {
+                source: term_src,
+                expected,
+            } => {
+                if is_skipped_lowercase_homonym(matcher, source, &term_src) {
+                    None
+                } else {
+                    Some(format!(
+                        "TermMissing: '{term_src}' must be translated as '{expected}'"
+                    ))
+                }
             }
         })
         .collect()
@@ -3453,5 +3509,50 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(custom.source_lang, "ja");
+    }
+
+    #[test]
+    fn qa_check_termbase_suppresses_skipped_lowercase_homonym_only() {
+        let matcher = Matcher::new(vec![Term::new("Cross", "克罗斯")]);
+        // Lowercase verb usage must NOT trigger a false-positive TermMissing warning.
+        assert!(
+            qa_check_termbase(
+                &matcher,
+                "Don't cross the desert alone at night.",
+                "不要在夜晚独自穿越沙漠。"
+            )
+            .is_empty()
+        );
+        // Capitalized proper-noun usage MUST still trigger TermMissing when absent.
+        let issues = qa_check_termbase(
+            &matcher,
+            "A Meitou blade forged by Cross.",
+            "一把未知工匠锻造的铭刀。",
+        );
+        assert!(
+            issues.iter().any(|w| w.starts_with("TermMissing: 'Cross'")),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn kenshi_core_terms_handle_capitalized_singular_cat_without_matching_animal_or_catun() {
+        let mut user_cats = Term::new("Cats", "开特币");
+        user_cats.forbidden = vec!["猫".into(), "猫咪".into()];
+        let base = Arc::new(Matcher::new(vec![user_cats]));
+        let matcher = with_kenshi_core_terms(base, "zh-Hans");
+
+        // Capitalized singular "Cat" inherits user's "Cats" target and gets masked.
+        let (masked, slots) =
+            mask_proper_noun_terms("Traders count every single Cat before leaving.", &matcher);
+        assert_eq!(slots.len(), 1, "{slots:?}");
+        assert_eq!(slots[0].1, "开特币");
+        assert!(masked.contains("XUT0X"));
+
+        // Lowercase animal "cat" and place name "Catun" do NOT falsely match singular "Cat".
+        let (animal, animal_slots) =
+            mask_proper_noun_terms("A small cat slept near Catun.", &matcher);
+        assert!(animal_slots.is_empty(), "{animal_slots:?}");
+        assert_eq!(animal, "A small cat slept near Catun.");
     }
 }
