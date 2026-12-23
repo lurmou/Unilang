@@ -77,7 +77,92 @@ fn is_sensitive_key(normalized: &str, in_query: bool) -> bool {
         || (in_query && normalized == "key")
 }
 
-/// 脱敏常见密钥/令牌模式，避免写进日志、诊断包或反馈。
+/// 脱敏用户目录名：按宿主路径语义匹配，不枚举字面形态。
+///
+/// Windows 路径大小写不敏感、两种分隔符等价，盘符任意，用户名可含空格
+/// （取到下一个分隔符为止）；UNC `\\server\Users\<name>` 同理。POSIX
+/// 路径大小写敏感，只认 `/home/` 与 `/Users/` 的确切形态，避免误伤
+/// URL 里的 `/users/` 段。
+pub(crate) fn redact_user_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let rest = &input[i..];
+        // Windows 盘符路径：C:\Users\<name> / c:/users/<name> 等任意组合。
+        let drive_users = bytes.len() - i >= 9
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && matches!(bytes[i + 2], b'\\' | b'/')
+            && rest
+                .get(3..8)
+                .is_some_and(|u| u.eq_ignore_ascii_case("users"))
+            && matches!(bytes[i + 8], b'\\' | b'/');
+        // UNC 路径：\\server\Users\<name>。
+        let unc_users_len = if let Some(after) = rest.strip_prefix("\\\\") {
+            after.find('\\').and_then(|sep| {
+                let tail = &after[sep + 1..];
+                (tail.len() > 6
+                    && tail
+                        .get(..5)
+                        .is_some_and(|u| u.eq_ignore_ascii_case("users"))
+                    && matches!(tail.as_bytes()[5], b'\\' | b'/'))
+                .then_some(2 + sep + 1 + 6)
+            })
+        } else {
+            None
+        };
+        // 盘符相对路径：C:Users\<name>（无分隔符，相对该盘当前目录）。
+        let drive_relative_users = bytes.len() - i >= 8
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && rest
+                .get(2..7)
+                .is_some_and(|u| u.eq_ignore_ascii_case("users"))
+            && matches!(bytes[i + 7], b'\\' | b'/');
+        // 根相对路径：\Users\<name>（相对当前盘根目录）。
+        let root_relative_users = bytes.len() - i >= 7
+            && bytes[i] == b'\\'
+            && rest
+                .get(1..6)
+                .is_some_and(|u| u.eq_ignore_ascii_case("users"))
+            && matches!(bytes[i + 6], b'\\' | b'/');
+        let (prefix_len, marker) = if drive_users {
+            (9, "%USER%")
+        } else if drive_relative_users {
+            (8, "%USER%")
+        } else if root_relative_users {
+            (7, "%USER%")
+        } else if let Some(len) = unc_users_len {
+            (len, "%USER%")
+        } else if rest.starts_with("/home/") {
+            (6, "$USER")
+        } else if rest.starts_with("/Users/") {
+            (7, "$USER")
+        } else {
+            (0, "")
+        };
+        if prefix_len > 0 {
+            let name = &rest[prefix_len..];
+            let name_len = name
+                .find(['\\', '/', '"', '\'', ')', ']', '\n'])
+                .unwrap_or(name.len());
+            if name_len > 0 {
+                out.push_str(&rest[..prefix_len]);
+                out.push_str(marker);
+                i += prefix_len + name_len;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// 脱敏用户目录名与常见密钥/令牌模式，避免写进日志、诊断包或反馈。
+/// 用户目录部分见 `redact_user_paths`；反馈、日志、诊断包共用本函数，口径一致。
 ///
 /// 按凭据的表示形态枚举，而不是只认某一种写法：`Authorization`/`Cookie`
 /// 整值（scheme 名大小写不敏感，RFC 9110 §11.1）、裸 scheme（Bearer/Basic/
@@ -87,6 +172,10 @@ fn is_sensitive_key(normalized: &str, in_query: bool) -> bool {
 /// 但用户仍可能把带密码的 base_url 写进配置）。只提及这些词的健康文本
 /// （如 `token expired`、`key count=3`）不改动。
 pub fn redact(s: &str) -> String {
+    redact_credentials(&redact_user_paths(s))
+}
+
+fn redact_credentials(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -528,6 +617,31 @@ mod tests {
         assert!(clean.contains("&q=hi"), "clean={clean}");
         let clean = redact(&format!("https://user:{secret}@example.com/v1"));
         assert!(clean.contains("https://user:***@example.com/v1"), "clean={clean}");
+    }
+
+    #[test]
+    fn redact_covers_user_path_forms() {
+        // 诊断包/日志与反馈同口径：各种 Windows 路径形态与 POSIX 形态
+        // 的用户名都不得出现在导出文本里。
+        for raw in [
+            r"err C:\Users\alice\AppData\Local",
+            r"err c:/users/alice/AppData",
+            r"err C:Users\alice\AppData",
+            r"err \Users\alice\AppData\Local",
+            r"err \\fileserver\Users\alice\mods",
+            "err /home/alice/mods",
+            "err /Users/alice/mods",
+        ] {
+            let clean = redact(raw);
+            assert!(!clean.contains("alice"), "raw={raw} clean={clean}");
+        }
+        // 健康文本保留：非用户目录路径与小写 URL 段不误伤。
+        for raw in [
+            r"mod at D:\SteamLibrary\steamapps\workshop\123 failed",
+            "see https://example.com/users/alice/profile",
+        ] {
+            assert_eq!(redact(raw), raw);
+        }
     }
 
     #[test]
