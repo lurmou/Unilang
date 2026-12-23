@@ -643,6 +643,20 @@ impl TokenUsage {
         self.completion += other.completion;
     }
 
+    /// 从 chat 响应体取 usage；兼容 prompt/completion 与 input/output 两套字段名。
+    fn from_response(v: &Value) -> TokenUsage {
+        TokenUsage {
+            prompt: v["usage"]["prompt_tokens"]
+                .as_u64()
+                .or_else(|| v["usage"]["input_tokens"].as_u64())
+                .unwrap_or(0),
+            completion: v["usage"]["completion_tokens"]
+                .as_u64()
+                .or_else(|| v["usage"]["output_tokens"].as_u64())
+                .unwrap_or(0),
+        }
+    }
+
     pub fn total(self) -> u64 {
         self.prompt + self.completion
     }
@@ -1042,16 +1056,7 @@ impl OpenAiCompat {
         let url = format!("{}/chat/completions", self.base_url);
         let resp = self.post_chat_with_param_fallback(&url, &mut body).await?;
         let v: Value = resp.json().await?;
-        let usage = TokenUsage {
-            prompt: v["usage"]["prompt_tokens"]
-                .as_u64()
-                .or_else(|| v["usage"]["input_tokens"].as_u64())
-                .unwrap_or(0),
-            completion: v["usage"]["completion_tokens"]
-                .as_u64()
-                .or_else(|| v["usage"]["output_tokens"].as_u64())
-                .unwrap_or(0),
-        };
+        let usage = TokenUsage::from_response(&v);
         let finish_reason = v["choices"][0]["finish_reason"].as_str().unwrap_or("");
         if matches!(finish_reason, "content_filter" | "safety") {
             return Err(EngineError::Refused(format!(
@@ -1189,16 +1194,7 @@ impl OpenAiCompat {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let resp = self.post_chat_with_param_fallback(&url, &mut body).await?;
         let v: Value = resp.json().await?;
-        let usage = TokenUsage {
-            prompt: v["usage"]["prompt_tokens"]
-                .as_u64()
-                .or_else(|| v["usage"]["input_tokens"].as_u64())
-                .unwrap_or(0),
-            completion: v["usage"]["completion_tokens"]
-                .as_u64()
-                .or_else(|| v["usage"]["output_tokens"].as_u64())
-                .unwrap_or(0),
-        };
+        let usage = TokenUsage::from_response(&v);
         let finish_reason = v["choices"][0]["finish_reason"].as_str().unwrap_or("");
         if matches!(finish_reason, "content_filter" | "safety") {
             return Err(EngineError::Refused(format!(
@@ -1302,16 +1298,7 @@ impl OpenAiCompat {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let resp = self.post_chat_with_param_fallback(&url, &mut body).await?;
         let v: Value = resp.json().await?;
-        let usage = TokenUsage {
-            prompt: v["usage"]["prompt_tokens"]
-                .as_u64()
-                .or_else(|| v["usage"]["input_tokens"].as_u64())
-                .unwrap_or(0),
-            completion: v["usage"]["completion_tokens"]
-                .as_u64()
-                .or_else(|| v["usage"]["output_tokens"].as_u64())
-                .unwrap_or(0),
-        };
+        let usage = TokenUsage::from_response(&v);
         let content = v["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| EngineError::BadResponse("缺少 choices[0].message.content".into()))?;
@@ -1386,16 +1373,7 @@ impl OpenAiCompat {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let resp = self.post_chat_with_param_fallback(&url, &mut body).await?;
         let v: Value = resp.json().await?;
-        let usage = TokenUsage {
-            prompt: v["usage"]["prompt_tokens"]
-                .as_u64()
-                .or_else(|| v["usage"]["input_tokens"].as_u64())
-                .unwrap_or(0),
-            completion: v["usage"]["completion_tokens"]
-                .as_u64()
-                .or_else(|| v["usage"]["output_tokens"].as_u64())
-                .unwrap_or(0),
-        };
+        let usage = TokenUsage::from_response(&v);
         let finish_reason = v["choices"][0]["finish_reason"].as_str().unwrap_or("");
         if matches!(finish_reason, "content_filter" | "safety") {
             return Err(EngineError::Refused(format!(
