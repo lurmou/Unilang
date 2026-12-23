@@ -253,12 +253,39 @@ pub enum Violation {
 }
 
 fn contains(hay: &str, needle: &str) -> bool {
-    if needle.is_ascii() {
-        hay.to_ascii_lowercase()
-            .contains(&needle.to_ascii_lowercase())
-    } else {
-        hay.contains(needle)
+    if !needle.is_ascii() {
+        return hay.contains(needle);
     }
+    // ASCII 术语按整词判定，不能裸子串：规定译法 "Bus" 不能被 "Business"
+    // 冒充，禁用译法 "core" 也不能在 "score" 里误报。相邻的 ASCII 字母数字
+    // 或下划线说明命中只是更长标识符的一部分；相邻汉字仍算边界（中文译文里
+    // "使用Bus终端" 是正常写法）。针首/尾是非词字符（如 "C++"、".NET"）时
+    // 该侧不要求边界，保持原有子串语义。
+    let hay = hay.to_ascii_lowercase();
+    let needle = needle.to_ascii_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let is_ascii_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let first_is_word = needle.chars().next().is_some_and(is_ascii_word);
+    let last_is_word = needle.chars().next_back().is_some_and(is_ascii_word);
+    let mut from = 0;
+    while let Some(off) = hay[from..].find(&needle) {
+        let start = from + off;
+        let end = start + needle.len();
+        let before_ok = !first_is_word
+            || hay[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_ascii_word(c));
+        let after_ok =
+            !last_is_word || hay[end..].chars().next().is_none_or(|c| !is_ascii_word(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
 }
 
 /// 检查一条译文是否遵守术语。
@@ -372,6 +399,34 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert!(matches!(v[0], Violation::Forbidden { .. }));
         assert!(matches!(v[1], Violation::Missing { .. }));
+    }
+
+    #[test]
+    fn check_ascii_terms_need_word_boundary() {
+        // 规定译法是 ASCII 时，词内子串不算用对：Business 里的 Bus、
+        // Bus2 / my_bus 里的 Bus 都不能冒充。
+        let mt = m(vec![Term::new("Bus", "Bus")]);
+        for bad in ["Business 终端", "Bus2 型号", "my_bus 标识"] {
+            let v = check(&mt, "Bus", bad);
+            assert_eq!(v.len(), 1, "{bad}");
+            assert!(matches!(v[0], Violation::Missing { .. }), "{bad}");
+        }
+        // 健康对照：独立出现、汉字相邻、大小写不同、坏形态后另有真命中，
+        // 都算用对。
+        for good in ["Bus 终端", "使用Bus终端", "bus 终端", "Business Bus"] {
+            assert!(check(&mt, "Bus", good).is_empty(), "{good}");
+        }
+        // 禁用译法同理：score 里的 core 不误报，独立 core 才报。
+        let mut t = Term::new("Core", "核心");
+        t.forbidden = vec!["core".into()];
+        let mt = m(vec![t]);
+        assert!(check(&mt, "Core", "score 100 核心").is_empty());
+        let v = check(&mt, "Core", "core 核心");
+        assert_eq!(v.len(), 1);
+        assert!(matches!(v[0], Violation::Forbidden { .. }));
+        // 针首/尾是非词字符时该侧不要求边界，健康形态不变。
+        let mt = m(vec![Term::new("Language", "C++"), Term::new("Runtime", ".NET")]);
+        assert!(check(&mt, "Language Runtime", "C++ 与 x.NET").is_empty());
     }
 
     #[test]
