@@ -148,6 +148,39 @@ pub(crate) async fn db_read<T: Send + 'static>(
 
 // ───────────────────────────── 安全边界 ─────────────────────────────
 
+/// 本地模式的 authority（Host 头 / Origin 的 host:port 部分）只认回环：
+/// localhost（大小写不敏感）或回环 IP 字面量（127.0.0.0/8、::1 含展开与
+/// IPv4-mapped 形态），端口必须与监听端口一致。域名一律拒绝——重绑定
+/// 域名解析到回环时 Host 里仍是域名，这是防线所在。
+fn loopback_authority_ok(authority: &str, port: u16) -> bool {
+    let authority = authority.trim();
+    let (host, port_str) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, rest)) = rest.split_once(']') else {
+            return false;
+        };
+        let Some(port_str) = rest.strip_prefix(':') else {
+            return false;
+        };
+        (host, port_str)
+    } else {
+        let Some((host, port_str)) = authority.rsplit_once(':') else {
+            return false;
+        };
+        // 未加方括号的 IPv6 不是合法 authority，不靠 rsplit 猜端口。
+        if host.contains(':') {
+            return false;
+        }
+        (host, port_str)
+    };
+    if port_str.parse::<u16>() != Ok(port) {
+        return false;
+    }
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(crate::is_loopback_ip)
+}
+
 fn host_ok(headers: &HeaderMap, port: u16, server_mode: bool) -> bool {
     let Some(h) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return false;
@@ -155,7 +188,7 @@ fn host_ok(headers: &HeaderMap, port: u16, server_mode: bool) -> bool {
     if server_mode {
         return !h.trim().is_empty();
     }
-    h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}")
+    loopback_authority_ok(h, port)
 }
 
 fn origin_ok(headers: &HeaderMap, port: u16, server_mode: bool) -> bool {
@@ -163,7 +196,9 @@ fn origin_ok(headers: &HeaderMap, port: u16, server_mode: bool) -> bool {
         return true;
     };
     if !server_mode {
-        return o == format!("http://127.0.0.1:{port}") || o == format!("http://localhost:{port}");
+        return o
+            .strip_prefix("http://")
+            .is_some_and(|authority| loopback_authority_ok(authority, port));
     }
     let expected_host = headers
         .get("x-forwarded-host")
@@ -2939,4 +2974,91 @@ async fn settings_put(State(st): S, Json(mut s): Json<Settings>) -> R<Settings> 
     s.save(&st.settings_path)?;
     *st.settings.lock().expect("设置锁") = s.clone();
     Ok(Json(s))
+}
+
+#[cfg(test)]
+mod loopback_guard_tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn loopback_bind_forms_are_local_not_server_mode() {
+        // 坏形态：旧字符串白名单把这些回环绑定误判为对外监听，
+        // server_mode 下任意 Host 都放行，DNS 重绑定防线失效。
+        for ip in [
+            "127.0.0.1",
+            "127.0.0.2",
+            "127.255.0.1",
+            "::1",
+            "0:0:0:0:0:0:0:1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(
+                crate::is_loopback_ip(ip.parse().unwrap()),
+                "{ip} 应为回环"
+            );
+        }
+        // 健康对照：对外/未指定地址仍是 server_mode。
+        for ip in ["0.0.0.0", "::", "192.168.1.5", "8.8.8.8", "::ffff:192.168.1.5"] {
+            assert!(
+                !crate::is_loopback_ip(ip.parse().unwrap()),
+                "{ip} 不应为回环"
+            );
+        }
+    }
+
+    #[test]
+    fn local_host_and_origin_accept_loopback_reject_domains() {
+        let port = 47821;
+        for host in [
+            "127.0.0.1:47821",
+            "127.0.0.2:47821",
+            "localhost:47821",
+            "LOCALHOST:47821",
+            "[::1]:47821",
+            "[0:0:0:0:0:0:0:1]:47821",
+            "[::ffff:127.0.0.1]:47821",
+        ] {
+            assert!(host_ok(&headers(&[("host", host)]), port, false), "{host}");
+            let origin = format!("http://{host}");
+            assert!(
+                origin_ok(&headers(&[("origin", &origin)]), port, false),
+                "{origin}"
+            );
+        }
+        for host in [
+            "evil.example:47821",
+            "127.0.0.1.evil.example:47821",
+            "192.168.1.5:47821",
+            "127.0.0.1:9999",
+            "127.0.0.1",
+            "[::1]47821",
+            "::1:47821",
+        ] {
+            assert!(!host_ok(&headers(&[("host", host)]), port, false), "{host}");
+        }
+        assert!(!origin_ok(
+            &headers(&[("origin", "http://evil.example:47821")]),
+            port,
+            false
+        ));
+        // 健康对照：server_mode 行为不变（任意非空 Host 放行），
+        // 无 Origin 头仍放行（非浏览器客户端）。
+        assert!(host_ok(
+            &headers(&[("host", "example.com")]),
+            port,
+            true
+        ));
+        assert!(origin_ok(&headers(&[]), port, false));
+    }
 }

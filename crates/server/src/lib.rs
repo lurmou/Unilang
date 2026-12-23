@@ -265,9 +265,13 @@ impl SessionStore {
     }
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let h = host.trim();
-    h.is_empty() || h == "127.0.0.1" || h == "localhost" || h == "::1"
+/// 回环判定按解析后的 IP，不按字符串枚举：127.0.0.0/8 全段与 ::1 的
+/// 展开写法都是回环，字符串白名单会把 127.0.0.2 误判成对外监听，
+/// 从而关掉 Host 校验（DNS 重绑定防线）。IPv4-mapped 形态
+/// （::ffff:127.0.0.1）实际绑定的也是 IPv4 回环，一并认。
+pub(crate) fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    ip.is_loopback()
+        || matches!(ip, std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()))
 }
 
 async fn shutdown_signal() {
@@ -346,7 +350,7 @@ pub async fn serve(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let server_mode = !is_loopback_host(bind_host) || password.is_some();
+    let server_mode = !is_loopback_ip(ip) || password.is_some();
 
     let listener = tokio::net::TcpListener::bind(SocketAddr::from((ip, cfg.port)))
         .await
