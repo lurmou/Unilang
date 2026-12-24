@@ -44,10 +44,16 @@ pub struct VdfError {
     pub msg: String,
 }
 
+/// 块嵌套上限，与 formats 的 JSON 解析器及 serde_json 一致：Steam 文件实际
+/// 只有几层，深嵌套输入（损坏/伪造的 .vdf/.acf）必须报语法错误，
+/// 不能靠递归把调用栈撑到进程 abort；Value 的 Clone/Drop 同样递归。
+const MAX_DEPTH: usize = 128;
+
 struct P<'a> {
     s: &'a [u8],
     i: usize,
     line: usize,
+    depth: usize,
 }
 
 impl P<'_> {
@@ -173,8 +179,14 @@ impl P<'_> {
             }
             let val = match self.s.get(self.i) {
                 Some(b'{') => {
+                    if self.depth >= MAX_DEPTH {
+                        return self.err(&format!("嵌套超过 {MAX_DEPTH} 层"));
+                    }
                     self.i += 1;
-                    self.map(false)?
+                    self.depth += 1;
+                    let inner = self.map(false);
+                    self.depth -= 1;
+                    inner?
                 }
                 Some(_) => Value::Str(self.token()?),
                 None => return self.err("key 后面缺少值"),
@@ -191,6 +203,7 @@ pub fn parse(text: &str) -> Result<Value, VdfError> {
         s: text.as_bytes(),
         i: 0,
         line: 1,
+        depth: 0,
     }
     .map(true)
 }
@@ -256,6 +269,38 @@ mod tests {
         let root = v.get("root").unwrap();
         assert_eq!(root.str("os [$WIN32]"), Some("win"));
         assert_eq!(root.str("k"), Some("v=1"));
+    }
+
+    #[test]
+    fn nesting_depth_is_bounded() {
+        // 修复前：map 对每个 `{` 无界递归，万层嵌套的损坏/伪造文件
+        // 会栈溢出 abort 整个进程，而不是返回 VdfError。
+        let nest = |n: usize| {
+            let mut s = String::new();
+            for _ in 0..n {
+                s.push_str("\"k\" { ");
+            }
+            s.push_str("\"leaf\" \"1\" ");
+            for _ in 0..n {
+                s.push_str("} ");
+            }
+            s
+        };
+        // 健康形态：实际 Steam 文件的浅层与恰达上限都照常解析。
+        for n in [1usize, 4, MAX_DEPTH] {
+            assert!(parse(&nest(n)).is_ok(), "depth {n}");
+        }
+        // 超上限与极端深度都报普通语法错误，不崩进程。
+        for n in [MAX_DEPTH + 1, 10_000] {
+            let e = parse(&nest(n)).unwrap_err();
+            assert!(e.msg.contains("嵌套超过"), "depth {n}: {}", e.msg);
+        }
+        // 兄弟分支各自计数：两个恰达上限的分支并列不叠加。
+        let two = format!("{} {}", nest(MAX_DEPTH), nest(MAX_DEPTH));
+        assert!(parse(&two).is_ok());
+        // 健康对照：普通浅层条目原样保留。
+        let v = parse("\"root\" { \"a\" \"1\" }").unwrap();
+        assert_eq!(v.get("root").unwrap().str("a"), Some("1"));
     }
 
     #[test]
