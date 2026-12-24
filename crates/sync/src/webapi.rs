@@ -42,15 +42,10 @@ fn strip_html(raw: &str, max_chars: usize) -> String {
             _ => {}
         }
     }
-    let cleaned = out
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&nbsp;", " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    // 单遍解码（与机翻侧共用 core 实现）：&amp;lt; 只解成字面 &lt;，
+    // 顺序 replace 链会双重解码；数字实体（&#39;）与 &apos; 一并覆盖。
+    let decoded = unilang_core::entities::html_unescape(&out);
+    let cleaned = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut clipped: String = cleaned.chars().take(max_chars).collect();
     if cleaned.chars().count() > max_chars {
         clipped.push('…');
@@ -275,6 +270,32 @@ mod tests {
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+
+    #[test]
+    fn strip_html_decodes_entities_once() {
+        // 健康形态：标签剥掉、常见实体解码、空白压缩。
+        assert_eq!(
+            strip_html("<p>Tom &amp; Jerry</p> &quot;hi&quot;", 400),
+            "Tom & Jerry \"hi\""
+        );
+        assert_eq!(strip_html("Use &lt;b&gt; tag", 400), "Use <b> tag");
+        // 双重转义只解一层：作者字面写下的 &lt; 不能变成 <。
+        assert_eq!(
+            strip_html("Write &amp;lt;b&amp;gt; literally", 400),
+            "Write &lt;b&gt; literally"
+        );
+        assert_eq!(
+            strip_html("Say &amp;quot;hi&amp;quot;", 400),
+            "Say &quot;hi&quot;"
+        );
+        assert_eq!(strip_html("a&amp;nbsp;b", 400), "a&nbsp;b");
+        // 数字实体与 &apos; 同样解码；未知实体与裸 & 原样保留。
+        assert_eq!(
+            strip_html("It&#39;s &apos;fine&apos; &#x27;ok&#x27;", 400),
+            "It's 'fine' 'ok'"
+        );
+        assert_eq!(strip_html("R&D &foo; co", 400), "R&D &foo; co");
+    }
 
     #[test]
     fn strip_bbcode_keeps_literal_brackets() {
