@@ -840,11 +840,9 @@ fn run_kenshi_sync_job(
                 let m = masker.mask(&entry.text, MaskStyle::Brackets);
                 let (term_masked, slots) = mask_proper_noun_terms(&m.text, &matcher);
                 let raw = if !slots.is_empty() {
-                    if let Some(res) = rt.block_on(translate_free_with_chunking(
-                        &term_masked,
-                        "en",
-                        "zh-Hans",
-                    )) && let Some(restored) = unmask_proper_noun_terms(&res, &slots)
+                    if let Some(res) =
+                        rt.block_on(translate_free_with_chunking(&term_masked, "en", "zh-Hans"))
+                        && let Some(restored) = unmask_proper_noun_terms(&res, &slots)
                     {
                         Some(restored)
                     } else {
@@ -1231,7 +1229,10 @@ fn mask_proper_noun_terms(text: &str, matcher: &Matcher) -> (String, Vec<(String
             .filter(|c| c.is_ascii_alphabetic())
             .all(|c| c.is_ascii_uppercase());
         let matched = &text[h.range.start..h.range.end];
-        let matched_starts_upper = matched.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+        let matched_starts_upper = matched
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase());
         let has_forbidden = !term.forbidden.is_empty() && src_len >= 3;
         let is_single_proper = !is_multi_word
             && starts_upper
@@ -1387,8 +1388,10 @@ fn repair_mt_forbidden_terms(matcher: &Matcher, source: &str, translated: &str) 
     out
 }
 
-/// Strip a glued lowercase English plural suffix `s` immediately following a
-/// slash-delimited placeholder token (`/[A-Z0-9_]{2,}/s` -> `/[A-Z0-9_]{2,}/`).
+/// Strip a glued lowercase English plural suffix `s` (or MT-mistranslated CJK
+/// second unit `秒`/`秒钟`/`秒鐘` caused by reading trailing `s` as seconds)
+/// immediately following a slash-delimited placeholder token
+/// (`/[A-Z0-9_]{2,}/s` -> `/[A-Z0-9_]{2,}/`).
 fn strip_glued_placeholder_plural(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -1404,17 +1407,24 @@ fn strip_glued_placeholder_plural(text: &str) -> String {
             }
             if j >= i + 3 && j < bytes.len() && bytes[j] == b'/' {
                 let after = j + 1;
-                if after < bytes.len() && bytes[after] == b's' {
-                    let after_s_ok = text[after + 1..]
+                let rest = &text[after..];
+                let strip_len = if let Some(after_s) = rest.strip_prefix('s') {
+                    let after_s_ok = after_s
                         .chars()
                         .next()
                         .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
-                    if after_s_ok {
-                        out.push_str(&text[last..after]);
-                        last = after + 1;
-                        i = after + 1;
-                        continue;
-                    }
+                    if after_s_ok { Some(1) } else { None }
+                } else {
+                    ["秒钟", "秒鐘", "秒"]
+                        .into_iter()
+                        .find(|suf| rest.starts_with(suf))
+                        .map(str::len)
+                };
+                if let Some(len) = strip_len {
+                    out.push_str(&text[last..after]);
+                    last = after + len;
+                    i = after + len;
+                    continue;
                 }
                 i = after;
                 continue;
@@ -1499,7 +1509,19 @@ fn normalize_cjk_post(text: &str, target_lang: &str) -> String {
     let is_cjk_close_punct = |c: char| {
         matches!(
             c,
-            '，' | '。' | '！' | '？' | '；' | '：' | '、' | '）' | '】' | '》' | '」' | '』' | '”' | '’'
+            '，' | '。'
+                | '！'
+                | '？'
+                | '；'
+                | '：'
+                | '、'
+                | '）'
+                | '】'
+                | '》'
+                | '」'
+                | '』'
+                | '”'
+                | '’'
         )
     };
     let mut out = String::with_capacity(text.len());
@@ -2664,7 +2686,10 @@ fn collect_chunk_examples(
 fn is_skipped_lowercase_homonym(matcher: &Matcher, source: &str, term_source: &str) -> bool {
     let trimmed = term_source.trim();
     if trimmed.contains(' ')
-        || !trimmed.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        || !trimmed
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
     {
         return false;
     }
@@ -2684,7 +2709,11 @@ fn is_skipped_lowercase_homonym(matcher: &Matcher, source: &str, term_source: &s
             }
             saw_hit = true;
             let matched = &source[h.range.start..h.range.end];
-            if matched.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+            if matched
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase())
+            {
                 return false;
             }
         }
@@ -3293,9 +3322,7 @@ mod tests {
         assert!(unmask_proper_noun_terms("一名 XUT0X 袭击了圣地。", &slots).is_none());
         assert!(unmask_proper_noun_terms("一名 XUT0X 袭击了 XUT1X 和 XUT9X。", &slots).is_none());
         // Duplicated token -> also corruption (doc contract), not two replacements.
-        assert!(
-            unmask_proper_noun_terms("XUT0X 和 XUT0X 袭击了 XUT1X。", &slots).is_none()
-        );
+        assert!(unmask_proper_noun_terms("XUT0X 和 XUT0X 袭击了 XUT1X。", &slots).is_none());
         // Lowercase token from MT still restores exactly once.
         assert_eq!(
             unmask_proper_noun_terms("一名 xut0x 袭击了 XUT1X。", &slots).as_deref(),
@@ -3357,8 +3384,16 @@ mod tests {
             "{:?}",
             masked.spans
         );
-        assert!(masked.spans.contains(&"%s".to_owned()), "{:?}", masked.spans);
-        assert!(masked.spans.contains(&"%d".to_owned()), "{:?}", masked.spans);
+        assert!(
+            masked.spans.contains(&"%s".to_owned()),
+            "{:?}",
+            masked.spans
+        );
+        assert!(
+            masked.spans.contains(&"%d".to_owned()),
+            "{:?}",
+            masked.spans
+        );
         assert!(
             masked.spans.contains(&"<color=#ff0000>".to_owned()),
             "{:?}",
@@ -3407,7 +3442,10 @@ mod tests {
 
     #[test]
     fn sentinels_preserved_detects_swallowed_and_duplicated_tokens() {
-        assert!(sentinels_preserved("你好 ⟦0⟧ 和 XUT1X", "Hello ⟦0⟧ and XUT1X"));
+        assert!(sentinels_preserved(
+            "你好 ⟦0⟧ 和 XUT1X",
+            "Hello ⟦0⟧ and XUT1X"
+        ));
         assert!(sentinels_preserved("A ⟦0⟧ XUT0X", "甲 ⟦0⟧ xut0x"));
         assert!(!sentinels_preserved("A ⟦0⟧ XUT0X", "甲 XUT0X"));
         assert!(!sentinels_preserved("A ⟦0⟧ XUT0X", "甲 ⟦0⟧"));
@@ -3490,7 +3528,10 @@ mod tests {
         assert!(masked.contains("Squin"));
         assert_eq!(
             unmask_proper_noun_terms(
-                &masked.replace("A katana forged by", "一把由").replace(" in ", "在").replace(" under ", "于"),
+                &masked
+                    .replace("A katana forged by", "一把由")
+                    .replace(" in ", "在")
+                    .replace(" under ", "于"),
                 &slots
             ),
             Some("一把由克洛斯在蒙格勒于Light在Squin.".to_owned())
@@ -3504,8 +3545,14 @@ mod tests {
             "沙克战士，你好！等一下。"
         );
         // Preserves ellipsis, decimals, filenames, and Korean word spacing.
-        assert_eq!(normalize_cjk_post("等等... 版本1.5 foo.mod", "zh-Hans"), "等等... 版本1.5 foo.mod");
-        assert_eq!(normalize_cjk_post("안녕하세요 세계", "ko"), "안녕하세요 세계");
+        assert_eq!(
+            normalize_cjk_post("等等... 版本1.5 foo.mod", "zh-Hans"),
+            "等等... 版本1.5 foo.mod"
+        );
+        assert_eq!(
+            normalize_cjk_post("안녕하세요 세계", "ko"),
+            "안녕하세요 세계"
+        );
     }
 
     #[test]
@@ -3635,6 +3682,23 @@ mod tests {
         assert_eq!(
             normalize_cjk_post("路径 /DIR/sub 与 A/B/C", "zh-Hans"),
             "路径 /DIR/sub 与 A/B/C"
+        );
+        // Strip MT-mistranslated CJK "秒"/"秒钟"/"秒鐘" glued after placeholder tokens.
+        assert_eq!(normalize_cjk_post("/GUARD/秒", "zh-Hans"), "/GUARD/");
+        assert_eq!(
+            normalize_cjk_post("一群/GUARD/秒正在巡逻。", "zh-Hans"),
+            "一群/GUARD/正在巡逻。"
+        );
+        assert_eq!(normalize_cjk_post("/GUARD/秒钟", "zh-Hans"), "/GUARD/");
+        assert_eq!(normalize_cjk_post("/GUARD/秒鐘", "zh-Hant"), "/GUARD/");
+        // Must not harm genuine duration strings or unrelated placeholders.
+        assert_eq!(
+            normalize_cjk_post("持续5秒，冷却10秒钟", "zh-Hans"),
+            "持续5秒，冷却10秒钟"
+        );
+        assert_eq!(
+            normalize_cjk_post("/GREASY/ thieves", "zh-Hans"),
+            "/GREASY/ thieves"
         );
     }
 
