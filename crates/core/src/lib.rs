@@ -10,6 +10,9 @@ pub mod model;
 pub mod state;
 
 pub use hash::source_hash;
-pub use hub::{HubEntry, HubKey, HubLookup, HubSourceTier, MemoryHub};
+pub use hub::{
+    HUB_PACK_VERSION, HubEntry, HubKey, HubLookup, HubPack, HubPackEntry, HubSourceTier, MemoryHub,
+    compute_source_hash, hub_pack_rel_path,
+};
 pub use model::{ModStatus, Origin, Signals, StateCounts};
 pub use state::{Event, State, Status, TransitionError};

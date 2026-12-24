@@ -8,4 +8,5 @@ license.workspace = true
 [dependencies]
 blake3 = "1.8.9"
 serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.11.3"
 thiserror = "2.0.21"

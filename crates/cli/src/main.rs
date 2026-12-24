@@ -131,6 +131,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: TmCmd,
     },
+    /// Translation Hub：只读导出静态包
+    Hub {
+        #[command(subcommand)]
+        cmd: HubCmd,
+    },
     /// 用 TM 精确匹配填充未翻译 / 需复核的条目（结果为草稿）
     Pretranslate { mod_id: i64 },
     /// 用机翻引擎 + 大模型批量翻译未翻译 / 需复核的条目（结果为草稿）
@@ -224,6 +229,28 @@ enum Cmd {
         /// 启动后用浏览器打开界面
         #[arg(long)]
         open: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum HubCmd {
+    /// 从本地数据库只读导出 Hub 静态 JSON 包（不包含原文）
+    Export {
+        /// 游戏 ID
+        #[arg(long, short)]
+        game: String,
+        /// 目标语言（如 zh-Hans）
+        #[arg(long, default_value = "zh-Hans")]
+        lang: String,
+        /// 创意工坊 ID（写入包元数据；未传 --mod-ref 时同时作为过滤条件）
+        #[arg(long)]
+        workshop_id: String,
+        /// 可选：按 mod root URI 或名称过滤（用于未记录 workshop_id 的外部导入 mod）
+        #[arg(long)]
+        mod_ref: Option<String>,
+        /// 输出 JSON 文件路径
+        #[arg(long, short)]
+        out: PathBuf,
     },
 }
 
@@ -396,7 +423,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             .ok()
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(unilang_server::DEFAULT_PORT),
-        password: std::env::var("UNILANG_PASSWORD").ok().filter(|s| !s.is_empty()),
+        password: std::env::var("UNILANG_PASSWORD")
+            .ok()
+            .filter(|s| !s.is_empty()),
         idle_exit_min: std::env::var("UNILANG_IDLE_EXIT_MIN")
             .ok()
             .and_then(|v| v.parse::<u64>().ok()),
@@ -800,6 +829,39 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 return Ok(ExitCode::from(1));
             }
         }
+        Cmd::Hub { cmd } => match cmd {
+            HubCmd::Export {
+                game,
+                lang,
+                workshop_id,
+                mod_ref,
+                out,
+            } => {
+                let path = db_path(cli.db)?;
+                let pack = ops::hub_client::export_hub_pack(
+                    &path,
+                    &game,
+                    &lang,
+                    &workshop_id,
+                    mod_ref.as_deref(),
+                )?;
+                let json = serde_json::to_string_pretty(&pack).context("序列化 HubPack 失败")?;
+                if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("创建输出目录 {}", parent.display()))?;
+                }
+                std::fs::write(&out, json.as_bytes())
+                    .with_context(|| format!("写入 {}", out.display()))?;
+                println!(
+                    "已导出 {} 条（{}/{}/{}）到 {}",
+                    pack.entries.len(),
+                    pack.game_id,
+                    pack.workshop_id,
+                    pack.target_lang,
+                    out.display()
+                );
+            }
+        },
     }
     Ok(ExitCode::SUCCESS)
 }

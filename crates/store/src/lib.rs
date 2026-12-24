@@ -446,6 +446,17 @@ pub struct TranslationRow {
     pub origin: Option<String>,
 }
 
+/// Read-only projection row for exporting a static Translation Hub pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubExportRow {
+    pub source: String,
+    pub target: String,
+    pub state: String,
+    pub origin: Option<String>,
+    pub locked: bool,
+    pub updated_at: i64,
+}
+
 /// 写一条事件所需的信息。
 pub struct EventRec<'a> {
     pub unit_id: Option<i64>,
@@ -544,6 +555,76 @@ impl Store {
             self.conn
                 .query_row("SELECT COUNT(*) FROM translation", [], |r| r.get(0))?;
         Ok((mods, units, translations))
+    }
+
+    /// Query non-obsolete translated units for static Hub pack export.
+    ///
+    /// When `mod_ref` is provided, matches `mod.root = mod_ref OR mod.name = mod_ref`
+    /// (useful for external imports without a recorded `mod_source.workshop_id`).
+    /// Otherwise filters by `CAST(mod_source.workshop_id AS TEXT) = workshop_id`.
+    pub fn hub_export_rows(
+        &self,
+        game_id: &str,
+        target_lang: &str,
+        workshop_id: Option<&str>,
+        mod_ref: Option<&str>,
+    ) -> Result<Vec<HubExportRow>> {
+        let mut rows = Vec::new();
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<HubExportRow> {
+            let locked_i: i64 = r.get(4)?;
+            Ok(HubExportRow {
+                source: r.get(0)?,
+                target: r.get(1)?,
+                state: r.get(2)?,
+                origin: r.get(3)?,
+                locked: locked_i != 0,
+                updated_at: r.get(5)?,
+            })
+        };
+        if let Some(mref) = mod_ref.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = self.conn.prepare(
+                "SELECT u.source, t.text, t.state, t.origin, t.locked, t.updated_at \
+                 FROM unit u \
+                 JOIN resource r ON u.resource_id = r.id \
+                 JOIN mod m ON r.mod_id = m.id \
+                 JOIN translation t ON t.unit_id = u.id \
+                 WHERE m.game_id = ?1 \
+                   AND t.lang = ?2 \
+                   AND (m.root = ?3 OR m.name = ?3) \
+                   AND u.obsolete = 0 \
+                   AND t.state IN ('translated', 'reviewed', 'final') \
+                   AND t.text IS NOT NULL \
+                   AND trim(t.text) != '' \
+                 ORDER BY t.updated_at ASC, u.id ASC",
+            )?;
+            let iter = stmt.query_map(params![game_id, target_lang, mref], map_row)?;
+            for item in iter {
+                rows.push(item?);
+            }
+        } else {
+            let ws = workshop_id.map(str::trim).unwrap_or("");
+            let mut stmt = self.conn.prepare(
+                "SELECT u.source, t.text, t.state, t.origin, t.locked, t.updated_at \
+                 FROM unit u \
+                 JOIN resource r ON u.resource_id = r.id \
+                 JOIN mod m ON r.mod_id = m.id \
+                 JOIN mod_source ms ON ms.mod_id = m.id \
+                 JOIN translation t ON t.unit_id = u.id \
+                 WHERE m.game_id = ?1 \
+                   AND t.lang = ?2 \
+                   AND CAST(ms.workshop_id AS TEXT) = ?3 \
+                   AND u.obsolete = 0 \
+                   AND t.state IN ('translated', 'reviewed', 'final') \
+                   AND t.text IS NOT NULL \
+                   AND trim(t.text) != '' \
+                 ORDER BY t.updated_at ASC, u.id ASC",
+            )?;
+            let iter = stmt.query_map(params![game_id, target_lang, ws], map_row)?;
+            for item in iter {
+                rows.push(item?);
+            }
+        }
+        Ok(rows)
     }
 
     /// 数据库实例标识：同一文件的读写连接共享相同标识，内存库彼此隔离，供上层进程内缓存分桶。

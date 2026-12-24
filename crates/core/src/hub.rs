@@ -1,12 +1,55 @@
-//! Game-agnostic Translation Hub key, precedence, and local lookup/cache scaffolding.
+//! Game-agnostic Translation Hub key, precedence, static pack schema, and local lookup/cache scaffolding.
 //!
 //! No I/O or cloud deployment logic lives here; upper layers can back `HubLookup`
 //! with SQLite, local snapshots, or an optional remote cache service.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::hash::source_hash;
 use crate::lang::canonical;
+
+/// Current static Translation Hub pack schema version.
+pub const HUB_PACK_VERSION: u32 = 1;
+
+/// Deterministic content hash for Translation Hub pack keys.
+///
+/// Normalization rules (applied in order):
+/// 1. Normalize line endings (`CRLF` and stray `CR` -> `LF`).
+/// 2. Trim outer whitespace and collapse internal runs of whitespace (spaces, tabs, newlines)
+///    to a single ASCII space.
+/// 3. Hash the normalized UTF-8 bytes with SHA-256 and return the first 16 lowercase hex characters
+///    (8 bytes / 64 bits).
+pub fn compute_source_hash(source: &str) -> String {
+    let normalized = source
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Deterministic relative path for a static Translation Hub pack file.
+///
+/// Format: `v1/{game_id}/{workshop_id}/{target_lang}.json`
+pub fn hub_pack_rel_path(game_id: &str, workshop_id: &str, target_lang: &str) -> String {
+    format!(
+        "v{}/{}/{}/{}.json",
+        HUB_PACK_VERSION,
+        game_id.trim().to_ascii_lowercase(),
+        workshop_id.trim(),
+        canonical(target_lang.trim())
+    )
+}
 
 /// Content-addressed key for a translated string across games and mods.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -53,7 +96,8 @@ impl HubKey {
 }
 
 /// Source tier with strict precedence ordering: `Manual > Llm > Mt`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HubSourceTier {
     Mt = 1,
     Llm = 2,
@@ -67,6 +111,68 @@ impl HubSourceTier {
             HubSourceTier::Llm => "llm",
             HubSourceTier::Manual => "manual",
         }
+    }
+}
+
+/// Single entry inside a static `HubPack`. Intentionally omits original source text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubPackEntry {
+    pub target: String,
+    pub tier: HubSourceTier,
+}
+
+/// Static CDN-friendly Translation Hub pack schema.
+///
+/// Entries are keyed by `compute_source_hash(source)` with no original source strings stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubPack {
+    pub version: u32,
+    pub game_id: String,
+    pub workshop_id: String,
+    pub target_lang: String,
+    pub updated_at: i64,
+    pub entries: BTreeMap<String, HubPackEntry>,
+}
+
+impl HubPack {
+    /// Create an empty v1 static pack with canonicalized metadata.
+    pub fn new(
+        game_id: impl AsRef<str>,
+        workshop_id: impl AsRef<str>,
+        target_lang: impl AsRef<str>,
+        updated_at: i64,
+    ) -> Self {
+        Self {
+            version: HUB_PACK_VERSION,
+            game_id: game_id.as_ref().trim().to_ascii_lowercase(),
+            workshop_id: workshop_id.as_ref().trim().to_owned(),
+            target_lang: canonical(target_lang.as_ref().trim()),
+            updated_at,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Merge an entry into this pack enforcing `Manual > Llm > Mt` precedence.
+    ///
+    /// Empty or whitespace-only targets are ignored. Returns `true` if inserted or updated.
+    pub fn merge_entry(
+        &mut self,
+        source_hash: impl Into<String>,
+        target: impl Into<String>,
+        tier: HubSourceTier,
+    ) -> bool {
+        let target = target.into();
+        if target.trim().is_empty() {
+            return false;
+        }
+        let key = source_hash.into().trim().to_ascii_lowercase();
+        if let Some(existing) = self.entries.get(&key)
+            && existing.tier > tier
+        {
+            return false;
+        }
+        self.entries.insert(key, HubPackEntry { target, tier });
+        true
     }
 }
 
@@ -166,6 +272,55 @@ mod tests {
             provider: Some(tier.as_str().to_owned()),
             updated_at,
         }
+    }
+
+    #[test]
+    fn compute_source_hash_normalizes_whitespace_and_truncates_sha256() {
+        let h1 = compute_source_hash("Hello   world\r\n  from\tUnilang");
+        let h2 = compute_source_hash("  Hello world\nfrom Unilang  ");
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 16);
+        assert!(
+            h1.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        assert_ne!(h1, compute_source_hash("Hello world from Other"));
+    }
+
+    #[test]
+    fn hub_pack_rel_path_canonicalizes_segments() {
+        assert_eq!(
+            hub_pack_rel_path("SampleGame", " 123456 ", "zh-CN"),
+            "v1/samplegame/123456/zh-Hans.json"
+        );
+    }
+
+    #[test]
+    fn hub_pack_merge_entry_enforces_precedence() {
+        let mut pack = HubPack::new("DemoGame", "42", "zh-CN", 1_700_000_000);
+        let h = compute_source_hash("Open the gate");
+
+        assert!(!pack.merge_entry(&h, "   ", HubSourceTier::Manual));
+        assert!(pack.entries.is_empty());
+
+        assert!(pack.merge_entry(&h, "mt_v1", HubSourceTier::Mt));
+        assert_eq!(pack.entries[&h].target, "mt_v1");
+
+        assert!(pack.merge_entry(&h, "llm_v1", HubSourceTier::Llm));
+        assert_eq!(pack.entries[&h].target, "llm_v1");
+
+        assert!(!pack.merge_entry(&h, "mt_v2", HubSourceTier::Mt));
+        assert_eq!(pack.entries[&h].target, "llm_v1");
+
+        assert!(pack.merge_entry(&h, "manual_v1", HubSourceTier::Manual));
+        assert_eq!(pack.entries[&h].target, "manual_v1");
+        assert_eq!(pack.entries[&h].tier, HubSourceTier::Manual);
+
+        assert!(!pack.merge_entry(&h, "llm_v2", HubSourceTier::Llm));
+        assert_eq!(pack.entries[&h].target, "manual_v1");
+
+        assert!(pack.merge_entry(&h, "manual_v2", HubSourceTier::Manual));
+        assert_eq!(pack.entries[&h].target, "manual_v2");
     }
 
     #[test]
