@@ -261,12 +261,40 @@ fn contains(hay: &str, needle: &str) -> bool {
     }
 }
 
+fn contains_outside_canonical(hay: &str, needle: &str, canonical: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    if canonical.is_empty() || !contains(canonical, needle) {
+        return contains(hay, needle);
+    }
+    // Strip occurrences of the canonical target first so a forbidden substring
+    // contained inside the canonical translation itself never triggers a false
+    // positive (while standalone wrong occurrences elsewhere still do).
+    let scrubbed = if canonical.is_ascii() {
+        let lower_hay = hay.to_ascii_lowercase();
+        let lower_can = canonical.to_ascii_lowercase();
+        let mut out = String::with_capacity(hay.len());
+        let mut i = 0;
+        while let Some(pos) = lower_hay[i..].find(&lower_can) {
+            out.push_str(&hay[i..i + pos]);
+            out.push(' ');
+            i += pos + lower_can.len();
+        }
+        out.push_str(&hay[i..]);
+        out
+    } else {
+        hay.replace(canonical, " ")
+    };
+    contains(&scrubbed, needle)
+}
+
 /// 检查一条译文是否遵守术语。
 pub fn check(m: &Matcher, source: &str, target: &str) -> Vec<Violation> {
     let mut out = Vec::new();
     for t in m.relevant(source) {
         for f in &t.forbidden {
-            if !f.is_empty() && contains(target, f) {
+            if !f.is_empty() && contains_outside_canonical(target, f, &t.target) {
                 out.push(Violation::Forbidden {
                     source: t.source.clone(),
                     used: f.clone(),
@@ -565,5 +593,32 @@ mod tests {
             Term::new("Bus Route", "总线线路"),
         ]);
         assert_eq!(names(&mt, "Storage Bus Route"), vec!["Storage Bus"]);
+    }
+
+    #[test]
+    fn forbidden_substring_inside_canonical_target_is_not_flagged() {
+        let mut beep = Term::new("Beep", "哔噗");
+        beep.forbidden = vec!["哔".into()];
+        let mt = m(vec![beep]);
+
+        // Canonical target contains "哔" as a substring — must NOT trigger Violation::Forbidden.
+        assert!(check(&mt, "Beep is the strongest warrior in Mongrel.", "哔噗是蒙格勒中最强的战士。").is_empty());
+
+        // Standalone wrong translation "哔" MUST still trigger Violation::Forbidden.
+        let v = check(&mt, "Beep is the strongest warrior.", "哔是最强的战士。");
+        assert!(
+            v.iter()
+                .any(|x| matches!(x, Violation::Forbidden { used, .. } if used == "哔")),
+            "{v:?}"
+        );
+
+        // Mixing canonical target with a separate standalone wrong "哔" MUST still flag it.
+        let mixed = check(&mt, "Beep yelled.", "哔噗喊了一声哔。");
+        assert!(
+            mixed
+                .iter()
+                .any(|x| matches!(x, Violation::Forbidden { used, .. } if used == "哔")),
+            "{mixed:?}"
+        );
     }
 }

@@ -115,7 +115,7 @@ fn is_translatable_name_type(item_type: i32) -> bool {
         | 51 // WEAPON_MANUFACTURER
         | 52 // SQUAD_TEMPLATE
         | 64 // NEW_GAME_STARTOFF
-        | 71 // FACTION_CAMPAIGN
+        | 71 // SINGLE_DIPLOMATIC_ASSAULT
         | 76 // ANIMAL_CHARACTER
         | 77 // UNIQUE_SQUAD_TEMPLATE
         | 78 // FACTION_TEMPLATE
@@ -144,20 +144,22 @@ pub fn item_type_label(item_type: i32) -> Option<&'static str> {
         10 => "faction",
         13 => "town",
         16 => "limb",
+        18 => "dialogue",
+        19 => "dialogue_line",
         21 => "research",
         46 => "container",
         50 => "weapon_model",
         51 => "weapon_manufacturer",
         52 => "squad_template",
-        62 => "dialogue_line",
+        62 => "building_functionality",
         64 => "game_start",
-        71 => "faction_campaign",
+        71 => "single_diplomatic_assault",
         76 => "animal",
         77 => "unique_squad",
         78 => "faction_template",
         86 => "nest",
         87 => "belt_item",
-        93 => "dialogue",
+        93 => "faction_campaign",
         95 => "biome",
         97 => "farm",
         100 => "race_group",
@@ -1002,5 +1004,16 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item_type_labels_match_verified_fcs_ids() {
+        assert_eq!(item_type_label(18), Some("dialogue"));
+        assert_eq!(item_type_label(19), Some("dialogue_line"));
+        assert_eq!(item_type_label(62), Some("building_functionality"));
+        assert_eq!(item_type_label(71), Some("single_diplomatic_assault"));
+        assert_eq!(item_type_label(93), Some("faction_campaign"));
+        // WORD_SWAPS (84) holds /TOKEN/ placeholders and must not be extracted as translatable names.
+        assert!(!is_translatable_name_type(84));
     }
 }
