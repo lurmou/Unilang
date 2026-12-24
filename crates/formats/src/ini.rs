@@ -503,33 +503,32 @@ mod tests {
     fn unquoted_write_quotes_values_that_would_not_roundtrip() {
         // 修复前：未引号条目写入带首尾空白或首尾双引号的值，重解析时
         // 空白被 trim、引号被当引号层剥掉，且每次写回都重复 updated。
+        fn write_one(src: &str, key: &str, v: &str) -> WriteOutcome {
+            write(src, &[(key.to_owned(), v.to_owned())]).unwrap()
+        }
+        fn value_at(text: &str, idx: usize) -> String {
+            parse(text).unwrap().entries[idx].value.clone()
+        }
         let src = "[Items]\nsword=Iron Sword\n";
         for v in ["\"你好\"", "\"\"", " 你好", "你好 ", "\t你好", "   ", "\" x \""] {
-            let out = write(src, &[("Items.sword".into(), v.into())]).unwrap();
+            let out = write_one(src, "Items.sword", v);
             assert_eq!(out.updated, 1, "{v:?}");
-            let reparsed = parse(&out.text).unwrap();
-            assert_eq!(reparsed.entries[0].value, v, "{v:?} via {:?}", out.text);
+            assert_eq!(value_at(&out.text, 0), v, "{v:?} via {:?}", out.text);
             // 幂等：同一值再写一次应是 no-op。
-            let again = write(&out.text, &[("Items.sword".into(), v.into())]).unwrap();
-            assert_eq!(again.updated, 0, "{v:?}");
-            assert_eq!(again.text, out.text, "{v:?}");
+            let again = write_one(&out.text, "Items.sword", v);
+            assert_eq!((again.updated, &again.text), (0, &out.text), "{v:?}");
         }
         // 新增键同口径。
-        let out = write(src, &[("Items.bow".into(), " 长弓".into())]).unwrap();
-        let reparsed = parse(&out.text).unwrap();
-        assert_eq!(reparsed.entries[1].value, " 长弓");
+        let out = write_one(src, "Items.bow", " 长弓");
+        assert_eq!(value_at(&out.text, 1), " 长弓");
         // 健康形态不变：普通值不加引号、单侧引号原样、已引号条目保持引号层。
         for v in ["钢剑", "\"你好", "你好\"", "\""] {
-            let out = write(src, &[("Items.sword".into(), v.into())]).unwrap();
+            let out = write_one(src, "Items.sword", v);
             assert!(out.text.contains(&format!("sword={v}\n")), "{v:?} via {:?}", out.text);
-            assert_eq!(parse(&out.text).unwrap().entries[0].value, v, "{v:?}");
+            assert_eq!(value_at(&out.text, 0), v, "{v:?}");
         }
-        let out = write(
-            "[Items]\nshield=\"Oak Shield\"\n",
-            &[("Items.shield".into(), " 橡木盾".into())],
-        )
-        .unwrap();
+        let out = write_one("[Items]\nshield=\"Oak Shield\"\n", "Items.shield", " 橡木盾");
         assert!(out.text.contains("shield=\" 橡木盾\""));
-        assert_eq!(parse(&out.text).unwrap().entries[0].value, " 橡木盾");
+        assert_eq!(value_at(&out.text, 0), " 橡木盾");
     }
 }
