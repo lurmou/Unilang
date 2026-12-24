@@ -4,11 +4,13 @@
 
 pub mod entities;
 pub mod hash;
+pub mod hub;
 pub mod lang;
 pub mod loose;
 pub mod model;
 pub mod state;
 
 pub use hash::source_hash;
+pub use hub::{HubEntry, HubKey, HubLookup, HubSourceTier, MemoryHub};
 pub use model::{ModStatus, Origin, Signals, StateCounts};
 pub use state::{Event, State, Status, TransitionError};
