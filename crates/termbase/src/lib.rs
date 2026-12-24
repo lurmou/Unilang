@@ -103,9 +103,9 @@ fn is_word(c: char) -> bool {
 ///   规则例外很多（Chief → Chiefs、Safe → Safes，且 saves 是常用
 ///   动词），不能对所有 f / fe 结尾一律生成，只认已知词表，例外词
 ///   继续靠 -s 模式命中。
-/// 多词术语只变最后一个词（Storage Battery → Storage Batteries）；
-/// 末词全大写时后缀也大写（BATTERY → BATTERIES），供大小写敏感
-/// 校验按模式原文比对。
+///   多词术语只变最后一个词（Storage Battery → Storage Batteries）；
+///   末词全大写时后缀也大写（BATTERY → BATTERIES），供大小写敏感
+///   校验按模式原文比对。
 fn stem_change_plurals(s: &str) -> Vec<String> {
     const VES_WORDS: &[&str] = &[
         "calf", "dwarf", "elf", "half", "hoof", "knife", "leaf", "life", "loaf", "scarf", "self",
