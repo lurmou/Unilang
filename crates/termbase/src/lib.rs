@@ -82,6 +82,8 @@ pub struct Hit {
 pub struct Matcher {
     terms: Vec<Term>,
     ac: Option<AhoCorasick>,
+    /// 全部模式（原样 + 复数形态），大小写敏感校验要认词干变化的复数。
+    pats: Vec<String>,
     /// 模式下标 → 术语下标。
     owner: Vec<usize>,
     /// 原样大小写精确索引（`source.trim()` → `terms` 下标）。
@@ -92,6 +94,52 @@ pub struct Matcher {
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+/// 词干变化的英文复数形态（在 -s / -es 之外补充）：
+/// - 辅音 + y → ies（Battery → Batteries、City → Cities）。元音 + y
+///   只加 -s（Day → Days），已有 -s 模式覆盖，不生成 ies。
+/// - 常见 f / fe → ves 的词（Knife → Knives、Wolf → Wolves）。这条
+///   规则例外很多（Chief → Chiefs、Safe → Safes，且 saves 是常用
+///   动词），不能对所有 f / fe 结尾一律生成，只认已知词表，例外词
+///   继续靠 -s 模式命中。
+/// 多词术语只变最后一个词（Storage Battery → Storage Batteries）；
+/// 末词全大写时后缀也大写（BATTERY → BATTERIES），供大小写敏感
+/// 校验按模式原文比对。
+fn stem_change_plurals(s: &str) -> Vec<String> {
+    const VES_WORDS: &[&str] = &[
+        "calf", "dwarf", "elf", "half", "hoof", "knife", "leaf", "life", "loaf", "scarf", "self",
+        "shelf", "thief", "wharf", "wife", "wolf",
+    ];
+    let last_word_start = s.rfind(|c: char| !c.is_ascii_alphabetic()).map_or(0, |i| {
+        i + s[i..].chars().next().map_or(0, char::len_utf8)
+    });
+    let last_word = &s[last_word_start..];
+    let lower = last_word.to_ascii_lowercase();
+    let suffix = |lower_suffix: &str, upper_suffix: &str| {
+        if last_word.len() > 1 && last_word.chars().all(|c| c.is_ascii_uppercase()) {
+            upper_suffix
+        } else {
+            lower_suffix
+        }
+    };
+    let mut out = Vec::new();
+    let bytes = lower.as_bytes();
+    if bytes.len() >= 2 && lower.ends_with('y') {
+        let prev = bytes[bytes.len() - 2] as char;
+        if prev.is_ascii_alphabetic() && !"aeiou".contains(prev) {
+            out.push(format!("{}{}", &s[..s.len() - 1], suffix("ies", "IES")));
+        }
+    }
+    if VES_WORDS.contains(&lower.as_str()) {
+        let stem_len = if lower.ends_with("fe") {
+            s.len() - 2
+        } else {
+            s.len() - 1
+        };
+        out.push(format!("{}{}", &s[..stem_len], suffix("ves", "VES")));
+    }
+    out
 }
 
 fn is_all_caps_acronym(s: &str) -> bool {
@@ -150,6 +198,10 @@ impl Matcher {
                     pats.push(format!("{s}{suffix}"));
                     owner.push(i);
                 }
+                for plural in stem_change_plurals(s) {
+                    pats.push(plural);
+                    owner.push(i);
+                }
             }
         }
         let ac = (!pats.is_empty()).then(|| {
@@ -163,6 +215,7 @@ impl Matcher {
         Matcher {
             terms,
             ac,
+            pats,
             owner,
             exact_map,
             lower_map,
@@ -209,7 +262,13 @@ impl Matcher {
             }
             let ti = self.owner[m.pattern().as_usize()];
             let t = &self.terms[ti];
-            if t.case_sensitive && !text[s..e].starts_with(t.source.trim()) {
+            // 大小写敏感：命中须与术语原文同大小写。-s / -es 复数以原文
+            // 开头；词干变化复数（Batteries / Knives）不以原文开头，
+            // 改与生成模式原文逐字比对。
+            if t.case_sensitive
+                && !text[s..e].starts_with(t.source.trim())
+                && text[s..e] != self.pats[m.pattern().as_usize()]
+            {
                 continue;
             }
             cand.push((s, e, ti, m.pattern().as_usize()));
@@ -379,6 +438,49 @@ mod tests {
             .map(|h| mt.terms()[h.term].source.clone())
             .collect();
         assert_eq!(hits, vec!["Storage Bus", "Drive"]);
+    }
+
+    #[test]
+    fn stem_change_plurals_match() {
+        // 辅音 + y → ies、已知 f / fe → ves：此前只有 -s / -es 模式，
+        // Batteries / Knives 等正确复数零命中，术语注入与合规检查漏报。
+        let mt = m(vec![
+            Term::new("Battery", "电池"),
+            Term::new("Storage Battery", "蓄电池"),
+            Term::new("Knife", "小刀"),
+            Term::new("Wolf", "狼"),
+            Term::new("Leaf", "叶子"),
+        ]);
+        let hits: Vec<_> = mt
+            .find("Batteries, Storage Batteries, Knives, Wolves and Leaves")
+            .into_iter()
+            .map(|h| mt.terms()[h.term].source.clone())
+            .collect();
+        assert_eq!(
+            hits,
+            vec!["Battery", "Storage Battery", "Knife", "Wolf", "Leaf"]
+        );
+        // 健康对照：元音 + y 只加 -s、例外词只加 -s、saves 不是 Safe 的
+        // 复数（动词 saves 不能误报保险箱术语），原有复数不变。
+        let mt = m(vec![
+            Term::new("Day", "天"),
+            Term::new("Chief", "首领"),
+            Term::new("Safe", "保险箱"),
+            Term::new("Bus", "总线"),
+        ]);
+        let hits: Vec<_> = mt
+            .find("Days, Chiefs, Buses; he saves the game")
+            .into_iter()
+            .map(|h| mt.terms()[h.term].source.clone())
+            .collect();
+        assert_eq!(hits, vec!["Day", "Chief", "Bus"]);
+        // 大小写敏感术语的词干变化复数按模式原文认：同大小写命中，
+        // 全小写不命中。
+        let mut t = Term::new("Battery", "电池");
+        t.case_sensitive = true;
+        let mt = m(vec![t]);
+        assert_eq!(mt.find("Batteries included").len(), 1);
+        assert!(mt.find("batteries included").is_empty());
     }
 
     #[test]
