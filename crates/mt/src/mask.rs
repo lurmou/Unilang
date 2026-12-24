@@ -163,7 +163,7 @@ impl Masker {
         masked: &Masked,
         style: MaskStyle,
     ) -> Result<String, MaskError> {
-        let re = token_regex();
+        let re = token_regex(style);
         let mut used: BTreeMap<usize, usize> = BTreeMap::new();
         let mut out = String::with_capacity(translated.len());
         let mut last = 0;
@@ -171,7 +171,6 @@ impl Masker {
             let m = c.get(0).expect("整体匹配一定存在");
             let n: usize = c
                 .get(1)
-                .or_else(|| c.get(2))
                 .and_then(|g| g.as_str().parse().ok())
                 .ok_or(MaskError::Unknown(usize::MAX))?;
             let span = masked.spans.get(n).ok_or(MaskError::Unknown(n))?;
@@ -210,7 +209,7 @@ impl Masker {
 /// 把某种记号风格的引擎输出统一改写成 `⟦n⟧` 风格（XmlTag 时顺带反转义其余文本）。
 /// 用于把机翻候选交给大模型精修：编号保持与原文遮罩一致。
 pub fn to_brackets(raw: &str, style: MaskStyle) -> String {
-    let re = token_regex();
+    let re = token_regex(style);
     let mut out = String::with_capacity(raw.len());
     let mut last = 0;
     let fix = |s: &str| match style {
@@ -219,7 +218,7 @@ pub fn to_brackets(raw: &str, style: MaskStyle) -> String {
     };
     for c in re.captures_iter(raw) {
         let m = c.get(0).expect("整体匹配一定存在");
-        let n = c.get(1).or_else(|| c.get(2)).map_or("", |g| g.as_str());
+        let n = c.get(1).map_or("", |g| g.as_str());
         out.push_str(&fix(&raw[last..m.start()]));
         out.push_str(&format!("⟦{n}⟧"));
         last = m.end();
@@ -228,14 +227,24 @@ pub fn to_brackets(raw: &str, style: MaskStyle) -> String {
     out
 }
 
-/// 识别两种记号，容忍引擎插入的空格与 `<x id="0"></x>` 写法。
-fn token_regex() -> &'static Regex {
+/// 只识别本风格的记号，容忍引擎插入的空格与 `<x id="0"></x>` 写法。
+///
+/// 另一种风格的记号形态在原文里只是普通文本（如 XmlTag 引擎下原文自带的
+/// `⟦0⟧` 装饰括号、Brackets 引擎下未被遮罩规则命中的 `<x id="0"/>` 字面量），
+/// 不能当成占位符消费：否则忠实返回的译文会被误判 Duplicate/Unknown 整条拒绝。
+fn token_regex(style: MaskStyle) -> &'static Regex {
     use std::sync::OnceLock;
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"⟦\s*(\d+)\s*⟧|<x\s+id\s*=\s*["'](\d+)["']\s*/?>(?:\s*</x>)?"#)
-            .expect("记号正则有效")
-    })
+    static BRACKETS: OnceLock<Regex> = OnceLock::new();
+    static XML_TAG: OnceLock<Regex> = OnceLock::new();
+    match style {
+        MaskStyle::Brackets => BRACKETS.get_or_init(|| {
+            Regex::new(r"⟦\s*(\d+)\s*⟧").expect("记号正则有效")
+        }),
+        MaskStyle::XmlTag => XML_TAG.get_or_init(|| {
+            Regex::new(r#"<x\s+id\s*=\s*["'](\d+)["']\s*/?>(?:\s*</x>)?"#)
+                .expect("记号正则有效")
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -300,6 +309,52 @@ mod tests {
             Regex::new(r"%s%").unwrap(),
         ]);
         assert_eq!(m.mask("a%s%b", MaskStyle::Brackets).spans, vec!["%s%"]);
+    }
+
+    #[test]
+    fn other_style_literal_is_not_a_token() {
+        // XmlTag 风格：原文自带的 ⟦0⟧ 是普通文本，引擎忠实返回时不能误判 Duplicate。
+        let m = masker().mask("字面 ⟦0⟧ 与 [name]", MaskStyle::XmlTag);
+        assert_eq!(m.text, "字面 ⟦0⟧ 与 <x id=\"0\"/>");
+        assert_eq!(
+            Masker::unmask(&m.text, &m, MaskStyle::XmlTag).unwrap(),
+            "字面 ⟦0⟧ 与 [name]"
+        );
+        // Brackets 风格：未被遮罩规则命中的 <x id="0"/> 字面量同理。
+        let m = masker().mask("字面 <x id=\"0\"/> 与 [name]", MaskStyle::Brackets);
+        assert_eq!(m.text, "字面 <x id=\"0\"/> 与 ⟦0⟧");
+        assert_eq!(
+            Masker::unmask(&m.text, &m, MaskStyle::Brackets).unwrap(),
+            "字面 <x id=\"0\"/> 与 [name]"
+        );
+        // 没有占位符时，另一风格的字面量也不能触发 Unknown。
+        let empty = Masked {
+            text: String::new(),
+            spans: vec![],
+        };
+        assert_eq!(
+            Masker::unmask("字面 ⟦0⟧", &empty, MaskStyle::XmlTag).unwrap(),
+            "字面 ⟦0⟧"
+        );
+        assert_eq!(
+            Masker::unmask("字面 <x id=\"0\"></x>", &empty, MaskStyle::Brackets).unwrap(),
+            "字面 <x id=\"0\"></x>"
+        );
+        // 本风格的未知记号仍报错（健康对照：校验没有被放宽）。
+        assert_eq!(
+            Masker::unmask("<x id=\"5\"/>", &empty, MaskStyle::XmlTag),
+            Err(MaskError::Unknown(5))
+        );
+        // to_brackets 同口径：Brackets 输入里的 <x> 字面量不改写成记号，
+        // XmlTag 输入只转换 <x> 记号、字面 ⟦0⟧ 原样保留。
+        assert_eq!(
+            to_brackets("字面 <x id=\"0\"/> 与 ⟦0⟧", MaskStyle::Brackets),
+            "字面 <x id=\"0\"/> 与 ⟦0⟧"
+        );
+        assert_eq!(
+            to_brackets("字面 ⟦0⟧ 与 <x id=\"1\"/>", MaskStyle::XmlTag),
+            "字面 ⟦0⟧ 与 ⟦1⟧"
+        );
     }
 
     #[test]
