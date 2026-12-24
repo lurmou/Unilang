@@ -118,18 +118,6 @@ fn parse_doc(text: &str) -> Result<Doc, FormatError> {
     })
 }
 
-/// 写回时编码一个值：解析端会 trim 未引号值的首尾空白、并把首尾双引号
-/// 当作引号层剥掉，所以带首尾空白或长得像引号层的值必须加引号写回，
-/// 否则重解析时空白/引号被静默吃掉，且每次写回都重复报 updated。
-fn encode_value(v: &str) -> String {
-    let looks_quoted = v.len() >= 2 && v.starts_with('"') && v.ends_with('"');
-    if looks_quoted || v.trim() != v {
-        format!("\"{}\"", v.replace('"', "\\\""))
-    } else {
-        v.to_owned()
-    }
-}
-
 pub(crate) fn parse(text: &str) -> Result<Parsed, FormatError> {
     parse_doc(text).map(|d| d.parsed)
 }
@@ -285,6 +273,18 @@ pub(crate) fn write(text: &str, updates: &[(String, String)]) -> Result<WriteOut
         updated,
         inserted,
     })
+}
+
+/// 写回时编码一个值：解析端会 trim 未引号值的首尾空白、并把首尾双引号
+/// 当作引号层剥掉，所以带首尾空白或长得像引号层的值必须加引号写回，
+/// 否则重解析时空白/引号被静默吃掉，且每次写回都重复报 updated。
+fn encode_value(v: &str) -> String {
+    let looks_quoted = v.len() >= 2 && v.starts_with('"') && v.ends_with('"');
+    if looks_quoted || v.trim() != v {
+        format!("\"{}\"", v.replace('"', "\\\""))
+    } else {
+        v.to_owned()
+    }
 }
 
 #[cfg(test)]
