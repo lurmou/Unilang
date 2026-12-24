@@ -18,6 +18,7 @@ pub mod bulk;
 pub mod deliver;
 pub mod edit;
 pub mod env;
+pub mod hub_client;
 pub mod layers;
 pub mod maintain;
 pub mod paratranz;
