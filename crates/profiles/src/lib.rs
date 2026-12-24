@@ -342,7 +342,139 @@ impl Profile {
     }
 }
 
-/// 在原文同目录里找根元素声明了目标语言的 XML 文件（只看文件开头，不解析全文）。
+/// XML 文件根元素声明的语言：根元素的 `language`（或 `xml:language`）属性。
+///
+/// 只扫文件头（最多 64 KiB，够容纳 XML 声明与长注释/许可头），但按 XML
+/// 语法扫而不是正则找子串：跳过处理指令、注释与 DOCTYPE（其中的假根元素
+/// 不算数），属性值认单/双引号、前置属性值里的 `>`，并按属性值规范化
+/// 解码（实体/字符引用展开、字面空白变空格）。`root` 给定时根元素名须
+/// 与之相等（大小写不敏感）；`data-language` 之类同后缀属性不算声明。
+pub fn declared_xml_language(path: &Path, root: Option<&str>) -> Option<String> {
+    use std::io::Read as _;
+    let mut head = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(64 * 1024)
+        .read_to_end(&mut head)
+        .ok()?;
+    xml_root_language(&String::from_utf8_lossy(&head), root)
+}
+
+fn xml_root_language(text: &str, root: Option<&str>) -> Option<String> {
+    let mut s = text.strip_prefix('\u{feff}').unwrap_or(text);
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("<?") {
+            s = &rest[rest.find("?>")? + 2..];
+        } else if let Some(rest) = s.strip_prefix("<!--") {
+            s = &rest[rest.find("-->")? + 3..];
+        } else if s.starts_with("<!") {
+            s = skip_declaration(s)?;
+        } else {
+            break;
+        }
+    }
+    let s = s.strip_prefix('<')?;
+    let name_end = s.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')))?;
+    let (name, mut rest) = s.split_at(name_end);
+    if !name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        || root.is_some_and(|r| !name.eq_ignore_ascii_case(r))
+    {
+        return None;
+    }
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with('>') || rest.starts_with("/>") {
+            return None;
+        }
+        let eq = rest.find('=')?;
+        let attr = rest[..eq].trim_end();
+        if attr.is_empty() || attr.contains(['<', '>', '/', '"', '\'']) {
+            return None;
+        }
+        let after_eq = rest[eq + 1..].trim_start();
+        let quote = after_eq.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let value = &after_eq[quote.len_utf8()..];
+        let end = value.find(quote)?;
+        if attr.eq_ignore_ascii_case("language") || attr.eq_ignore_ascii_case("xml:language") {
+            return Some(decode_attr_value(&value[..end]));
+        }
+        rest = &value[end + quote.len_utf8()..];
+    }
+}
+
+/// 跳过 `<!DOCTYPE ...>` 一类声明：引号内的 `>` 与内部子集 `[...]` 里的
+/// `>` 都不是声明结束。
+fn skip_declaration(s: &str) -> Option<&str> {
+    let mut quote: Option<char> = None;
+    let mut depth = 0usize;
+    for (i, c) in s.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '[') => depth += 1,
+            (None, ']') => depth = depth.saturating_sub(1),
+            (None, '>') if depth == 0 => return Some(&s[i + 1..]),
+            (None, _) => {}
+        }
+    }
+    None
+}
+
+/// 属性值规范化（XML 1.0 §3.3.3 的 CDATA 口径）：字符/实体引用展开，
+/// 字面 tab/换行变空格（引用写出的空白原样保留），首尾空白去掉。
+fn decode_attr_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '&' => {
+                let rest: String = chars.clone().take(12).collect();
+                let decoded = rest.find(';').and_then(|semi| {
+                    let body = &rest[..semi];
+                    let ch = match body {
+                        "amp" => Some('&'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        _ => body
+                            .strip_prefix("#x")
+                            .or_else(|| body.strip_prefix("#X"))
+                            .and_then(|h| u32::from_str_radix(h, 16).ok())
+                            .or_else(|| {
+                                body.strip_prefix('#')
+                                    .and_then(|d| d.parse::<u32>().ok())
+                            })
+                            .and_then(char::from_u32),
+                    }?;
+                    Some((ch, semi + 1))
+                });
+                match decoded {
+                    Some((ch, consumed)) => {
+                        out.push(ch);
+                        for _ in 0..consumed {
+                            chars.next();
+                        }
+                    }
+                    None => out.push('&'),
+                }
+            }
+            '\r' => {
+                out.push(' ');
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            '\t' | '\n' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// 在原文同目录里找根元素声明了目标语言的 XML 文件（只扫文件头，不解析全文）。
 /// 例：Baroverhaul 的中文叫 `SimplifiedChinese.xml`，按 `English → ChineseSimplified` 推不出来。
 fn find_by_lang(root: &Path, source_rel: &str, want: &str) -> Option<String> {
     let dir_rel = source_rel.rsplit_once('/').map_or("", |(d, _)| d);
@@ -351,7 +483,6 @@ fn find_by_lang(root: &Path, source_rel: &str, want: &str) -> Option<String> {
     } else {
         root.join(dir_rel)
     };
-    let re = Regex::new(r#"(?is)<infotexts\b[^>]*?\blanguage\s*=\s*"([^"]*)""#).ok()?;
     let mut names: Vec<String> = std::fs::read_dir(&dir)
         .ok()?
         .filter_map(|e| e.ok())
@@ -361,11 +492,7 @@ fn find_by_lang(root: &Path, source_rel: &str, want: &str) -> Option<String> {
         .collect();
     names.sort();
     names.into_iter().find_map(|n| {
-        let mut head = vec![0u8; 1024];
-        let len =
-            std::io::Read::read(&mut std::fs::File::open(dir.join(&n)).ok()?, &mut head).ok()?;
-        let text = String::from_utf8_lossy(&head[..len]);
-        let lang = re.captures(&text)?.get(1)?.as_str().trim().to_owned();
+        let lang = declared_xml_language(&dir.join(&n), Some("infotexts"))?;
         lang.eq_ignore_ascii_case(want).then(|| {
             if dir_rel.is_empty() {
                 n
@@ -582,6 +709,55 @@ mod tests {
         assert_eq!(
             a.target_for("renderer/locales/en.json"),
             "renderer/locales/zh.json"
+        );
+    }
+
+    #[test]
+    fn xml_root_language_scans_prolog_and_attrs() {
+        let lang = |t: &str| xml_root_language(t, Some("infotexts"));
+        // 健康形态：双引号、大小写、属性顺序、BOM + XML 声明。
+        assert_eq!(
+            lang("<infotexts language=\"Simplified Chinese\">").as_deref(),
+            Some("Simplified Chinese")
+        );
+        assert_eq!(
+            lang("\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<InfoTexts nowhitespace=\"true\" LANGUAGE=\"French\">")
+                .as_deref(),
+            Some("French")
+        );
+        // 长注释/许可头把根元素推过旧的 1 KiB 窗口，仍须认出。
+        let long_head = format!(
+            "<!--{}--><infotexts language=\"Simplified Chinese\">",
+            "x".repeat(4096)
+        );
+        assert_eq!(lang(&long_head).as_deref(), Some("Simplified Chinese"));
+        // 单引号属性、前置属性值里的 `>`、实体与字面换行都按 XML 语法读。
+        for src in [
+            "<infotexts language='Simplified Chinese'>",
+            "<infotexts translatedname=\"a>b\" language=\"Simplified Chinese\">",
+            "<infotexts language=\"Simplified&#32;Chinese\">",
+            "<infotexts language=\"Simplified&#x20;Chinese\">",
+            "<infotexts language=\"Simplified\nChinese\">",
+            "<infotexts xml:language=\"Simplified Chinese\">",
+        ] {
+            assert_eq!(lang(src).as_deref(), Some("Simplified Chinese"), "{src}");
+        }
+        // 注释/处理指令/DOCTYPE 里的假根元素不算数，读真正的根。
+        for src in [
+            "<!-- <infotexts language=\"Simplified Chinese\"> --><infotexts language=\"French\">",
+            "<?pi <infotexts language=\"Simplified Chinese\"> ?><infotexts language=\"French\">",
+            "<!DOCTYPE infotexts [<!ENTITY x \"a>b\">]><infotexts language=\"French\">",
+        ] {
+            assert_eq!(lang(src).as_deref(), Some("French"), "{src}");
+        }
+        // 健康对照：无 language、同后缀属性、根名不符都不算声明；
+        // 不限定根名时任意根元素可读（ops 文件夹导入的口径）。
+        assert_eq!(lang("<infotexts nowhitespace=\"true\">"), None);
+        assert_eq!(lang("<infotexts data-language=\"French\">"), None);
+        assert_eq!(lang("<other language=\"French\">"), None);
+        assert_eq!(
+            xml_root_language("<other language=\"French\">", None).as_deref(),
+            Some("French")
         );
     }
 
