@@ -161,7 +161,7 @@ pub(crate) fn write(text: &str, updates: &[(String, String)]) -> Result<WriteOut
             let with = if *quoted {
                 clean_v.replace('"', "\\\"")
             } else {
-                clean_v
+                encode_value(&clean_v)
             };
             splices.push(Splice {
                 range: range.clone(),
@@ -215,7 +215,7 @@ pub(crate) fn write(text: &str, updates: &[(String, String)]) -> Result<WriteOut
         for (k, v) in items {
             block.push_str(k);
             block.push('=');
-            block.push_str(v);
+            block.push_str(&encode_value(v));
             block.push_str(nl);
         }
     };
@@ -273,6 +273,18 @@ pub(crate) fn write(text: &str, updates: &[(String, String)]) -> Result<WriteOut
         updated,
         inserted,
     })
+}
+
+/// 写回时编码一个值：解析端会 trim 未引号值的首尾空白、并把首尾双引号
+/// 当作引号层剥掉，所以带首尾空白或长得像引号层的值必须加引号写回，
+/// 否则重解析时空白/引号被静默吃掉，且每次写回都重复报 updated。
+fn encode_value(v: &str) -> String {
+    let looks_quoted = v.len() >= 2 && v.starts_with('"') && v.ends_with('"');
+    if looks_quoted || v.trim() != v {
+        format!("\"{}\"", v.replace('"', "\\\""))
+    } else {
+        v.to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -485,5 +497,38 @@ mod tests {
         let reparsed = parse(&out.text).unwrap();
         assert_eq!(reparsed.entries[0].value, "钢剑");
         assert_eq!(reparsed.entries[2].value, "长弓");
+    }
+
+    #[test]
+    fn unquoted_write_quotes_values_that_would_not_roundtrip() {
+        // 修复前：未引号条目写入带首尾空白或首尾双引号的值，重解析时
+        // 空白被 trim、引号被当引号层剥掉，且每次写回都重复 updated。
+        fn write_one(src: &str, key: &str, v: &str) -> WriteOutcome {
+            write(src, &[(key.to_owned(), v.to_owned())]).unwrap()
+        }
+        fn value_at(text: &str, idx: usize) -> String {
+            parse(text).unwrap().entries[idx].value.clone()
+        }
+        let src = "[Items]\nsword=Iron Sword\n";
+        for v in ["\"你好\"", "\"\"", " 你好", "你好 ", "\t你好", "   ", "\" x \""] {
+            let out = write_one(src, "Items.sword", v);
+            assert_eq!(out.updated, 1, "{v:?}");
+            assert_eq!(value_at(&out.text, 0), v, "{v:?} via {:?}", out.text);
+            // 幂等：同一值再写一次应是 no-op。
+            let again = write_one(&out.text, "Items.sword", v);
+            assert_eq!((again.updated, &again.text), (0, &out.text), "{v:?}");
+        }
+        // 新增键同口径。
+        let out = write_one(src, "Items.bow", " 长弓");
+        assert_eq!(value_at(&out.text, 1), " 长弓");
+        // 健康形态不变：普通值不加引号、单侧引号原样、已引号条目保持引号层。
+        for v in ["钢剑", "\"你好", "你好\"", "\""] {
+            let out = write_one(src, "Items.sword", v);
+            assert!(out.text.contains(&format!("sword={v}\n")), "{v:?} via {:?}", out.text);
+            assert_eq!(value_at(&out.text, 0), v, "{v:?}");
+        }
+        let out = write_one("[Items]\nshield=\"Oak Shield\"\n", "Items.shield", " 橡木盾");
+        assert!(out.text.contains("shield=\" 橡木盾\""));
+        assert_eq!(value_at(&out.text, 0), " 橡木盾");
     }
 }
