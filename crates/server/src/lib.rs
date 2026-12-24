@@ -131,6 +131,9 @@ pub struct ServeConfig {
     pub password: Option<String>,
     /// 空闲自动退出分钟数（无活跃任务且连续 N 分钟无请求时优雅退出；None 表示常驻）。
     pub idle_exit_min: Option<u64>,
+    /// 是否向 `%LOCALAPPDATA%\LurmouSuite\apps\unilang.json` 写入生态发现名片。
+    /// 使用 `--data-dir` / `UNILANG_DATA_DIR` 做隔离测试时设为 `false`，避免污染真实用户环境。
+    pub register_ecosystem: bool,
 }
 
 /// 写在数据目录里、给本机其他工具发现服务用。
@@ -401,7 +404,9 @@ pub async fn serve(
             .with_context(|| format!("写入 {}", info_tmp.display()))?;
         std::fs::rename(&info_tmp, &info_file)
             .with_context(|| format!("更新 {}", info_file.display()))?;
-        ecosystem::register_app_card(&cfg.data_dir);
+        if cfg.register_ecosystem {
+            ecosystem::register_app_card(&cfg.data_dir);
+        }
     }
     if cfg.scheduler {
         tokio::spawn(scheduler(state.clone()));

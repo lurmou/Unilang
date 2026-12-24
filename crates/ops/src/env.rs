@@ -8,12 +8,27 @@ use unilang_mt::{Built, EngineConfig, EnginesConfig};
 
 use crate::translate::{LlmEngine, MtEngine};
 
-/// 数据目录：`UNILANG_HOME` → 系统数据目录/Unilang。
+/// 数据目录：`UNILANG_DATA_DIR` → `UNILANG_HOME` → 系统数据目录/Unilang。
 pub fn data_dir() -> Result<PathBuf> {
-    let dir = match std::env::var_os("UNILANG_HOME") {
-        Some(d) => PathBuf::from(d),
+    resolve_data_dir(None)
+}
+
+/// 解析数据目录：显式参数 → `UNILANG_DATA_DIR` → `UNILANG_HOME` → 系统数据目录/Unilang。
+pub fn resolve_data_dir(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    let dir = match explicit
+        .or_else(|| {
+            std::env::var_os("UNILANG_DATA_DIR")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("UNILANG_HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        }) {
+        Some(d) => d,
         None => dirs::data_dir()
-            .context("找不到系统数据目录，请设置 UNILANG_HOME")?
+            .context("找不到系统数据目录，请设置 UNILANG_DATA_DIR 或 UNILANG_HOME")?
             .join("Unilang"),
     };
     std::fs::create_dir_all(&dir).with_context(|| format!("创建 {}", dir.display()))?;

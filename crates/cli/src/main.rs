@@ -13,7 +13,10 @@ use unilang_store::Store;
 #[derive(Parser)]
 #[command(name = "unilang", version, about = "Unilang：多游戏 mod 汉化工具")]
 struct Cli {
-    /// 数据库路径（默认：系统数据目录/Unilang/unilang.db，可用 UNILANG_DB 覆盖）
+    /// 数据目录（存放 server.json / 默认 unilang.db / engines.toml，可用 UNILANG_DATA_DIR 覆盖）
+    #[arg(long, global = true, env = "UNILANG_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    /// 数据库路径（默认：数据目录/unilang.db，可用 UNILANG_DB 覆盖）
     #[arg(long, global = true, env = "UNILANG_DB")]
     db: Option<PathBuf>,
     /// 额外的游戏配置目录（同 id 覆盖内置配置）
@@ -759,6 +762,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             idle_exit_min,
             open,
         } => run_serve(
+            cli.data_dir,
             cli.db,
             cli.engines,
             cli.profiles,
@@ -1071,6 +1075,7 @@ fn backup_dir() -> Result<PathBuf> {
 
 #[allow(clippy::too_many_arguments)]
 fn run_serve(
+    explicit_data_dir: Option<PathBuf>,
     db: Option<PathBuf>,
     engines: Option<PathBuf>,
     profiles: Option<PathBuf>,
@@ -1080,19 +1085,31 @@ fn run_serve(
     idle_exit_min: Option<u64>,
     open: bool,
 ) -> Result<()> {
-    let data_dir = ops::env::data_dir()?;
+    let isolated = explicit_data_dir.is_some();
+    let data_dir = ops::env::resolve_data_dir(explicit_data_dir)?;
     let has_pwd = password.as_deref().is_some_and(|s| !s.trim().is_empty());
     let is_remote = host != "127.0.0.1" && host != "localhost" && host != "::1";
+    let resolved_db = match db {
+        Some(p) => p,
+        None if isolated => data_dir.join("unilang.db"),
+        None => default_db()?,
+    };
+    let resolved_engines = match engines {
+        Some(p) => p,
+        None if isolated => data_dir.join("engines.toml"),
+        None => engines_path(None)?,
+    };
     let cfg = unilang_server::ServeConfig {
         host: host.clone(),
         port,
-        db: db_path(db)?,
-        engines: engines_path(engines)?,
+        db: resolved_db,
+        engines: resolved_engines,
         data_dir,
         profiles,
         scheduler: true,
         password,
         idle_exit_min,
+        register_ecosystem: !isolated,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
