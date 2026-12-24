@@ -116,7 +116,7 @@ fn stem_change_plurals(s: &str) -> Vec<String> {
     });
     let last_word = &s[last_word_start..];
     let lower = last_word.to_ascii_lowercase();
-    let suffix = |lower_suffix: &str, upper_suffix: &str| {
+    let suffix = |lower_suffix: &'static str, upper_suffix: &'static str| -> &'static str {
         if last_word.len() > 1 && last_word.chars().all(|c| c.is_ascii_uppercase()) {
             upper_suffix
         } else {
