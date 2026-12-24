@@ -180,16 +180,14 @@ fn declared_lang(path: &Path) -> Option<String> {
     if !["xml", "yml", "yaml"].contains(&ext.as_str()) {
         return None;
     }
+    if ext == "xml" {
+        // 与 profiles 发现译文文件共用同一扫描口径（长注释头、单引号
+        // 属性、注释里的假根元素都同判），不在此另写一份弱正则。
+        return unilang_profiles::declared_xml_language(path, None);
+    }
     let mut head = vec![0u8; 1024];
     let n = std::fs::File::open(path).ok()?.read(&mut head).ok()?;
-    let text = String::from_utf8_lossy(&head[..n]);
-    if ext == "xml" {
-        let re = regex::Regex::new(r#"(?is)<[A-Za-z][\w.-]*\b[^>]*?\blanguage\s*=\s*"([^"]*)""#)
-            .ok()?;
-        Some(re.captures(&text)?.get(1)?.as_str().trim().to_owned())
-    } else {
-        paradox_lang(&text)
-    }
+    paradox_lang(&String::from_utf8_lossy(&head[..n]))
 }
 
 /// Paradox 本地化头行 `l_simp_chinese:` 里的语言名。
