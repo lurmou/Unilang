@@ -1699,6 +1699,40 @@ fn protected_token_spans(s: &str) -> Vec<(usize, usize)> {
     spans
 }
 
+/// Last real sentence boundary inside `window`, as a byte cut into `rest`.
+///
+/// A bare `rfind` over sentence punctuation also matches the `.` in
+/// `3.14` / `1.5.2` / `foo.mod` / `example.com`, a spaceless `;`, and
+/// leaves a closing quote or bracket orphaned at the next chunk's head.
+/// ASCII terminators therefore only count when followed by whitespace
+/// (or end of text) once closing quotes/brackets are included in the
+/// sentence (UAX #29 SB6/SB9); CJK terminators are unambiguous and
+/// count even without a following space.
+fn sentence_boundary_cut(window: &str, rest: &str) -> Option<usize> {
+    let mut best = None;
+    for (i, c) in window.char_indices() {
+        if !matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | ';') {
+            continue;
+        }
+        let mut end = i + c.len_utf8();
+        for close in rest[end..].chars() {
+            if matches!(
+                close,
+                '"' | '\'' | '”' | '’' | '」' | '』' | ')' | ']' | '}' | '）' | '】'
+            ) {
+                end += close.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let next = rest[end..].chars().next();
+        if matches!(c, '。' | '！' | '？') || next.is_none_or(char::is_whitespace) {
+            best = Some(end);
+        }
+    }
+    best
+}
+
 fn split_text_chunks(s: &str, max_chars: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut rest = s.trim();
@@ -1713,9 +1747,7 @@ fn split_text_chunks(s: &str, max_chars: usize) -> Vec<String> {
             .map(|(i, _)| i)
             .unwrap_or(rest.len());
         let window = &rest[..end_byte];
-        let mut cut = window
-            .rfind(['.', '!', '?', '。', '！', '？', ';'])
-            .map(|i| i + rest[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1))
+        let mut cut = sentence_boundary_cut(window, rest)
             .filter(|&pos| pos >= end_byte / 2)
             .or_else(|| {
                 window
@@ -3413,6 +3445,56 @@ mod tests {
         assert!(!sentinels_preserved("A ⟦0⟧ XUT0X", "甲 XUT0X"));
         assert!(!sentinels_preserved("A ⟦0⟧ XUT0X", "甲 ⟦0⟧"));
         assert!(!sentinels_preserved("A ⟦0⟧", "甲 ⟦0⟧ ⟦0⟧"));
+    }
+
+    #[test]
+    fn split_text_chunks_does_not_cut_inside_numbers_names_or_closing_quotes() {
+        let pad = "x ".repeat(10);
+        // `.` inside a decimal / version / filename / host is not a
+        // sentence end; the number or name stays in one chunk.
+        for (text, whole) in [
+            (format!("{pad}value 3.14 end of the long sentence here now"), "3.14"),
+            (format!("{pad}version 1.5.2 is the current build today ok"), "1.5.2"),
+            (format!("{pad}open foo.mod then wait for it to load fully"), "foo.mod"),
+            (format!("{pad}see example.com/path for the full details now"), "example.com/path"),
+            (format!("{pad}alpha;beta gamma delta epsilon zeta eta"), "alpha;beta"),
+            (format!("{pad}what?!really now and then some more words here"), "what?!really"),
+        ] {
+            let chunks = split_text_chunks(&text, 34);
+            assert!(
+                chunks.iter().any(|c| c.contains(whole)),
+                "{whole} was bisected: {chunks:?}"
+            );
+        }
+        // Closing quotes/brackets belong to the sentence they close,
+        // not to the head of the next chunk.
+        let chunks = split_text_chunks(
+            &format!("{pad}he said \"stop.\" Then everyone left the room"),
+            38,
+        );
+        assert_eq!(chunks[0], format!("{pad}he said \"stop.\"").trim_end());
+        let cjk = format!("{}行く。」次は{}", "あ".repeat(20), "い".repeat(20));
+        let chunks = split_text_chunks(&cjk, 30);
+        assert!(chunks[0].ends_with("行く。」"), "{chunks:?}");
+        // Healthy boundaries still cut where they did before.
+        let chunks = split_text_chunks(
+            &format!("{pad}first sentence done. Second sentence follows here"),
+            40,
+        );
+        assert_eq!(chunks[0], format!("{pad}first sentence done.").trim_end());
+        let chunks = split_text_chunks(
+            &format!("{pad}alpha; beta gamma delta epsilon zeta eta"),
+            34,
+        );
+        assert_eq!(chunks[0], format!("{pad}alpha;").trim_end());
+        let cjk = format!("{}行く。次は{}", "あ".repeat(20), "い".repeat(20));
+        let chunks = split_text_chunks(&cjk, 30);
+        assert!(chunks[0].ends_with("行く。"), "{chunks:?}");
+        let chunks = split_text_chunks(
+            &format!("{pad}wait... then go on with the rest of it here"),
+            34,
+        );
+        assert_eq!(chunks[0], format!("{pad}wait...").trim_end());
     }
 
     #[test]
