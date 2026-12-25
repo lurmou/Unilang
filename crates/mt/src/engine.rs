@@ -143,15 +143,185 @@ pub(crate) fn looks_like_quota(body: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
+/// 解析 `Retry-After` 头（RFC 9110 §10.2.3）：`delay-seconds` 或 HTTP-date。
+///
+/// HTTP-date 有三种形态，接收方必须全部接受（§5.6.7）：IMF-fixdate
+/// （`Wed, 21 Oct 2015 07:28:00 GMT`）、已过时的 RFC 850
+/// （`Wednesday, 21-Oct-15 07:28:00 GMT`，两位数年份按 50 年滑动窗口展开）
+/// 与 asctime（`Wed Oct 21 07:28:00 2015`）。日期形态换算成距 `now_unix`
+/// 的等待时长，已过去的日期为零；无法解析的值返回 `None`，调用方回退
+/// 到自己的退避策略。只认秒数会把日期形态的限流指示整段丢掉，按
+/// 800ms 起步的退避去撞一个明确要求等到某时刻的服务端。
+pub(crate) fn parse_retry_after(value: &str, now_unix: i64) -> Option<Duration> {
+    let v = value.trim();
+    let digits = v.strip_prefix('+').unwrap_or(v);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        return digits.parse::<u64>().ok().map(Duration::from_secs);
+    }
+    let at = parse_http_date(v, now_unix)?;
+    Some(Duration::from_secs(at.saturating_sub(now_unix).max(0) as u64))
+}
+
+fn month_number(name: &str) -> Option<i64> {
+    Some(match name {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    })
+}
+
+/// 固定宽度的十进制字段：位数不对或含非数字即不是该形态。
+fn fixed_digits(s: &str, width: usize) -> Option<i64> {
+    if s.len() == width && s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse().ok()
+    } else {
+        None
+    }
+}
+
+fn parse_time_of_day(s: &str) -> Option<i64> {
+    let mut parts = s.split(':');
+    let h = fixed_digits(parts.next()?, 2)?;
+    let m = fixed_digits(parts.next()?, 2)?;
+    // 秒允许 60（闰秒），换算时自然进位到下一分钟。
+    let sec = fixed_digits(parts.next()?, 2)?;
+    if parts.next().is_some() || h > 23 || m > 59 || sec > 60 {
+        return None;
+    }
+    Some(h * 3600 + m * 60 + sec)
+}
+
+/// (year, month, day) → 距 Unix 纪元的天数（Howard Hinnant 的 days_from_civil）。
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_year(unix: i64) -> i64 {
+    // engines::utc_date 同款 civil_from_days，只取年份。
+    let z = unix.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 { y + 1 } else { y }
+}
+
+fn http_date_epoch(year: i64, month: i64, day: i64, secs_of_day: i64) -> Option<i64> {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day < 1 || day > days_in_month {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + secs_of_day)
+}
+
+/// HTTP-date 三种形态 → Unix 秒。星期名只校验是合法名字，不与日期核对
+/// （接收方本就以年月日为准）；IMF/RFC 850 形态要求 `GMT` 字面量。
+fn parse_http_date(v: &str, now_unix: i64) -> Option<i64> {
+    const WEEKDAY_ABBR: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const WEEKDAY_FULL: [&str; 7] = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ];
+    let t: Vec<&str> = v.split_whitespace().collect();
+    match t.len() {
+        // IMF-fixdate: Wed, 21 Oct 2015 07:28:00 GMT
+        6 if t[5] == "GMT" => {
+            let weekday = t[0].strip_suffix(',')?;
+            if !WEEKDAY_ABBR.contains(&weekday) {
+                return None;
+            }
+            http_date_epoch(
+                fixed_digits(t[3], 4)?,
+                month_number(t[2])?,
+                fixed_digits(t[1], 2)?,
+                parse_time_of_day(t[4])?,
+            )
+        }
+        // RFC 850: Wednesday, 21-Oct-15 07:28:00 GMT
+        4 if t[3] == "GMT" => {
+            let weekday = t[0].strip_suffix(',')?;
+            if !WEEKDAY_FULL.contains(&weekday) {
+                return None;
+            }
+            let mut date = t[1].split('-');
+            let day = fixed_digits(date.next()?, 2)?;
+            let month = month_number(date.next()?)?;
+            let yy = fixed_digits(date.next()?, 2)?;
+            if date.next().is_some() {
+                return None;
+            }
+            // §5.6.7：两位数年份展开后若落在 50 年之后，按上一个同尾数年份读。
+            let now_year = civil_year(now_unix);
+            let mut year = now_year / 100 * 100 + yy;
+            if year - now_year > 50 {
+                year -= 100;
+            }
+            http_date_epoch(year, month, day, parse_time_of_day(t[2])?)
+        }
+        // asctime: Wed Oct 21 07:28:00 2015（日可为一位、空格补齐）
+        5 => {
+            if !WEEKDAY_ABBR.contains(&t[0]) {
+                return None;
+            }
+            let day = if t[2].len() == 1 {
+                fixed_digits(t[2], 1)?
+            } else {
+                fixed_digits(t[2], 2)?
+            };
+            http_date_epoch(
+                fixed_digits(t[4], 4)?,
+                month_number(t[1])?,
+                day,
+                parse_time_of_day(t[3])?,
+            )
+        }
+        _ => None,
+    }
+}
+
 /// 把 HTTP 状态码分类为引擎错误。`quota_statuses` 是该服务表示「额度用完」的状态码。
 pub(crate) async fn classify(resp: reqwest::Response, quota_statuses: &[u16]) -> EngineError {
     let status = resp.status().as_u16();
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     let retry_after = resp
         .headers()
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(Duration::from_secs);
+        .and_then(|v| parse_retry_after(v, now_unix));
     let body: String = resp
         .text()
         .await
@@ -201,6 +371,63 @@ pub(crate) mod testing {
         async fn translate(&self, _batch: &Batch) -> Result<Vec<String>, EngineError> {
             *self.calls.borrow_mut() += 1;
             self.replies.borrow_mut().remove(0)
+        }
+    }
+
+    #[test]
+    fn retry_after_parses_seconds_and_all_http_date_forms() {
+        // 2015-10-21 07:27:00 UTC；目标时刻 07:28:00 即 60 秒后。
+        let now = 1_445_412_420;
+        // 健康形态：秒数原样保留（含既有实现接受的 `+` 前缀）。
+        assert_eq!(parse_retry_after("120", now), Some(Duration::from_secs(120)));
+        assert_eq!(parse_retry_after("0", now), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after("+30", now), Some(Duration::from_secs(30)));
+        // 首尾空白不是字段值的一部分。
+        assert_eq!(
+            parse_retry_after(" 120 ", now),
+            Some(Duration::from_secs(120))
+        );
+        // 三种 HTTP-date 形态指向同一时刻。
+        for v in [
+            "Wed, 21 Oct 2015 07:28:00 GMT",
+            "Wednesday, 21-Oct-15 07:28:00 GMT",
+            "Wed Oct 21 07:28:00 2015",
+        ] {
+            assert_eq!(
+                parse_retry_after(v, now),
+                Some(Duration::from_secs(60)),
+                "{v}"
+            );
+        }
+        // asctime 的一位日（空格补齐，split 后是一位数字）。
+        assert_eq!(
+            parse_retry_after("Sun Nov  6 08:49:37 1994", 784_111_717),
+            Some(Duration::from_secs(60))
+        );
+        // 已过去的日期：立即重试，而不是回退退避。
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:26:00 GMT", now),
+            Some(Duration::ZERO)
+        );
+        // RFC 850 两位数年份的 50 年窗口：94 在 2015 年读作 1994 而非 2094。
+        assert_eq!(
+            parse_retry_after("Sunday, 06-Nov-94 08:49:37 GMT", now),
+            Some(Duration::ZERO)
+        );
+        // 坏形态一律 None，调用方回退自己的退避（与旧行为一致）。
+        for v in [
+            "",
+            "-5",
+            "1.5",
+            "60s",
+            "Wed, 32 Oct 2015 07:28:00 GMT",
+            "Wed, 21 Foo 2015 07:28:00 GMT",
+            "Wed, 21 Oct 2015 25:28:00 GMT",
+            "Wed, 21 Oct 2015 07:28:00 PST",
+            "Xyz, 21 Oct 2015 07:28:00 GMT",
+            "2026-10-21T07:28:00Z",
+        ] {
+            assert_eq!(parse_retry_after(v, now), None, "{v}");
         }
     }
 
