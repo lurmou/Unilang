@@ -31,9 +31,15 @@ pub enum EngineError {
     /// 密钥错误或没有权限：不重试。
     #[error("鉴权失败：{0}")]
     Auth(String),
-    /// 服务端错误：可重试。
+    /// 服务端错误：可重试。`retry_after` 是响应带的 `Retry-After` 头
+    /// （RFC 9110 §10.2.3 明确 503 可带，表示服务预计不可用的时长），
+    /// 没有该头或无法解析时为 `None`。
     #[error("服务端错误 {status}：{body}")]
-    Server { status: u16, body: String },
+    Server {
+        status: u16,
+        body: String,
+        retry_after: Option<Duration>,
+    },
     /// 请求本身有问题（参数、语言不支持等）：不重试。
     #[error("请求被拒绝 {status}：{body}")]
     Client { status: u16, body: String },
@@ -92,6 +98,23 @@ pub trait Engine {
     async fn translate(&self, batch: &Batch) -> Result<Vec<String>, EngineError>;
 }
 
+/// 一次可重试失败后等多久。`Retry-After` 是服务端给的等待下限
+/// （RFC 9110 §10.2.3：ought to wait at least as long），不是确切时刻：
+/// 429 沿用既有口径直接按指示等（钳 30 秒上限）；5xx 的指示与自有
+/// 退避取较大者，指示为零或小于退避时不缩短退避。无指示时用退避。
+fn retry_wait(e: &EngineError, delay: Duration) -> Duration {
+    match e {
+        EngineError::RateLimited {
+            retry_after: Some(d),
+        } => (*d).min(Duration::from_secs(30)),
+        EngineError::Server {
+            retry_after: Some(d),
+            ..
+        } => delay.max((*d).min(Duration::from_secs(30))),
+        _ => delay,
+    }
+}
+
 /// 带退避的重试：限流 / 服务端 / 网络错误最多重试 `attempts - 1` 次。
 pub async fn translate_with_retry(
     engine: &dyn Engine,
@@ -112,12 +135,7 @@ pub async fn translate_with_retry(
                 )));
             }
             Err(e) if e.retryable() && n < attempts => {
-                let wait = match &e {
-                    EngineError::RateLimited {
-                        retry_after: Some(d),
-                    } => (*d).min(Duration::from_secs(30)),
-                    _ => delay,
-                };
+                let wait = retry_wait(&e, delay);
                 tokio::time::sleep(wait).await;
                 delay = (delay * 2).min(Duration::from_secs(20));
             }
@@ -336,7 +354,11 @@ pub(crate) async fn classify(resp: reqwest::Response, quota_statuses: &[u16]) ->
         401 | 403 => EngineError::Auth(body),
         429 if looks_like_quota(&body) => EngineError::Quota(body),
         429 => EngineError::RateLimited { retry_after },
-        500..=599 => EngineError::Server { status, body },
+        500..=599 => EngineError::Server {
+            status,
+            body,
+            retry_after,
+        },
         _ => EngineError::Client { status, body },
     }
 }
@@ -431,6 +453,57 @@ pub(crate) mod testing {
         }
     }
 
+    #[test]
+    fn server_retry_after_is_a_floor_not_dropped() {
+        let delay = Duration::from_millis(800);
+        let server = |retry_after| EngineError::Server {
+            status: 503,
+            body: String::new(),
+            retry_after,
+        };
+        // 503 带指示：按指示等，不再 800ms 就撞回去。
+        assert_eq!(
+            retry_wait(&server(Some(Duration::from_secs(5))), delay),
+            Duration::from_secs(5)
+        );
+        // 指示是下限：为零或小于自有退避时不缩短退避。
+        assert_eq!(retry_wait(&server(Some(Duration::ZERO)), delay), delay);
+        assert_eq!(
+            retry_wait(&server(Some(Duration::from_millis(100))), delay),
+            delay
+        );
+        // 超大指示钳到与 429 相同的 30 秒上限。
+        assert_eq!(
+            retry_wait(&server(Some(Duration::from_secs(3600))), delay),
+            Duration::from_secs(30)
+        );
+        // 健康形态不变：无指示的 5xx 与网络错误用自有退避，
+        // 429 仍直接按指示等（含零）。
+        assert_eq!(retry_wait(&server(None), delay), delay);
+        assert_eq!(
+            retry_wait(&EngineError::Network("x".into()), delay),
+            delay
+        );
+        assert_eq!(
+            retry_wait(
+                &EngineError::RateLimited {
+                    retry_after: Some(Duration::ZERO)
+                },
+                delay
+            ),
+            Duration::ZERO
+        );
+        assert_eq!(
+            retry_wait(
+                &EngineError::RateLimited {
+                    retry_after: Some(Duration::from_secs(3600))
+                },
+                delay
+            ),
+            Duration::from_secs(30)
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn retry_then_succeed_and_stop_on_fatal() {
         let e = Scripted {
@@ -440,6 +513,7 @@ pub(crate) mod testing {
                 Err(EngineError::Server {
                     status: 502,
                     body: String::new(),
+                    retry_after: None,
                 }),
                 Ok(vec!["好".into()]),
             ]),
