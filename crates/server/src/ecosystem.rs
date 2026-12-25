@@ -1536,22 +1536,26 @@ fn normalize_cjk_post(text: &str, target_lang: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for i in 0..chars.len() {
         let c = chars[i];
-        let prev = if i > 0 { Some(chars[i - 1]) } else { None };
         let next = chars.get(i + 1).copied();
+        // 判断一律看已输出的末字与下一个非空格字：原文里标点前的空格、
+        // 连续空格都会让「紧邻」口径失效（「你好 , 世界」「你  好」）。
+        let prev_emitted = out.chars().next_back();
+        let next_non_space = chars[i + 1..].iter().copied().find(|&n| n != ' ');
 
         if c == ' ' {
-            let prev_emitted = out.chars().next_back();
             let prev_cj = prev_emitted.is_some_and(is_zh_ja_char);
-            let next_cj = next.is_some_and(is_zh_ja_char);
+            let next_cj = next_non_space.is_some_and(is_zh_ja_char);
             let prev_cjk_punct = prev_emitted
                 .is_some_and(|p| is_cjk_open_punct(p) || is_cjk_close_punct(p));
-            let next_close = next.is_some_and(is_cjk_close_punct);
-            if (prev_cj && next_cj) || prev_cjk_punct || next_close {
+            let next_close = next_non_space.is_some_and(is_cjk_close_punct);
+            let next_ascii_punct =
+                next_non_space.is_some_and(|n| matches!(n, ',' | '.' | '!' | '?' | ';' | ':'));
+            if (prev_cj && (next_cj || next_ascii_punct)) || prev_cjk_punct || next_close {
                 continue;
             }
         }
 
-        if let Some(p) = prev
+        if let Some(p) = prev_emitted
             && is_zh_ja_char(p)
             && !is_cjk_open_punct(p)
         {
@@ -1577,7 +1581,7 @@ fn normalize_cjk_post(text: &str, target_lang: &str) -> String {
                     continue;
                 }
                 '.' => {
-                    let neighbor_dot = next == Some('.') || p == '.';
+                    let neighbor_dot = next_non_space == Some('.') || p == '.';
                     let next_alnum = next.is_some_and(|n| n.is_ascii_alphanumeric());
                     if !neighbor_dot && !next_alnum {
                         out.push('。');
@@ -3453,6 +3457,39 @@ mod tests {
         // Preserves ellipsis, decimals, filenames, and Korean word spacing.
         assert_eq!(normalize_cjk_post("等等... 版本1.5 foo.mod", "zh-Hans"), "等等... 版本1.5 foo.mod");
         assert_eq!(normalize_cjk_post("안녕하세요 세계", "ko"), "안녕하세요 세계");
+    }
+
+    #[test]
+    fn normalize_cjk_post_handles_space_before_punct_and_space_runs() {
+        // 标点前带空格时空格与半角标点一起归一，不再整段原样保留。
+        for (input, expected) in [
+            ("你好 , 世界", "你好，世界"),
+            ("你好 !", "你好！"),
+            ("你好 ?", "你好？"),
+            ("时间 : 十二点", "时间：十二点"),
+            ("你好 ; 世界", "你好；世界"),
+            ("你好 .", "你好。"),
+            // 连续空格同样是杂散空格。
+            ("你  好", "你好"),
+            ("你好  。", "你好。"),
+            // 省略号带空格仍是省略号，不把第一个点转成句号。
+            ("等等 ...", "等等..."),
+            ("等等. . .", "等等. . ."),
+            // 前一个标点已转全角时，后一个半角标点也转，不留混排。
+            ("你好!,世界", "你好！，世界"),
+        ] {
+            assert_eq!(normalize_cjk_post(input, "zh-Hans"), expected, "{input}");
+        }
+        // 健康对照：英文标点、中英/中数间距、文件名点号原样保留。
+        for input in [
+            "hello , world",
+            "你好 world",
+            "hello 世界",
+            "说明.txt 打开",
+            "版本 1.5",
+        ] {
+            assert_eq!(normalize_cjk_post(input, "zh-Hans"), input, "{input}");
+        }
     }
 
     #[test]
