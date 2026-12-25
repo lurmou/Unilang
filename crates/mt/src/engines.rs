@@ -515,6 +515,7 @@ impl Engine for Tencent {
                 c if c.starts_with("InternalError") => EngineError::Server {
                     status: 500,
                     body: msg,
+                    retry_after: None,
                 },
                 _ => EngineError::Client {
                     status: 400,
@@ -613,6 +614,7 @@ impl Baidu {
                 "52001" | "52002" => EngineError::Server {
                     status: 500,
                     body: msg,
+                    retry_after: None,
                 },
                 _ => EngineError::Client {
                     status: 400,
