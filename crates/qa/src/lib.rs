@@ -153,6 +153,26 @@ fn is_invisible_or_ctrl(c: char) -> bool {
     ) || ((c as u32) < 0x20 && !matches!(c, '\n' | '\r' | '\t'))
 }
 
+/// 译文相对原文多出的不可见字符（按字符取多重集差，码点升序）。
+///
+/// 不能用「原文含任一不可见字符就整条放过」：原文带 ZWJ（emoji 序列）或
+/// ZWSP 时，译文新增的控制字符（如 BEL、NUL）或其他零宽字符会被一并
+/// 放过。原文同字符同数量是健康形态（原样保留），译文更少也不报。
+fn excess_invisible(source: &str, target: &str) -> Vec<(char, usize)> {
+    let mut counts: BTreeMap<char, isize> = BTreeMap::new();
+    for c in target.chars().filter(|&c| is_invisible_or_ctrl(c)) {
+        *counts.entry(c).or_insert(0) += 1;
+    }
+    for c in source.chars().filter(|&c| is_invisible_or_ctrl(c)) {
+        *counts.entry(c).or_insert(0) -= 1;
+    }
+    counts
+        .into_iter()
+        .filter(|&(_, n)| n > 0)
+        .map(|(c, n)| (c, n as usize))
+        .collect()
+}
+
 /// 安全自动修整译文中的无害格式问题：
 /// 1) 剔除原文没有的零宽/控制字符；
 /// 2) 原文无真换行时，把译文中的真换行写成字面 `\n`；
@@ -486,12 +506,24 @@ pub fn check(
             push(Kind::SameAsSource, &t.key, t.line, "译文与原文相同".into());
             continue;
         }
-        if t.value.chars().any(is_invisible_or_ctrl) && !s.value.chars().any(is_invisible_or_ctrl) {
+        let excess = excess_invisible(&s.value, &t.value);
+        if !excess.is_empty() {
+            let listed = excess
+                .iter()
+                .map(|(c, n)| {
+                    if *n > 1 {
+                        format!("U+{:04X}×{n}", *c as u32)
+                    } else {
+                        format!("U+{:04X}", *c as u32)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("、");
             push(
                 Kind::InvisibleChar,
                 &t.key,
                 t.line,
-                "译文含不可见的零宽字符或控制字符".into(),
+                format!("译文含原文没有的零宽字符或控制字符：{listed}"),
             );
         }
         if let Some(rep) = find_repetition(&t.value)
@@ -745,6 +777,62 @@ mod tests {
             None
         );
         assert_eq!(find_foreign_residual(src, "警告：反应堆核心现在过热。", &[]), None);
+    }
+
+    #[test]
+    fn invisible_char_compares_multiset_not_any() {
+        // 原文含任一不可见字符不再整条放过：新增的其他字符、或同字符
+        // 超出原文数量，都要报；同字符同数量与译文更少是健康形态。
+        let src = vec![
+            e("same-zwj", "crew \u{1F468}\u{200D}\u{1F469}", 1),
+            e("fewer", "a\u{200B}\u{200B}b", 2),
+            e("none", "Oxygen", 3),
+            e("extra-bel", "a\u{200B}b", 4),
+            e("bel-only", "a\u{200B}b", 5),
+            e("extra-zwsp", "a\u{200D}b", 6),
+            e("more-same", "a\u{200B}b", 7),
+            e("nul", "hy\u{00AD}phen", 8),
+        ];
+        let tgt = vec![
+            e("same-zwj", "船员 \u{1F468}\u{200D}\u{1F469}", 1),
+            e("fewer", "甲\u{200B}乙", 2),
+            e("none", "氧气", 3),
+            e("extra-bel", "甲\u{200B}乙\u{0007}", 4),
+            e("bel-only", "甲\u{0007}乙", 5),
+            e("extra-zwsp", "甲\u{200D}乙\u{200B}\u{200B}\u{200B}", 6),
+            e("more-same", "甲\u{200B}乙\u{200B}丙\u{200B}", 7),
+            e("nul", "连\u{0000}字", 8),
+        ];
+        let f = check(&src, &tgt, &[], &[], None, Options::default());
+        let keys: Vec<_> = f
+            .iter()
+            .filter(|x| x.kind == Kind::InvisibleChar)
+            .map(|x| x.key.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["extra-bel", "bel-only", "extra-zwsp", "more-same", "nul"]
+        );
+        let detail = |key: &str| {
+            f.iter()
+                .find(|x| x.kind == Kind::InvisibleChar && x.key == key)
+                .unwrap()
+                .detail
+                .clone()
+        };
+        assert!(detail("extra-bel").contains("U+0007"), "{}", detail("extra-bel"));
+        assert!(
+            detail("extra-zwsp").contains("U+200B×3"),
+            "{}",
+            detail("extra-zwsp")
+        );
+        assert!(
+            detail("more-same").contains("U+200B×2"),
+            "{}",
+            detail("more-same")
+        );
+        // 健康对照：tab/真换行不在不可见集内，不因数量差误报。
+        assert!(excess_invisible("a b", "甲\t乙\n丙").is_empty());
     }
 
     #[test]
