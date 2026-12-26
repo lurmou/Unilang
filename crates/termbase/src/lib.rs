@@ -60,7 +60,7 @@ impl Term {
 /// `Énergie`、俄语 `Энергия`）在异大小写文本里命不中，而精确查找
 /// 却能命中，术语注入与合规检查静默漏报。注意这不是完整 CaseFold：
 /// `ß` 不折成 `ss`，与既有精确索引的小写口径保持一致。
-fn fold_char(c: char) -> std::char::Lowercase {
+fn fold_char(c: char) -> std::char::ToLowercase {
     if c == 'ς' {
         'σ'.to_lowercase()
     } else {
