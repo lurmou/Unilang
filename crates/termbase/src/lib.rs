@@ -68,6 +68,9 @@ fn fold_char(c: char) -> std::char::ToLowercase {
     }
 }
 
+/// 折叠文本逐字符的（折叠起点， 原文起点， 原文终点）偏移表。
+type FoldSpans = Vec<(usize, usize, usize)>;
+
 fn fold_case(s: &str) -> String {
     s.chars().flat_map(fold_char).collect()
 }
@@ -282,7 +285,7 @@ impl Matcher {
         // （折叠起点， 原文起点， 原文终点）；命中起止必须落在字符
         // 边界上，落在展开内部的命中（如术语 `i` 命中 `İ` 的前半）
         // 不是真命中，跳过。纯 ASCII 文本折叠等长，偏移即恒等。
-        let (norm, spans): (String, Option<Vec<(usize, usize, usize)>>) = if text.is_ascii() {
+        let (norm, spans): (String, Option<FoldSpans>) = if text.is_ascii() {
             (text.to_ascii_lowercase(), None)
         } else {
             let mut norm = String::with_capacity(text.len());
