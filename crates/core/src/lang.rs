@@ -14,22 +14,49 @@
 pub fn canonical(tag: &str) -> String {
     let t = tag.trim().to_ascii_lowercase().replace('_', "-");
     // 游戏/平台的语言名写法（Steam 的 schinese、Barotrauma 的 Simplified Chinese 等）。
-    let named = match t.as_str() {
-        "simplified chinese" | "chinese simplified" | "schinese" => Some("zh-Hans"),
-        "traditional chinese" | "chinese traditional" | "tchinese" => Some("zh-Hant"),
+    // 语言名的分隔符不统一：空格、连字符、下划线（已换成连字符）、多空格、
+    // 制表符乃至无分隔连写（ChineseSimplified）都是同一语言名，先把分隔符
+    // 归一成单空格再查表，否则 `simplified_chinese` 会被当成未知标签原样
+    // 保留、与 `zh-Hans` 拆成两个语言对。表覆盖 Steam 全平台语言名全集，
+    // 只收一部分时其余语言名（如 swedish）与代码写法（sv）同样互查不到。
+    let named_key = t
+        .replace('-', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let named = match named_key.as_str() {
+        "simplified chinese" | "chinese simplified" | "schinese" | "simplifiedchinese"
+        | "chinesesimplified" => Some("zh-Hans"),
+        "traditional chinese" | "chinese traditional" | "tchinese" | "traditionalchinese"
+        | "chinesetraditional" => Some("zh-Hant"),
         "english" => Some("en"),
         "japanese" => Some("ja"),
         "koreana" | "korean" => Some("ko"),
         "russian" => Some("ru"),
-        "spanish" | "latam" => Some("es"),
+        "spanish" | "spanish spain" | "latam" | "spanish latin america" => Some("es"),
         "french" => Some("fr"),
         "german" => Some("de"),
-        "brazilian" | "portuguese-brazil" => Some("pt-BR"),
+        "brazilian" | "portuguese brazil" => Some("pt-BR"),
         "portuguese" => Some("pt"),
         "polish" => Some("pl"),
         "turkish" => Some("tr"),
         "italian" => Some("it"),
         "ukrainian" => Some("uk"),
+        "arabic" => Some("ar"),
+        "bulgarian" => Some("bg"),
+        "czech" => Some("cs"),
+        "danish" => Some("da"),
+        "dutch" => Some("nl"),
+        "finnish" => Some("fi"),
+        "greek" => Some("el"),
+        "hungarian" => Some("hu"),
+        "indonesian" => Some("id"),
+        "malay" => Some("ms"),
+        "norwegian" => Some("no"),
+        "romanian" => Some("ro"),
+        "swedish" => Some("sv"),
+        "thai" => Some("th"),
+        "vietnamese" => Some("vi"),
         _ => None,
     };
     if let Some(mapped) = named {
@@ -60,9 +87,11 @@ pub fn canonical(tag: &str) -> String {
                 "pt".to_owned()
             }
         }
-        "en" | "ja" | "ko" | "ru" | "es" | "fr" | "de" | "pl" | "tr" | "it" | "uk" => {
-            primary.to_owned()
-        }
+        // 与语言名表同一集合：这些语言的地区后缀不改变文字系统，
+        // `sv-SE` 与 `swedish`/`sv` 必须是同一个语言对。
+        "en" | "ja" | "ko" | "ru" | "es" | "fr" | "de" | "pl" | "tr" | "it" | "uk" | "ar"
+        | "bg" | "cs" | "da" | "nl" | "fi" | "el" | "hu" | "id" | "ms" | "no" | "ro" | "sv"
+        | "th" | "vi" => primary.to_owned(),
         _ => t,
     }
 }
@@ -114,6 +143,43 @@ mod tests {
         assert_eq!(canonical("pt-BR"), "pt-BR");
         assert_eq!(canonical("zh-AU"), "zh-au");
         assert_eq!(canonical("sr-Latn"), "sr-latn");
-        assert_eq!(canonical("sv-SE"), "sv-se");
+        assert_eq!(canonical("nb-NO"), "nb-no");
+    }
+
+    #[test]
+    fn language_names_ignore_separator_spelling() {
+        // 修复前：语言名只认单空格写法，下划线/连字符/多空格/制表符/
+        // 无分隔连写都被当成未知标签原样保留，与代码写法拆成两个语言对；
+        // Steam 全平台语言名只收了一部分，swedish 与 sv 互查不到，
+        // sv-SE 也因不在剥地区名单里与两者都对不上。
+        for (tag, want) in [
+            ("simplified_chinese", "zh-Hans"),
+            ("simplified-chinese", "zh-Hans"),
+            ("Simplified  Chinese", "zh-Hans"),
+            ("Simplified\tChinese", "zh-Hans"),
+            ("Chinese_Simplified", "zh-Hans"),
+            ("ChineseSimplified", "zh-Hans"),
+            ("traditional_chinese", "zh-Hant"),
+            ("ChineseTraditional", "zh-Hant"),
+            ("Portuguese Brazil", "pt-BR"),
+            ("spanish-latin-america", "es"),
+            ("swedish", "sv"),
+            ("sv-SE", "sv"),
+            ("arabic", "ar"),
+            ("ar-EG", "ar"),
+            ("vietnamese", "vi"),
+            ("vi-VN", "vi"),
+            ("czech", "cs"),
+            ("indonesian", "id"),
+            ("malay", "ms"),
+            ("norwegian", "no"),
+        ] {
+            assert_eq!(canonical(tag), want, "{tag}");
+        }
+        // 健康对照：既有写法不变，未知语言仍不剥子标签。
+        assert_eq!(canonical("Simplified Chinese"), "zh-Hans");
+        assert_eq!(canonical("zh_cn"), "zh-Hans");
+        assert_eq!(canonical("pt-PT"), "pt");
+        assert_eq!(canonical("fil"), "fil");
     }
 }
