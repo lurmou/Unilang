@@ -46,9 +46,33 @@ impl Term {
         if self.case_sensitive {
             self.source.trim().to_owned()
         } else {
-            self.source.trim().to_lowercase()
+            fold_case(self.source.trim())
         }
     }
+}
+
+/// 大小写折叠口径：逐字符 Unicode 小写，另把希腊语词尾 sigma `ς`
+/// 折成 `σ`（Unicode CaseFold 口径）。`str::to_lowercase` 对词尾 `Σ`
+/// 给出 `ς`、对已是小写的 `ς` 保持不变，逐字符折叠则统一成 `σ`，
+/// 这样 `ΟΔΟΣ` / `Οδος` / `οδος` 三种写法互相命中。分层覆盖、精确
+/// 索引、原文命中与译文检查共用这一口径，不能各用一套：此前命中走
+/// Aho-Corasick 的 ASCII 大小写不敏感，非 ASCII 术语（如法语
+/// `Énergie`、俄语 `Энергия`）在异大小写文本里命不中，而精确查找
+/// 却能命中，术语注入与合规检查静默漏报。注意这不是完整 CaseFold：
+/// `ß` 不折成 `ss`，与既有精确索引的小写口径保持一致。
+fn fold_char(c: char) -> std::char::ToLowercase {
+    if c == 'ς' {
+        'σ'.to_lowercase()
+    } else {
+        c.to_lowercase()
+    }
+}
+
+/// 折叠文本逐字符的（折叠起点， 原文起点， 原文终点）偏移表。
+type FoldSpans = Vec<(usize, usize, usize)>;
+
+fn fold_case(s: &str) -> String {
+    s.chars().flat_map(fold_char).collect()
 }
 
 /// 分层覆盖：`layers` 从宽到窄（全局 → 游戏 → mod → 文件），同一原文以更窄的层为准。
@@ -62,8 +86,8 @@ pub fn resolve(layers: &[Vec<Term>]) -> Vec<Term> {
                 // Matcher 对原样大小写文本仍命中宽层术语，窄层覆盖
                 // 只对其他大小写形态生效。反之窄层敏感术语只覆盖
                 // 同一形态，宽层不敏感术语继续管其余形态，两者共存。
-                let lower = t.source.trim().to_lowercase();
-                map.retain(|_, existing| existing.source.trim().to_lowercase() != lower);
+                let lower = fold_case(t.source.trim());
+                map.retain(|_, existing| fold_case(existing.source.trim()) != lower);
             }
             map.insert(t.key(), t.clone());
         }
@@ -189,7 +213,7 @@ impl Matcher {
             let s = t.source.trim();
             exact_map.insert(s.to_owned(), i);
             if !t.case_sensitive {
-                lower_map.insert(s.to_lowercase(), i);
+                lower_map.insert(fold_case(s), i);
             }
             pats.push(s.to_owned());
             owner.push(i);
@@ -205,11 +229,15 @@ impl Matcher {
             }
         }
         let ac = (!pats.is_empty()).then(|| {
+            // 模式先按 fold_case 折叠、find 时文本同样折叠，大小写不敏感
+            // 覆盖非 ASCII 字母；Aho-Corasick 自带的 ascii_case_insensitive
+            // 只认 A-Z，法语/俄语/希腊语术语异大小写会漏命中。大小写敏感
+            // 术语在 find 里按原文逐字复核，不受折叠影响。
             // Standard 语义才能枚举重叠匹配：最长匹配被整词/大小写过滤掉时，
             // 还要能回退到它内部或同起点的较短合法术语（见 find）。
+            let folded: Vec<String> = pats.iter().map(|p| fold_case(p)).collect();
             AhoCorasickBuilder::new()
-                .ascii_case_insensitive(true)
-                .build(&pats)
+                .build(&folded)
                 .expect("术语模式构建失败")
         });
         Matcher {
@@ -232,7 +260,7 @@ impl Matcher {
         if let Some(&idx) = self.exact_map.get(trimmed) {
             return Some(&self.terms[idx]);
         }
-        let lower = trimmed.to_lowercase();
+        let lower = fold_case(trimmed);
         self.lower_map.get(&lower).map(|&idx| &self.terms[idx])
     }
 
@@ -252,9 +280,41 @@ impl Matcher {
         // 若先用 leftmost-longest 取不重叠匹配再过滤，被过滤掉的最长匹配
         // 已经消费了它覆盖的文本，内部/同起点的较短合法术语会被静默吞掉
         // （如大小写敏感的 "Storage Bus" 未命中时，"Bus" 也查不到）。
+        // 文本按 fold_case 折叠后搜索，命中区间再映射回原文偏移。
+        // 折叠可能改变字节长度（`İ` 折成 `i` + 组合点），逐字符记录
+        // （折叠起点， 原文起点， 原文终点）；命中起止必须落在字符
+        // 边界上，落在展开内部的命中（如术语 `i` 命中 `İ` 的前半）
+        // 不是真命中，跳过。纯 ASCII 文本折叠等长，偏移即恒等。
+        let (norm, spans): (String, Option<FoldSpans>) = if text.is_ascii() {
+            (text.to_ascii_lowercase(), None)
+        } else {
+            let mut norm = String::with_capacity(text.len());
+            let mut spans = Vec::new();
+            for (orig_start, c) in text.char_indices() {
+                spans.push((norm.len(), orig_start, orig_start + c.len_utf8()));
+                norm.extend(fold_char(c));
+            }
+            (norm, Some(spans))
+        };
+        let orig_range = |s: usize, e: usize| -> Option<(usize, usize)> {
+            let Some(spans) = &spans else {
+                return Some((s, e));
+            };
+            let si = spans.partition_point(|&(ns, _, _)| ns < s);
+            if spans.get(si).map(|x| x.0) != Some(s) {
+                return None;
+            }
+            let ei = spans.partition_point(|&(ns, _, _)| ns < e);
+            if ei == 0 || spans.get(ei).map_or(norm.len(), |x| x.0) != e {
+                return None;
+            }
+            Some((spans[si].1, spans[ei - 1].2))
+        };
         let mut cand: Vec<(usize, usize, usize, usize)> = Vec::new();
-        for m in ac.find_overlapping_iter(text) {
-            let (s, e) = (m.start(), m.end());
+        for m in ac.find_overlapping_iter(&norm) {
+            let Some((s, e)) = orig_range(m.start(), m.end()) else {
+                continue;
+            };
             let before_ok = text[..s].chars().next_back().is_none_or(|c| !is_word(c));
             let after_ok = text[e..].chars().next().is_none_or(|c| !is_word(c));
             if !before_ok || !after_ok {
@@ -313,7 +373,10 @@ pub enum Violation {
 
 fn contains(hay: &str, needle: &str) -> bool {
     if !needle.is_ascii() {
-        return hay.contains(needle);
+        // 非 ASCII 规定/禁用译法同样大小写不敏感（法语 `Énergie` 在
+        // 译文里写成 `énergie` 是用对了，不是缺失）；子串语义不变，
+        // 汉字译法无大小写、折叠后逐字不变。
+        return fold_case(hay).contains(&fold_case(needle));
     }
     // ASCII 术语按整词判定，不能裸子串：规定译法 "Bus" 不能被 "Business"
     // 冒充，禁用译法 "core" 也不能在 "score" 里误报。相邻的 ASCII 字母数字
@@ -722,5 +785,63 @@ mod tests {
             Term::new("Bus Route", "总线线路"),
         ]);
         assert_eq!(names(&mt, "Storage Bus Route"), vec!["Storage Bus"]);
+    }
+
+    #[test]
+    fn non_ascii_terms_match_across_case() {
+        // 修复前：命中走 Aho-Corasick 的 ASCII 大小写不敏感，法语/俄语/
+        // 希腊语术语只在非 ASCII 字母同大小写时命中；精确查找却走
+        // Unicode 小写能命中，两条路径口径不一致，术语注入与合规
+        // 检查对异大小写文本静默漏报。
+        let mt = m(vec![
+            Term::new("Énergie", "能量"),
+            Term::new("Энергия", "能源"),
+            Term::new("ΟΔΟΣ", "道路"),
+        ]);
+        let text = "l'énergie, ЭНЕРГИЯ, οδος και Οδος";
+        let hits = mt.find(text);
+        let got: Vec<(&str, &str)> = hits
+            .iter()
+            .map(|h| (mt.terms()[h.term].source.as_str(), &text[h.range.clone()]))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("Énergie", "énergie"),
+                ("Энергия", "ЭНЕРГИЯ"),
+                ("ΟΔΟΣ", "οδος"),
+                ("ΟΔΟΣ", "Οδος"),
+            ]
+        );
+        // 健康对照：同大小写、ASCII 异大小写、复数形态不变。
+        let mt = m(vec![Term::new("Énergie", "能量"), Term::new("Bus", "总线")]);
+        assert_eq!(mt.find("Énergie, énergies, BUS").len(), 3);
+        // 大小写敏感的非 ASCII 术语仍只认原样大小写。
+        let mut t = Term::new("Énergie", "能量");
+        t.case_sensitive = true;
+        let mt = m(vec![t]);
+        assert_eq!(mt.find("Énergie 与 énergie").len(), 1);
+        // 折叠展开内部不算命中：术语 `i` 不能命中 `İ` 的前半；
+        // 健康对照：独立的 i 照常命中。
+        let mt = m(vec![Term::new("i", "i")]);
+        assert!(mt.find("İ").is_empty());
+        assert_eq!(mt.find("a i b").len(), 1);
+    }
+
+    #[test]
+    fn check_non_ascii_target_case_insensitive() {
+        // 规定译法是非 ASCII 时异大小写算用对，禁用译法异大小写要报；
+        // 修复前 contains 对非 ASCII 针大小写敏感，前者误报缺失、
+        // 后者漏报禁用。
+        let mut t = Term::new("Energy", "Énergie");
+        t.forbidden = vec!["Électricité".into()];
+        let mt = m(vec![t]);
+        assert!(check(&mt, "Energy", "énergie").is_empty());
+        let v = check(&mt, "Energy", "électricité");
+        assert_eq!(v.len(), 2);
+        assert!(matches!(v[0], Violation::Forbidden { .. }));
+        // 健康对照：汉字规定译法子串语义不变。
+        let mt = m(vec![Term::new("Core", "核心")]);
+        assert!(check(&mt, "Core", "反应堆核心").is_empty());
     }
 }
