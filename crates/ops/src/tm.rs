@@ -82,25 +82,34 @@ pub fn lookup(store: &Store, q: Query<'_>, min_score: u8, limit: usize) -> Resul
     } = q;
     let (sl, tl) = (canonical(source_lang), canonical(target_lang));
     let mut out: Vec<TmMatch> = Vec::new();
-    let mut seen = HashSet::new();
     for hit in store.tm_exact(&norm_hash(source), &sl, &tl, game_id)? {
         let ice = !game_id.is_empty()
             && hit.game_id == game_id
             && key.is_some()
             && hit.key.as_deref() == key;
-        if seen.insert(hit.target.clone()) {
-            out.push(TmMatch {
-                score: if ice { 101 } else { 100 },
-                hit,
-            });
-        }
+        out.push(TmMatch {
+            score: if ice { 101 } else { 100 },
+            hit,
+        });
     }
     for hit in store.tm_recall(&recall_terms(source, 8), &sl, &tl, 100)? {
         let s = score(source, &hit.source);
-        if s >= min_score && seen.insert(hit.target.clone()) {
+        if s >= min_score {
             out.push(TmMatch { score: s, hit });
         }
     }
+    Ok(rank_and_dedup(out, game_id, limit))
+}
+
+/// 按分数 → 同游戏 → 质量 → 更新时间排名，再按译文去重（同一译文只留排名
+/// 最高的一条），最后截断到 `limit`。
+///
+/// 去重必须在排名之后：召回顺序是 BM25 顺序、精确匹配顺序是质量顺序，
+/// 都不是分数顺序。先到先得去重会让同一译文的低分候选（或非上下文匹配的
+/// 100 分）挡住后到的高分候选（或 101 分上下文匹配），分数被低估、排名
+/// 被压低，截断时甚至整条被挤掉。排序是稳定排序，排名完全相同时保留
+/// 先到的一条，与旧行为一致。
+fn rank_and_dedup(mut out: Vec<TmMatch>, game_id: &str, limit: usize) -> Vec<TmMatch> {
     let rank = |q: &str| Quality::parse(q).map_or(0, |q| q as u8);
     out.sort_by(|a, b| {
         b.score
@@ -109,8 +118,10 @@ pub fn lookup(store: &Store, q: Query<'_>, min_score: u8, limit: usize) -> Resul
             .then(rank(&b.hit.quality).cmp(&rank(&a.hit.quality)))
             .then(b.hit.updated_at.cmp(&a.hit.updated_at))
     });
+    let mut seen = HashSet::new();
+    out.retain(|m| seen.insert(m.hit.target.clone()));
     out.truncate(limit);
-    Ok(out)
+    out
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -242,4 +253,109 @@ pub fn export_tmx(store: &Store, source_lang: &str, target_lang: &str) -> Result
         })
         .collect();
     Ok((tmx::write(&sl, &units), units.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn m(score: u8, target: &str, game_id: &str, quality: &str, updated_at: i64) -> TmMatch {
+        TmMatch {
+            score,
+            hit: TmHit {
+                id: updated_at,
+                source: format!("src-{updated_at}"),
+                target: target.to_owned(),
+                game_id: game_id.to_owned(),
+                mod_name: None,
+                key: None,
+                quality: quality.to_owned(),
+                origin: "test".to_owned(),
+                updated_at,
+            },
+        }
+    }
+
+    #[test]
+    fn dedup_keeps_best_ranked_per_target() {
+        // 召回低分先到、高分后到（BM25 顺序不是分数顺序）：保留高分。
+        let out = rank_and_dedup(
+            vec![
+                m(75, "X", "barotrauma", "translated", 1),
+                m(97, "X", "barotrauma", "translated", 2),
+            ],
+            "barotrauma",
+            5,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].score, 97);
+
+        // 高分先到：结果不变（健康对照）。
+        let out = rank_and_dedup(
+            vec![
+                m(97, "X", "barotrauma", "translated", 2),
+                m(75, "X", "barotrauma", "translated", 1),
+            ],
+            "barotrauma",
+            5,
+        );
+        assert_eq!(out[0].score, 97);
+
+        // 精确匹配 100 分先到、上下文匹配 101 分后到：保留 101。
+        let out = rank_and_dedup(
+            vec![
+                m(100, "X", "barotrauma", "final", 9),
+                m(101, "X", "barotrauma", "draft", 1),
+            ],
+            "barotrauma",
+            5,
+        );
+        assert_eq!(out[0].score, 101);
+
+        // 同分时同游戏、高质量优先于先到顺序。
+        let out = rank_and_dedup(
+            vec![
+                m(90, "X", "other", "final", 9),
+                m(90, "X", "barotrauma", "draft", 1),
+            ],
+            "barotrauma",
+            5,
+        );
+        assert_eq!(out[0].hit.game_id, "barotrauma");
+        let out = rank_and_dedup(
+            vec![
+                m(90, "X", "barotrauma", "draft", 9),
+                m(90, "X", "barotrauma", "final", 1),
+            ],
+            "barotrauma",
+            5,
+        );
+        assert_eq!(out[0].hit.quality, "final");
+
+        // 不同译文互不影响，排名与截断照旧（健康对照）。
+        let out = rank_and_dedup(
+            vec![
+                m(100, "A", "barotrauma", "translated", 1),
+                m(90, "B", "barotrauma", "translated", 1),
+                m(80, "C", "other", "final", 9),
+            ],
+            "barotrauma",
+            2,
+        );
+        assert_eq!(
+            out.iter().map(|x| x.hit.target.as_str()).collect::<Vec<_>>(),
+            vec!["A", "B"]
+        );
+
+        // 排名完全相同时保留先到的一条（稳定排序）。
+        let mut second = m(90, "X", "barotrauma", "translated", 5);
+        second.hit.source = "second".to_owned();
+        let out = rank_and_dedup(
+            vec![m(90, "X", "barotrauma", "translated", 5), second],
+            "barotrauma",
+            5,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].hit.source, "src-5");
+    }
 }
