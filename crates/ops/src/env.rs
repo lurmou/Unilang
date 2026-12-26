@@ -164,12 +164,18 @@ pub fn load_engines_or_empty(path: &std::path::Path) -> Result<EnginesConfig> {
     }
 }
 
-/// 先校验再写：写临时文件后改名，写一半不会弄坏原配置。
-pub fn save_engines(path: &std::path::Path, cfg: &EnginesConfig) -> Result<()> {
+/// 序列化并按读取口径校验一遍；校验不过不产生任何副作用。
+fn validated_toml(cfg: &EnginesConfig) -> Result<String> {
     let text = cfg
         .to_toml()
         .map_err(|e| anyhow::anyhow!("生成配置失败：{e}"))?;
     EnginesConfig::from_toml(&text).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(text)
+}
+
+/// 先校验再写：写临时文件后改名，写一半不会弄坏原配置。
+pub fn save_engines(path: &std::path::Path, cfg: &EnginesConfig) -> Result<()> {
+    let text = validated_toml(cfg)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("创建 {}", dir.display()))?;
     }
@@ -272,7 +278,15 @@ pub fn merge_engine(existing: Option<&EngineConfig>, inp: &EngineInput) -> Resul
 
 /// 新增或修改一个引擎，存好密钥后写回配置。返回保存后的配置。
 pub fn upsert_engine(path: &std::path::Path, inp: &EngineInput) -> Result<EngineConfig> {
-    let mut cfg = load_engines_or_empty(path)?;
+    upsert_engine_with(path, inp, unilang_mt::config::store_secret)
+}
+
+fn upsert_engine_with(
+    path: &std::path::Path,
+    inp: &EngineInput,
+    store: impl Fn(&str, &str) -> std::result::Result<(), unilang_mt::EngineError>,
+) -> Result<EngineConfig> {
+    let cfg = load_engines_or_empty(path)?;
     let pos = cfg.engines.iter().position(|e| e.id == inp.id);
     let mut c = merge_engine(pos.map(|i| &cfg.engines[i]), inp)?;
     if c.kind == Kind::Openai
@@ -282,16 +296,20 @@ pub fn upsert_engine(path: &std::path::Path, inp: &EngineInput) -> Result<Engine
     {
         c.key = src.key.clone();
     }
+    // 先组装并校验候选配置，再写钥匙串：校验失败时密钥与原配置都不动，
+    // 不能让一次被拒绝的保存先把旧密钥覆盖掉。
+    let mut candidate = cfg;
+    match pos {
+        Some(i) => candidate.engines[i] = c.clone(),
+        None => candidate.engines.push(c.clone()),
+    }
+    validated_toml(&candidate)?;
     for s in [c.key.as_mut(), c.secret.as_mut()].into_iter().flatten() {
         if let (Some(v), Some(name)) = (s.value.take(), s.keyring.as_ref()) {
-            unilang_mt::config::store_secret(name, &v)?;
+            store(name, &v)?;
         }
     }
-    match pos {
-        Some(i) => cfg.engines[i] = c.clone(),
-        None => cfg.engines.push(c.clone()),
-    }
-    save_engines(path, &cfg)?;
+    save_engines(path, &candidate)?;
     Ok(c)
 }
 
@@ -486,6 +504,50 @@ mod engine_tests {
         assert!(upsert_engine(&p, &bad).is_err(), "大模型缺地址");
         assert!(delete_engine(&p, "ollama").unwrap());
         assert!(!delete_engine(&p, "ollama").unwrap());
+    }
+
+    #[test]
+    fn invalid_upsert_touches_neither_keyring_nor_config() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("engines.toml");
+        let mut o = inp("ollama", Some(Kind::Openai));
+        o.base_url = Some("http://127.0.0.1:11434/v1".into());
+        o.model = Some("qwen2.5:7b".into());
+        upsert_engine(&p, &o).unwrap();
+        let before = std::fs::read_to_string(&p).unwrap();
+
+        let stored = std::cell::RefCell::new(Vec::new());
+        let record = |name: &str, value: &str| {
+            stored.borrow_mut().push((name.to_owned(), value.to_owned()));
+            Ok(())
+        };
+
+        // 新建大模型缺地址、却带了新密钥：保存被拒绝，密钥不得先被覆盖。
+        let mut bad = inp("bad", Some(Kind::Openai));
+        bad.model = Some("m".into());
+        bad.key = Some("new-key".into());
+        assert!(upsert_engine_with(&p, &bad, record).is_err());
+        // 编辑已有引擎时清掉地址、同时换密钥：同样不得先动钥匙串。
+        let mut clear = inp("ollama", None);
+        clear.base_url = Some(String::new());
+        clear.key = Some("new-key".into());
+        assert!(upsert_engine_with(&p, &clear, record).is_err());
+        assert!(stored.borrow().is_empty(), "校验失败时不写钥匙串");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), before, "原配置不变");
+
+        // 健康形态：配置有效时密钥照常存入钥匙串槽，文件里不出现明文。
+        let mut good = inp("good", Some(Kind::Openai));
+        good.base_url = Some("https://example.com/v1".into());
+        good.model = Some("m".into());
+        good.key = Some(" new-key ".into());
+        upsert_engine_with(&p, &good, record).unwrap();
+        assert_eq!(
+            stored.borrow().as_slice(),
+            [("good".to_owned(), "new-key".to_owned())]
+        );
+        let saved = std::fs::read_to_string(&p).unwrap();
+        assert!(!saved.contains("new-key"), "密钥不进文件");
+        assert!(load_engines(&p).unwrap().get("good").is_some());
     }
 
     #[test]
