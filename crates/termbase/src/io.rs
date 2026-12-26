@@ -323,6 +323,10 @@ pub fn read_tbx(
                 _ => {}
             },
             Event::Text(t) if in_term => buf.push_str(&t.xml10_content()),
+            // CDATA 是字符数据的另一种写法（XML 1.0 §2.7），与普通文本等价：
+            // 不收会让纯 CDATA 的原文整条丢弃、译文变空、混合形态被截断。
+            // 与 TMX 读取（crates/tm/src/tmx.rs）同口径，原样保留不做实体解码。
+            Event::CData(c) if in_term => buf.push_str(&c.into_inner()),
             Event::GeneralRef(g) if in_term => {
                 if let Ok(Some(c)) = g.resolve_char_ref() {
                     buf.push(c);
@@ -449,6 +453,43 @@ mod tests {
         assert_eq!(
             read_tbx(de, "de", "zh-Hans").unwrap(),
             vec![Term::new("Reaktor", "反应堆")]
+        );
+    }
+
+    #[test]
+    fn tbx_reads_cdata_terms() {
+        // CDATA 与普通文本/实体写法等价：纯 CDATA 原文此前整条丢弃、
+        // 纯 CDATA 译文变空、文本+CDATA+实体混合形态被截断。
+        let tbx = r#"<martif><text><body>
+<termEntry id="1">
+  <langSet xml:lang="en"><tig><term><![CDATA[Reactor & Core]]></term></tig></langSet>
+  <langSet xml:lang="zh-CN"><tig><term><![CDATA[反应堆]]></term></tig></langSet>
+</termEntry>
+<termEntry id="2">
+  <langSet xml:lang="en"><tig><term>A <![CDATA[< B]]> &amp; C</term></tig></langSet>
+  <langSet xml:lang="zh-CN"><tig><term>甲<![CDATA[乙]]>丙</term></tig></langSet>
+</termEntry>
+<termEntry id="3">
+  <langSet xml:lang="en"><tig><term><![CDATA[  Coilgun  ]]></term></tig></langSet>
+  <langSet xml:lang="zh-CN"><tig><term>电磁枪</term></tig></langSet>
+</termEntry>
+</body></text></martif>"#;
+        assert_eq!(
+            read_tbx(tbx, "en", "zh-Hans").unwrap(),
+            vec![
+                Term::new("Reactor & Core", "反应堆"),
+                Term::new("A < B & C", "甲乙丙"),
+                Term::new("Coilgun", "电磁枪"),
+            ]
+        );
+        // 健康对照：普通文本与实体写法不变（tbx_basic 已覆盖，此处同文件混排）。
+        let plain = r#"<martif><text><body><termEntry>
+  <langSet xml:lang="en"><tig><term>Storage Bus</term></tig></langSet>
+  <langSet xml:lang="zh-CN"><tig><term>存储总线</term></tig></langSet>
+</termEntry></body></text></martif>"#;
+        assert_eq!(
+            read_tbx(plain, "en", "zh-Hans").unwrap(),
+            vec![Term::new("Storage Bus", "存储总线")]
         );
     }
 
