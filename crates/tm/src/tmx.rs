@@ -4,7 +4,6 @@
 //! 它们携带的是原格式代码，不属于译文。
 
 use quick_xml::Reader;
-use quick_xml::escape::partial_escape;
 use quick_xml::events::{BytesStart, Event};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,8 +221,32 @@ pub fn read(text: &str) -> Result<Vec<TmxUnit>, TmxError> {
     Ok(out)
 }
 
+/// TMX 是 XML 1.0 文档，转义须覆盖全部字符形态，不只是 `&<>"`：
+/// - tab/LF/CR 写成字符引用：字面 CR（及 CRLF）会被行尾规范化成 LF，
+///   属性值里的字面 tab/LF/CR 会被属性规范化成空格，往返都丢原字符；
+///   字符引用不受这两种规范化影响。
+/// - XML 1.0 的 Char 产生式不含多数 C0 控制字符与 U+FFFE/U+FFFF，
+///   它们连字符引用都不能表示（Legal Character 约束），原样写出会让
+///   整个导出文件不是良构 XML、其他工具打不开；只能替换为 U+FFFD。
+/// - 其余字符（含 DEL/C1，XML 1.0 合法）原样保留。
 fn esc(s: &str) -> String {
-    partial_escape(s).replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            c if (c as u32) < 0x20 || matches!(c, '\u{fffe}' | '\u{ffff}') => {
+                out.push('\u{fffd}')
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// 写 TMX 1.4b。所有条目共用一个源语言。
@@ -379,5 +402,47 @@ mod tests {
         // 源 seg 为空不生成条目（与空译文对称）。
         let u = read(&tmx(Some("en"), "", &[("en", ""), ("zh", "你好")])).unwrap();
         assert!(u.is_empty());
+    }
+
+    #[test]
+    fn write_escapes_all_xml_char_forms() {
+        // 逐形态：标记字符、tab/LF/CR（含 CRLF）必须往返为原字符，
+        // 不能被行尾/属性规范化吞掉；健康形态（普通文本、DEL/C1）原样。
+        assert_eq!(esc("a&<>\"b"), "a&amp;&lt;&gt;&quot;b");
+        assert_eq!(esc("a\tb\nc\rd\r\ne"), "a&#9;b&#10;c&#13;d&#13;&#10;e");
+        assert_eq!(esc("普通 text \u{7f}\u{85}"), "普通 text \u{7f}\u{85}");
+
+        let units = vec![TmxUnit {
+            source_lang: "en".into(),
+            target_lang: "zh-Hans".into(),
+            source: "line1\r\nline2\rline3\t<tag>".into(),
+            target: "第一行\n第二行".into(),
+            props: vec![("x-key".into(), "k\t1".into())],
+        }];
+        let text = write("en", &units);
+        assert!(!text.contains('\r'), "字面 CR 会被规范化：{text:?}");
+        assert_eq!(read(&text).unwrap(), units);
+    }
+
+    #[test]
+    fn write_replaces_chars_xml10_cannot_represent() {
+        // C0 控制字符（tab/LF/CR 除外）与 U+FFFE/U+FFFF 在 XML 1.0 里
+        // 连字符引用都不能表示：原样写出整个文件不是良构 XML。
+        // 导出时替换为 U+FFFD，文件可被其他工具打开，重读得到替换后文本。
+        for bad in ['\u{0}', '\u{7}', '\u{b}', '\u{c}', '\u{1b}', '\u{fffe}', '\u{ffff}'] {
+            assert_eq!(esc(&format!("a{bad}b")), "a\u{fffd}b", "U+{:04X}", bad as u32);
+        }
+        let units = vec![TmxUnit {
+            source_lang: "en".into(),
+            target_lang: "zh-Hans".into(),
+            source: "a\u{1}b".into(),
+            target: "译\u{fffe}文".into(),
+            props: vec![],
+        }];
+        let text = write("en", &units);
+        assert!(!text.contains('\u{1}') && !text.contains('\u{fffe}'));
+        let back = read(&text).unwrap();
+        assert_eq!(back[0].source, "a\u{fffd}b");
+        assert_eq!(back[0].target, "译\u{fffd}文");
     }
 }
