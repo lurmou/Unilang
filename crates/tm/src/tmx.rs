@@ -420,25 +420,28 @@ mod tests {
         .unwrap();
         assert_eq!(u.len(), 1);
         assert_eq!(u[0].source, "Reactor");
-        // 空的精确源在前、只有地区变体有内容：退到前缀候选
-        // （de-AT 归一后仍是 de-AT，不与 de 精确相等）。
+        // 空的精确源在前、只有地区变体有内容：退到前缀候选。
+        // 用 pt/pt-BR 测这一档：canonical 保留两者的区分（en-GB、
+        // de-AT 会被归一成 en、de，走的是精确档而非前缀档）。
         let u = read(&tmx(
-            Some("de"),
+            Some("pt"),
             "",
-            &[("de", ""), ("de-AT", "Reaktor"), ("zh", "反应堆")],
+            &[("pt", ""), ("pt-BR", "Reator"), ("zh", "反应堆")],
         ))
         .unwrap();
         assert_eq!(u.len(), 1);
-        assert_eq!(u[0].source_lang, "de-AT");
+        assert_eq!(u[0].source_lang, "pt-BR");
+        assert_eq!(u[0].source, "Reator");
         // 健康对照：有效精确源仍优先于排在前面的地区变体；
         // 源候选全部为空仍整条跳过。
         let u = read(&tmx(
-            Some("en"),
+            Some("pt"),
             "",
-            &[("en-GB", "Reactor GB"), ("en", "Reactor"), ("zh", "反应堆")],
+            &[("pt-BR", "Reator BR"), ("pt", "Reator"), ("zh", "反应堆")],
         ))
         .unwrap();
-        assert_eq!(u[0].source, "Reactor");
+        assert_eq!(u[0].source_lang, "pt");
+        assert_eq!(u[0].source, "Reator");
         let u = read(&tmx(
             Some("en"),
             "",
