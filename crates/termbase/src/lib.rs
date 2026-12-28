@@ -219,7 +219,7 @@ impl Matcher {
             // 原样大小写必须命中敏感条目，不能被后插入的不敏感条目
             // 覆盖——exact 与 find/relevant 对同一文本须给出同一术语。
             // 同敏感度的重复条目仍后者胜（与此前一致）。
-            let prev = exact_map.get(s).copied();
+            let prev: Option<usize> = exact_map.get(s).copied();
             if !(prev.is_some_and(|p| terms[p].case_sensitive) && !t.case_sensitive) {
                 exact_map.insert(s.to_owned(), i);
             }
