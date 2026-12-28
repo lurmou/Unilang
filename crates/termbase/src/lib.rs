@@ -664,7 +664,7 @@ mod tests {
         let mt = m(r);
         assert_eq!(mt.exact("Core").map(|t| t.target.as_str()), Some("窄层敏感"));
         assert_eq!(mt.exact("core").map(|t| t.target.as_str()), Some("全局"));
-        assert_eq!(mt.exact("CORE").map(|t| t.target.as_str()), Some("全局"));
+        assert_eq!(mt.exact("cOre").map(|t| t.target.as_str()), Some("全局"));
         assert_eq!(mt.relevant("Core")[0].target, "窄层敏感");
         assert_eq!(mt.relevant("Cores")[0].target, "窄层敏感");
         assert_eq!(mt.relevant("cores")[0].target, "全局");
@@ -677,7 +677,7 @@ mod tests {
             let mt = m(r);
             assert_eq!(mt.exact("core").map(|t| t.target.as_str()), Some("窄层敏感"));
             assert_eq!(mt.exact("Core").map(|t| t.target.as_str()), Some("全局"));
-            assert_eq!(mt.exact("CORE").map(|t| t.target.as_str()), Some("全局"));
+            assert_eq!(mt.exact("cOre").map(|t| t.target.as_str()), Some("全局"));
             assert_eq!(mt.relevant("core")[0].target, "窄层敏感");
             assert_eq!(mt.relevant("Core")[0].target, "全局");
         }
@@ -686,7 +686,7 @@ mod tests {
         assert_eq!(r.len(), 1);
         let mt = m(r);
         assert_eq!(mt.exact("core").map(|t| t.target.as_str()), Some("窄层"));
-        assert_eq!(mt.exact("CORE").map(|t| t.target.as_str()), Some("窄层"));
+        assert_eq!(mt.exact("cOre").map(|t| t.target.as_str()), Some("窄层"));
         // Matcher 直接传入且顺序相反时同样敏感优先（不靠传入顺序）。
         let mt = m(vec![Term::new("Core", "全局"), cs("Core", "窄层敏感")]);
         assert_eq!(mt.exact("Core").map(|t| t.target.as_str()), Some("窄层敏感"));
