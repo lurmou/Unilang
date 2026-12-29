@@ -86,15 +86,33 @@ fn save_config(data_dir: &Path, cfg: &SyncConfig) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// 服务端基地址规范化：走 URL 解析而不是字符串前缀判断。
+///
+/// scheme 与 host 大小写不敏感、默认端口与 IDN 都有规范形（WHATWG URL），
+/// 只认小写前缀会把 `HTTPS://…` 误拒，异写法的同一台服务端还会让
+/// `url_changed` 误判、把同步水位线清零全量重推。反过来，带 query /
+/// fragment 的地址拼上 `/api/…` 会落到错误端点，带 userinfo 的地址会把
+/// 明文口令存进同步配置并在界面上显示——这两类必须在保存前拒绝，
+/// 不能等请求失败时给一个看不懂的网关错误。
 fn normalize_url(raw: &str) -> Result<String, ApiError> {
-    let s = raw.trim().trim_end_matches('/');
-    if !(s.starts_with("http://") || s.starts_with("https://")) {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "服务端地址必须以 http:// 或 https:// 开头".into(),
-        ));
+    let bad = |msg: &str| ApiError(StatusCode::BAD_REQUEST, msg.to_owned());
+    let url = reqwest::Url::parse(raw.trim())
+        .map_err(|_| bad("服务端地址不是有效的 URL，请填如 https://example.com 的完整地址"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(bad("服务端地址必须以 http:// 或 https:// 开头"));
     }
-    Ok(s.to_owned())
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(bad("服务端地址缺少主机名"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(bad("服务端地址不能带用户名或口令，口令请填在下面的口令框"));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(bad("服务端地址不能带 ? 查询或 # 片段，只填服务端基地址"));
+    }
+    // 规范形带尾随 `/`（子路径部署时保留路径）；调用方拼 `/api/…`，
+    // 统一剥掉尾随斜杠保持既有拼接口径。
+    Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
 fn http_client() -> Result<reqwest::Client, ApiError> {
@@ -359,6 +377,49 @@ mod tests {
         };
         assert!(save_config(dir.path(), &newer).is_err());
         assert_eq!(load_config(dir.path()).last_sync_at, 42);
+    }
+
+    #[test]
+    fn normalize_url_canonicalizes_and_rejects_non_base_forms() {
+        let ok = |raw: &str| normalize_url(raw).ok();
+        // 健康形态：原样保留（尾随斜杠剥掉，子路径部署保留路径）。
+        assert_eq!(ok("https://example.com").as_deref(), Some("https://example.com"));
+        assert_eq!(ok("https://example.com/").as_deref(), Some("https://example.com"));
+        assert_eq!(
+            ok(" https://example.com/sub/ ").as_deref(),
+            Some("https://example.com/sub")
+        );
+        assert_eq!(
+            ok("http://[::1]:8080/").as_deref(),
+            Some("http://[::1]:8080")
+        );
+        assert_eq!(
+            ok("https://example.com:8443").as_deref(),
+            Some("https://example.com:8443")
+        );
+        // 异写法同一台服务端必须落到同一规范形，否则 url_changed 误判清零水位线。
+        assert_eq!(ok("HTTPS://EXAMPLE.COM/").as_deref(), Some("https://example.com"));
+        assert_eq!(ok("https://example.com:443/").as_deref(), Some("https://example.com"));
+        assert_eq!(ok("http://example.com:80").as_deref(), Some("http://example.com"));
+        assert_eq!(
+            ok("https://bücher.example/").as_deref(),
+            Some("https://xn--bcher-kva.example")
+        );
+        // 不是基地址的形态在保存前拒绝，而不是拼出错误端点或把口令落盘。
+        for bad in [
+            "example.com",
+            "ftp://example.com",
+            "http://",
+            "http://host:99999",
+            "http://ho st",
+            "https://example.com/path?x=1",
+            "https://example.com/path#frag",
+            "https://user:pass@example.com",
+            "https://user@example.com",
+            "https://:pass@example.com",
+        ] {
+            assert!(normalize_url(bad).is_err(), "{bad} 应被拒绝");
+        }
     }
 
     #[test]
