@@ -180,10 +180,29 @@ fn excess_invisible(source: &str, target: &str) -> Vec<(char, usize)> {
 ///
 /// 有实际改动且修整后非空时返回 `Some(fixed)`。
 pub fn autofix(source: &str, target: &str) -> Option<String> {
-    let mut s = target.to_owned();
-    if !source.chars().any(is_invisible_or_ctrl) && s.chars().any(is_invisible_or_ctrl) {
-        s.retain(|c| !is_invisible_or_ctrl(c));
+    // 与 excess_invisible 同一多重集口径：原文自带的不可见字符按原文
+    // 数量保留（ZWJ 拼 emoji、ZWSP 断行），只剔除超出原文数量的部分。
+    // 此前原文只要含任一不可见字符就整条不清理，check 报出的新增
+    // BEL/NUL/多余 ZWSP 用 autofix 修不掉。
+    let mut allowance: BTreeMap<char, usize> = BTreeMap::new();
+    for c in source.chars().filter(|&c| is_invisible_or_ctrl(c)) {
+        *allowance.entry(c).or_insert(0) += 1;
     }
+    let mut s: String = target
+        .chars()
+        .filter(|&c| {
+            if !is_invisible_or_ctrl(c) {
+                return true;
+            }
+            match allowance.get_mut(&c) {
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    true
+                }
+                _ => false,
+            }
+        })
+        .collect();
     if !source.contains('\n') && s.contains('\n') {
         s = s.replace("\r\n", "\\n").replace('\n', "\\n");
     }
@@ -842,6 +861,28 @@ mod tests {
             Some("伤害：\\n下一行 ")
         );
         assert_eq!(autofix("Hello", "你好"), None);
+    }
+
+    #[test]
+    fn autofix_removes_only_excess_invisible() {
+        // 原文含不可见字符时只剔除超出部分，与 check 的多重集口径一致：
+        // 新增的其他字符、同字符超量都要修掉，原文数量内的原样保留。
+        for (src, tgt, want) in [
+            ("a\u{200B}b", "甲\u{200B}乙\u{0007}", "甲\u{200B}乙"),
+            (
+                "crew \u{1F468}\u{200D}\u{1F469}",
+                "船员 \u{1F468}\u{200D}\u{1F469}\u{0007}",
+                "船员 \u{1F468}\u{200D}\u{1F469}",
+            ),
+            ("a\u{200B}b", "甲\u{200B}乙\u{200B}丙\u{200B}", "甲\u{200B}乙丙"),
+            ("hy\u{00AD}phen", "连\u{0000}字", "连字"),
+            ("Oxygen", "氧\u{200B}气", "氧气"),
+        ] {
+            assert_eq!(autofix(src, tgt).as_deref(), Some(want), "{src:?} / {tgt:?}");
+        }
+        // 健康对照：同字符同数量、译文更少都不动。
+        assert_eq!(autofix("a\u{200B}b", "甲\u{200B}乙"), None);
+        assert_eq!(autofix("a\u{200B}\u{200B}b", "甲\u{200B}乙"), None);
     }
 
     #[test]

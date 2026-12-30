@@ -30,6 +30,33 @@ pub struct MirrorOptions {
     pub note: Option<String>,
 }
 
+/// 默认导出目录名：清洗后的 mod 名 + `-{mod_id}`（server 与 CLI 共用同一口径）。
+///
+/// 只用清洗后的名字会撞车：mod 表的唯一键是 `(game_id, root)`，同名 mod
+/// （不同游戏、不同目录）完全合法；仅标点/空格不同的名字（`Mod A` 与
+/// `Mod_A`、`Mod/A` 与 `Mod:A`）清洗后也同名，仅大小写不同的名字在
+/// Windows/macOS 默认文件系统上是同一个目录——后导出的会覆盖先导出的
+/// 同相对路径文件。空名清洗后是空串，`join("")` 会把文件直接写进
+/// exports 根目录。带上 mod_id 后每个 mod 一个目录；后缀同时让
+/// `CON`/`NUL` 之类 Windows 保留名不再是保留名。名字部分截到
+/// 80 个字符，避免超长 mod 名超过单段路径长度上限（常见 255 字符，
+/// CJK 每字 3 字节时 80 字仍在限内）。
+pub fn export_dir_name(name: &str, mod_id: i64) -> String {
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    let safe: &str = if safe.is_empty() { "mod" } else { &safe };
+    format!("{safe}-{mod_id}")
+}
+
 fn backup(file: &Path, dir: &Path) -> Result<PathBuf> {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -456,6 +483,34 @@ mod tests {
         assert!(md.contains("| `b` | Bed | 床 | 睡床 第二行 |"), "{md}");
         let (_, st2) = changelog(&s, id, Against::LastDelivery, true).unwrap();
         assert_eq!((st2.added, st2.modified), (0, 0), "刚交过稿：没有新改动");
+    }
+
+    #[test]
+    fn export_dir_name_never_collides_between_mods() {
+        // 同名 mod（不同游戏/目录）与仅标点、空格、大小写不同的名字，
+        // 清洗后原本同名、后导出覆盖先导出；带 mod_id 后各占一个目录。
+        assert_ne!(export_dir_name("Mod A", 1), export_dir_name("Mod A", 2));
+        assert_ne!(export_dir_name("Mod A", 1), export_dir_name("Mod_A", 2));
+        assert_ne!(export_dir_name("Mod/A", 1), export_dir_name("Mod:A", 2));
+        assert_ne!(export_dir_name("!!!", 1), export_dir_name("???", 2));
+        assert_ne!(
+            export_dir_name("Mod", 1).to_lowercase(),
+            export_dir_name("mod", 2).to_lowercase()
+        );
+        // 空名不再写进 exports 根目录；Windows 保留名带后缀后不再保留。
+        assert_eq!(export_dir_name("", 7), "mod-7");
+        assert_eq!(export_dir_name("CON", 7), "CON-7");
+        assert_eq!(export_dir_name("nul", 7), "nul-7");
+        // 超长名字截断，单段长度有界（含后缀）。
+        let long = export_dir_name(&"x".repeat(300), 7);
+        assert_eq!(long.chars().count(), 82, "{long}");
+        let long_cjk = export_dir_name(&"汉".repeat(300), 7);
+        assert!(long_cjk.len() <= 255, "{}", long_cjk.len());
+        // 健康对照：普通名字清洗口径不变，只多 `-{id}` 后缀；
+        // 同一 mod 重复导出仍是同一目录（覆盖自己的旧导出是预期行为）。
+        assert_eq!(export_dir_name("My Mod", 3), "My_Mod-3");
+        assert_eq!(export_dir_name("潜水服", 3), "潜水服-3");
+        assert_eq!(export_dir_name("My Mod", 3), export_dir_name("My Mod", 3));
     }
 
     #[test]
