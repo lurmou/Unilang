@@ -3479,6 +3479,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5444,7 +5453,7 @@ dependencies = [
 name = "unilang-formats"
 version = "0.2.3"
 dependencies = [
- "quick-xml 0.42.0",
+ "quick-xml 0.43.0",
  "serde_json",
  "thiserror 2.0.21",
 ]
@@ -5453,7 +5462,7 @@ dependencies = [
 name = "unilang-games"
 version = "0.2.3"
 dependencies = [
- "quick-xml 0.42.0",
+ "quick-xml 0.43.0",
  "serde",
  "serde_json",
  "sysinfo",
@@ -5596,7 +5605,7 @@ version = "0.2.3"
 dependencies = [
  "aho-corasick",
  "csv",
- "quick-xml 0.42.0",
+ "quick-xml 0.43.0",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5607,7 +5616,7 @@ dependencies = [
 name = "unilang-tm"
 version = "0.2.3"
 dependencies = [
- "quick-xml 0.42.0",
+ "quick-xml 0.43.0",
  "strsim",
  "thiserror 2.0.21",
  "unilang-core",
