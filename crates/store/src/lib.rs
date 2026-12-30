@@ -25,6 +25,38 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+/// 搜索用大小写折叠：逐字符 Unicode 小写 + 词尾 `ς` 折成 `σ`，
+/// 与 termbase 的 `fold_case` 同一口径（`ß` 不折成 `ss`）。
+///
+/// SQLite 内置 `lower()` 与 `LIKE` 只折 ASCII 字母：`lower('Énergie')`
+/// 的 `É` 原样保留。browse 的 ≥3 字符查询走 FTS5 trigram（默认大小写
+/// 不敏感、折非 ASCII），<3 字符回退 `instr(lower(...))` 与 concordance
+/// 的 `LIKE` 却只认 ASCII——同一搜索框输入 `éne` 能查到 `Énergie`、
+/// 输入 `én` 查不到，划词反查 `énergie` 也查不到。把本函数注册成 SQL
+/// 标量函数 `unilang_fold` 后，三条路径共用同一折叠口径。
+pub(crate) fn fold_case(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| if c == 'ς' { 'σ'.to_lowercase() } else { c.to_lowercase() })
+        .collect()
+}
+
+/// 在连接上注册 `unilang_fold`（见 [`fold_case`]）。每个连接都要注册：
+/// 读写连接走 `init`，只读连接池走 `open_readonly`，漏一个那条连接上
+/// 的搜索就会报 no such function。NULL 进 NULL 出，保持原有语义。
+fn register_fold(conn: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    conn.create_scalar_function(
+        "unilang_fold",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let v: Option<String> = ctx.get(0)?;
+            Ok(v.map(|s| fold_case(&s)))
+        },
+    )?;
+    Ok(())
+}
+
 const MIGRATIONS: &[&str] = &[
     r#"
 CREATE TABLE game (
@@ -489,6 +521,7 @@ impl Store {
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.pragma_update(None, "cache_size", -16000)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        register_fold(&conn)?;
         Ok(Store { conn, cache_id: id })
     }
 
@@ -566,6 +599,7 @@ impl Store {
         conn.pragma_update(None, "cache_size", -16000)?;
         // 后台服务与 CLI 可能同时写库：等锁最多 5 秒，而不是立刻报 SQLITE_BUSY。
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        register_fold(&conn)?;
         let mut s = Store { conn, cache_id };
         s.migrate(db_path)?;
         Ok(s)
