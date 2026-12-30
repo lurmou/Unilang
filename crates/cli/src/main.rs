@@ -90,7 +90,7 @@ enum Cmd {
     /// 交给原作者：按英文文件的结构导出译文，并记一次交稿
     Deliver {
         mod_id: i64,
-        /// 输出目录（默认：数据目录/exports/<mod 名>）
+        /// 输出目录（默认：数据目录/exports/<mod 名>-<id>）
         #[arg(long)]
         out: Option<PathBuf>,
         /// 直接覆盖工作副本（先备份）
@@ -569,20 +569,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     backup_dir: backup_dir()?.join("working"),
                 }
             } else {
-                let safe: String = m
-                    .name
-                    .chars()
-                    .map(|c| {
-                        if c.is_alphanumeric() || c == '-' || c == '_' {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
-                ops::deliver::MirrorOut::Dir(
-                    out.unwrap_or(ops::env::data_dir()?.join("exports").join(safe)),
-                )
+                ops::deliver::MirrorOut::Dir(out.unwrap_or(
+                    ops::env::data_dir()?
+                        .join("exports")
+                        .join(ops::deliver::export_dir_name(&m.name, mod_id)),
+                ))
             };
             let opts = ops::deliver::MirrorOptions {
                 out: dest,
