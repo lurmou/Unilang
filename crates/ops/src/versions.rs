@@ -172,6 +172,20 @@ fn norm_lang(s: &str) -> String {
         .collect()
 }
 
+/// 声明语言与目标语言是否同一语言：先按字面归一比（`simp_chinese`
+/// 这类游戏专名 canonical 不认识，只能靠字面），再按 canonical 比——
+/// 同一语言的异写法（`Chinese Simplified`/`schinese`/`zh-CN` 对
+/// `Simplified Chinese`，`zh_hans`/`zh` 对 `zh_cn`）字面归一后仍不相等，
+/// 只比字面会把目标语言文件当外语跳过。canonical 保留简繁与 pt-BR
+/// 区分，`zh_hant` 不会误认成简体。
+fn lang_matches(declared: &str, wants: &[String]) -> bool {
+    let d_norm = norm_lang(declared);
+    let d_canon = unilang_core::lang::canonical(declared);
+    wants
+        .iter()
+        .any(|w| norm_lang(w) == d_norm || unilang_core::lang::canonical(w) == d_canon)
+}
+
 /// 文件自己声明的语言（只看文件开头）：XML 根元素的 `language` 属性，
 /// 或 Paradox YAML 的 `l_<语言>:` 头行。
 fn declared_lang(path: &Path) -> Option<String> {
@@ -209,6 +223,17 @@ fn is_locale_stem(stem: &str) -> bool {
             alpha(lang, 2, 3)
                 && (2..=4).contains(&rest.len())
                 && rest.chars().all(|c| c.is_ascii_alphanumeric())
+        }
+        // BCP 47 三段式 lang-script-region（zh_hans_cn / zh_hant_tw /
+        // sr_latn_rs）：不认的话外语文件会被当普通文件读进来，且
+        // or_insert 先到先得，排在前面的外语条目会顶掉中文。
+        // script 段须为 4 字母，避免 my_mod_file 这类普通文件名误判。
+        [lang, script, region] => {
+            alpha(lang, 2, 3)
+                && alpha(script, 4, 4)
+                && (alpha(region, 2, 2)
+                    || (region.len() == 3
+                        && region.chars().all(|c| c.is_ascii_digit())))
         }
         _ => false,
     }
@@ -257,20 +282,20 @@ pub fn read_source(store: &Store, reg: &Registry, mod_id: i64, path: &Path) -> R
             continue;
         };
         if let Some(w) = &rule.target_lang_attr {
-            wants.push(norm_lang(w));
+            wants.push(w.clone());
         }
         if rule.format == FormatKind::ParadoxYaml
             && let Some(w) = rule.template().and_then(paradox_lang)
         {
-            wants.push(norm_lang(&w));
+            wants.push(w);
         }
         if rule.format == FormatKind::Json {
-            locale_wants.push(norm_lang(&r.target_lang));
+            locale_wants.push(r.target_lang.clone());
             if let Some(stem) = Path::new(&rule.rename_to)
                 .file_stem()
                 .and_then(|x| x.to_str())
             {
-                locale_wants.push(norm_lang(stem));
+                locale_wants.push(stem.to_owned());
             }
         }
     }
@@ -280,7 +305,7 @@ pub fn read_source(store: &Store, reg: &Registry, mod_id: i64, path: &Path) -> R
         if dir_mode
             && !wants.is_empty()
             && let Some(lang) = declared_lang(f)
-            && !wants.contains(&norm_lang(&lang))
+            && !lang_matches(&lang, &wants)
         {
             continue;
         }
@@ -290,7 +315,7 @@ pub fn read_source(store: &Store, reg: &Registry, mod_id: i64, path: &Path) -> R
                 .is_some_and(|x| x.eq_ignore_ascii_case("json"))
             && let Some(stem) = f.file_stem().and_then(|x| x.to_str())
             && is_locale_stem(stem)
-            && !locale_wants.contains(&norm_lang(stem))
+            && !lang_matches(stem, &locale_wants)
         {
             continue;
         }
@@ -776,6 +801,90 @@ mod tests {
         let one = d.path().join("cn.json");
         std::fs::write(&one, "{\n // 注释\n \"a\": \"潜水衣2\", \"c\": \"床2\",\n}").unwrap();
         assert_eq!(preview(&s, &reg, m, &one).unwrap().matched, 2);
+    }
+
+
+    #[test]
+    fn lang_matches_same_language_other_spellings() {
+        // 同一语言异写法：字面归一不相等，须靠 canonical 认出。
+        let baro = vec!["Simplified Chinese".to_owned()];
+        for d in [
+            "Simplified Chinese",
+            "Chinese Simplified",
+            "schinese",
+            "zh-CN",
+            "zh_hans",
+        ] {
+            assert!(lang_matches(d, &baro), "{d}");
+        }
+        for d in ["Traditional Chinese", "zh-TW", "French", "English"] {
+            assert!(!lang_matches(d, &baro), "{d}");
+        }
+        // Minecraft 目标 zh_cn：zh / zh_hans / zh_hans_cn 都是简体。
+        let mc = vec!["zh_cn".to_owned()];
+        for d in ["zh_cn", "zh-cn", "zh", "zh_hans", "zh_hans_cn"] {
+            assert!(lang_matches(d, &mc), "{d}");
+        }
+        for d in ["zh_tw", "zh_hant", "zh_hant_tw", "fr_fr", "en_us"] {
+            assert!(!lang_matches(d, &mc), "{d}");
+        }
+        // 游戏专名字面口径保留：simp_chinese canonical 不认识，靠 norm。
+        assert!(lang_matches("simp_chinese", &["simp_chinese".to_owned()]));
+        assert!(!lang_matches("french", &["simp_chinese".to_owned()]));
+        // 三段式 locale 文件名认得出，普通文件名不误判。
+        for stem in ["zh_hans_cn", "zh_hant_tw", "sr_latn_rs", "zh_cn", "fr"] {
+            assert!(is_locale_stem(stem), "{stem}");
+        }
+        for stem in ["my_mod_file", "gui", "items", "zh_hans_cn_extra"] {
+            assert!(!is_locale_stem(stem), "{stem}");
+        }
+    }
+
+    #[test]
+    fn folder_import_reads_other_spelling_and_skips_traditional() {
+        // Barotrauma：声明写成 Chinese Simplified 的中文文件此前被当外语跳过。
+        let (d, s, reg, m) = setup();
+        let other = d.path().join("Other2");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("a.xml"),
+            "<infotexts language=\"Chinese Simplified\"><a>潜水衣</a></infotexts>",
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("b.xml"),
+            "<infotexts language=\"Traditional Chinese\"><a>潛水衣</a></infotexts>",
+        )
+        .unwrap();
+        let p = preview(&s, &reg, m, &other).unwrap();
+        assert_eq!((p.recognized, p.matched, p.files.len()), (1, 1, 1), "{p:?}");
+
+        // Minecraft：只有 zh_hans.json 的汉化此前整夹被跳过；
+        // zh_hant_tw.json 此前不算 locale 被读进来顶掉条目。
+        let d2 = tempfile::tempdir().unwrap();
+        let lang = d2.path().join("M/assets/m/lang");
+        std::fs::create_dir_all(&lang).unwrap();
+        std::fs::write(lang.join("en_us.json"), r#"{"a":"Suit","c":"Bed"}"#).unwrap();
+        std::fs::write(lang.join("zh_cn.json"), r#"{"a":"潜水服"}"#).unwrap();
+        let mut s2 = Store::open_in_memory().unwrap();
+        let m2 = crate::import(
+            &mut s2,
+            reg.get("minecraft").unwrap(),
+            &d2.path().join("M"),
+            None,
+        )
+        .unwrap()
+        .mod_id;
+        let other2 = d2.path().join("Other/lang");
+        std::fs::create_dir_all(&other2).unwrap();
+        std::fs::write(other2.join("zh_hans.json"), r#"{"a":"潜水衣","c":"床"}"#).unwrap();
+        std::fs::write(other2.join("zh_hant_tw.json"), r#"{"a":"潛水衣","c":"牀"}"#).unwrap();
+        std::fs::write(other2.join("sr_latn_rs.json"), r#"{"a":"Odelo","c":"Krevet"}"#).unwrap();
+        let p2 = preview(&s2, &reg, m2, &d2.path().join("Other")).unwrap();
+        assert_eq!((p2.recognized, p2.matched, p2.files.len()), (2, 2, 1), "{p2:?}");
+        let v = import(&mut s2, &reg, m2, &d2.path().join("Other"), "小王版").unwrap();
+        let t = texts(&s2, m2, &Ref::Version(v)).unwrap();
+        assert!(t.values().any(|x| x == "潜水衣"), "读到简体不是繁体/塞语：{t:?}");
     }
 
     #[test]
