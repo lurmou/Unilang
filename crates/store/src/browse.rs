@@ -4,7 +4,7 @@ use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, params_from_iter};
 use unilang_core::{State, Status};
 
-use crate::{Result, Store, StoreError};
+use crate::{Result, Store, StoreError, fold_case};
 
 /// 游标分页锚点：按 `(source_path, seq, unit_id)` 精确续读，深分页恒定 O(log N)。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,9 +132,11 @@ impl Store {
                 args.push(Value::Text(phrase.clone()));
                 args.push(Value::Text(phrase));
             } else {
-                wh.push("(instr(lower(u.source), lower(?)) > 0 OR instr(lower(COALESCE(t.text, '')), lower(?)) > 0 OR instr(lower(u.key), lower(?)) > 0)".into());
+                // 短词路径与 FTS 路径同一折叠口径：SQLite lower() 只折
+                // ASCII，非 ASCII 异大小写短词（én 查 Énergie）会漏。
+                wh.push("(instr(unilang_fold(u.source), ?) > 0 OR instr(unilang_fold(COALESCE(t.text, '')), ?) > 0 OR instr(unilang_fold(u.key), ?) > 0)".into());
                 for _ in 0..3 {
-                    args.push(Value::Text(q.to_owned()));
+                    args.push(Value::Text(fold_case(q)));
                 }
             }
         }
@@ -346,14 +348,14 @@ impl Store {
              FROM unit u
              JOIN resource r ON r.id = u.resource_id
              LEFT JOIN translation t ON t.unit_id = u.id AND t.lang = r.target_lang
-             WHERE r.mod_id = ? AND u.id != ? AND u.obsolete = 0 AND lower(u.key) IN ({marks})
+             WHERE r.mod_id = ? AND u.id != ? AND u.obsolete = 0 AND unilang_fold(u.key) IN ({marks})
              ORDER BY r.source_path, u.seq"
         );
         let mut args: Vec<Value> = Vec::with_capacity(keys_lower.len() + 2);
         args.push(Value::Integer(mod_id));
         args.push(Value::Integer(exclude_unit_id));
         for k in keys_lower {
-            args.push(Value::Text(k.to_ascii_lowercase()));
+            args.push(Value::Text(fold_case(k)));
         }
         let mut st = self.conn.prepare(&sql)?;
         let rows = st.query_map(params_from_iter(args.iter()), |r| {
@@ -431,7 +433,7 @@ impl Store {
             return Ok(Vec::new());
         }
         let lim = limit.clamp(1, 100);
-        let pat = escape_like(q);
+        let pat = escape_like(&fold_case(q));
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::<(String, String)>::new();
 
@@ -443,7 +445,7 @@ impl Store {
              JOIN mod m ON m.id = r.mod_id
              JOIN translation t ON t.unit_id = u.id AND t.lang = r.target_lang
              WHERE t.text IS NOT NULL AND trim(t.text) != ''
-               AND (u.source LIKE ?1 ESCAPE '\\' OR t.text LIKE ?1 ESCAPE '\\')
+               AND (unilang_fold(u.source) LIKE ?1 ESCAPE '\\' OR unilang_fold(t.text) LIKE ?1 ESCAPE '\\')
              ORDER BY
                CASE WHEN ?2 IS NOT NULL AND r.mod_id = ?2 THEN 0 ELSE 1 END,
                CASE t.state WHEN 'final' THEN 0 WHEN 'reviewed' THEN 1 WHEN 'translated' THEN 2 ELSE 3 END,
@@ -487,7 +489,7 @@ impl Store {
         let mut st_tm = self.conn.prepare(
             "SELECT source, target, mod_name, key, quality
              FROM tm_entry
-             WHERE source LIKE ?1 ESCAPE '\\' OR target LIKE ?1 ESCAPE '\\'
+             WHERE unilang_fold(source) LIKE ?1 ESCAPE '\\' OR unilang_fold(target) LIKE ?1 ESCAPE '\\'
              ORDER BY
                CASE quality WHEN 'final' THEN 0 WHEN 'reviewed' THEN 1 WHEN 'human' THEN 2 ELSE 3 END,
                updated_at DESC
@@ -748,6 +750,62 @@ mod tests {
         assert_eq!(search("量子通量"), 1);
         assert_eq!(search("量子"), 1);
         assert_eq!(search("Quantum"), 1);
+    }
+
+    #[test]
+    fn unicode_case_insensitive_search_all_paths() {
+        // SQLite lower()/LIKE 只折 ASCII：修复前 browse 短词路径
+        // （én 查 Énergie）、concordance（énergie）与按 key 查关联
+        // （énergiekey）全部零命中，而 ≥3 字符的 FTS 路径能命中。
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_game("g", "G").unwrap();
+        let m = s.upsert_mod("g", "M", "/m").unwrap();
+        let r = s
+            .upsert_resource(m, 0, "json", "en.json", "zh.json", "en", "zh")
+            .unwrap();
+        let rows = [
+            ("ÉnergieKey", "Énergie core", "能源核心"),
+            ("Äpfel", "Äpfel Kuchen", "苹果蛋糕"),
+            ("ΟΔΟΣ", "ΟΔΟΣ road", "道路"),
+            ("Power", "Power Core", "动力核心"),
+        ];
+        let mut ids = Vec::new();
+        for (i, (k, src, tgt)) in rows.iter().enumerate() {
+            let id = s.insert_unit(r, i as i64, k, src, "h").unwrap();
+            let st = Status::NEW.apply(Event::Import).unwrap();
+            s.put_translation(id, "zh", Some(tgt), st, Some(Origin::Import))
+                .unwrap();
+            ids.push(id);
+        }
+        let browse = |q: &str| {
+            s.browse_units(
+                m,
+                &UnitFilter {
+                    query: Some(q.into()),
+                    limit: 100,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .total
+        };
+        // 短词（instr 路径）与长词（FTS 路径）口径一致，法/德/希三类。
+        for q in ["én", "éne", "ÉN", "äp", "äpf", "οδο", "οδοσ", "po", "pow"] {
+            assert_eq!(browse(q), 1, "browse {q}");
+        }
+        // 健康对照：中文与不存在的词不变。
+        assert_eq!(browse("能源"), 1);
+        assert_eq!(browse("不存在"), 0);
+        // concordance 的 LIKE 路径同口径。
+        for q in ["énergie", "äpfel", "οδοσ", "power"] {
+            assert_eq!(s.search_concordance(q, Some(m), 10).unwrap().len(), 1, "concordance {q}");
+        }
+        // 按 key 查关联同口径（排除自身，查第一条）。
+        let rel = s
+            .find_units_by_keys(m, ids[3], &["énergiekey".to_owned()])
+            .unwrap();
+        assert_eq!(rel.len(), 1);
+        assert_eq!(rel[0].key, "ÉnergieKey");
     }
 
     #[test]
