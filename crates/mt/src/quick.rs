@@ -346,16 +346,39 @@ async fn translate_mymemory(
         .json()
         .await
         .map_err(|e| format!("MyMemory 响应解析失败：{e}"))?;
-    let status = v["responseStatus"].as_u64().unwrap_or(0);
+    parse_mymemory_response(&v)
+}
+
+/// 解析 MyMemory 响应。成功时 `responseStatus` 是数字 200，错误时
+/// 却是字符串（如 `"403"`，HTTP 层仍是 200），只认数字会把真实
+/// 状态吞成 0。译文是 HTML 转义过的（`S&#39;abonner`），须单遍
+/// 反转义一层；配额警告也可能以译文形态返回，不能当译文展示。
+fn parse_mymemory_response(v: &Value) -> Result<String, String> {
+    let status = v["responseStatus"]
+        .as_u64()
+        .or_else(|| {
+            v["responseStatus"]
+                .as_str()
+                .and_then(|s| s.trim().parse().ok())
+        })
+        .unwrap_or(0);
     if status != 200 {
         return Err(format!("MyMemory 返回状态 {status}"));
     }
-    v["responseData"]["translatedText"]
+    let raw = v["responseData"]["translatedText"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| "MyMemory 未返回译文".into())
+        .ok_or_else(|| "MyMemory 未返回译文".to_owned())?;
+    if raw.starts_with("MYMEMORY WARNING") {
+        return Err("MyMemory 免费额度已用完".into());
+    }
+    let text = unilang_core::entities::html_unescape(raw);
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("MyMemory 未返回译文".into());
+    }
+    Ok(text.to_owned())
 }
 
 /// 免费划词翻译入口。
@@ -552,6 +575,44 @@ mod tests {
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].pos, "名词");
         assert_eq!(d[0].meanings, vec!["船体", "外壳", "壳体"]);
+    }
+
+    #[test]
+    fn parses_mymemory_status_forms_and_unescapes_text() {
+        // 健康形态：数字 200 + 普通译文原样保留。
+        let ok = json!({"responseStatus": 200, "responseData": {"translatedText": "船体"}});
+        assert_eq!(parse_mymemory_response(&ok).as_deref(), Ok("船体"));
+        // 译文 HTML 转义只解一层：&#39;/&quot;/&amp; 还原，
+        // &amp;#39; 是字面 &#39;，不能再解成撇号。
+        let esc = json!({"responseStatus": 200, "responseData": {
+            "translatedText": "S&#39;abonner &amp; &quot;go&quot; &amp;#39;"}});
+        assert_eq!(
+            parse_mymemory_response(&esc).as_deref(),
+            Ok("S'abonner & \"go\" &#39;")
+        );
+        // 字符串状态：成功可接受，错误报真实状态而不是 0。
+        let str_ok = json!({"responseStatus": "200", "responseData": {"translatedText": "bonjour"}});
+        assert_eq!(parse_mymemory_response(&str_ok).as_deref(), Ok("bonjour"));
+        let str_err = json!({"responseStatus": "403", "responseData": {
+            "translatedText": "MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS FOR TODAY"}});
+        assert_eq!(
+            parse_mymemory_response(&str_err).unwrap_err(),
+            "MyMemory 返回状态 403"
+        );
+        // 数字错误状态与缺失状态照常拒绝；200 下的配额警告不当译文。
+        let num_err = json!({"responseStatus": 429, "responseData": {"translatedText": "x"}});
+        assert_eq!(
+            parse_mymemory_response(&num_err).unwrap_err(),
+            "MyMemory 返回状态 429"
+        );
+        let missing = json!({"responseData": {"translatedText": "x"}});
+        assert!(parse_mymemory_response(&missing).is_err());
+        let warn = json!({"responseStatus": 200, "responseData": {
+            "translatedText": "MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS FOR TODAY"}});
+        assert!(parse_mymemory_response(&warn).is_err());
+        // 空译文拒绝。
+        let empty = json!({"responseStatus": 200, "responseData": {"translatedText": "  "}});
+        assert!(parse_mymemory_response(&empty).is_err());
     }
 
     fn result(provider: &str, alts: &[&str]) -> QuickResult {
