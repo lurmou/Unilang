@@ -345,7 +345,12 @@ pub fn read_tbx(
                 "term" => {
                     in_term = false;
                     let v = buf.trim().to_owned();
-                    if let Some(l) = &lang {
+                    // 空 term 不占位：同一 langSet 里排在前面的空/纯空白
+                    // tig 不能挡住后面真正有内容的 term，否则原文整条
+                    // 丢弃、译文变空。取第一个非空 term。
+                    if !v.is_empty()
+                        && let Some(l) = &lang
+                    {
                         if lang_is(l, &sl) && src.is_none() {
                             src = Some(v);
                         } else if lang_is(l, &tl) && tgt.is_none() {
@@ -490,6 +495,39 @@ mod tests {
         assert_eq!(
             read_tbx(plain, "en", "zh-Hans").unwrap(),
             vec![Term::new("Storage Bus", "存储总线")]
+        );
+    }
+
+    #[test]
+    fn tbx_empty_first_term_does_not_block_later_term() {
+        // 逐形态：原文空/纯空白在前、译文空在前，都应取同语言后续的
+        // 第一个非空 term；有效 term 在前时仍取它（健康对照）；
+        // 全部为空仍整条丢弃。
+        let tbx = r#"<martif><text><body>
+<termEntry id="1">
+  <langSet xml:lang="en"><tig><term></term></tig><tig><term>Reactor</term></tig></langSet>
+  <langSet xml:lang="zh-CN"><tig><term>反应堆</term></tig></langSet>
+</termEntry>
+<termEntry id="2">
+  <langSet xml:lang="en"><tig><term>   </term></tig><tig><term>Coilgun</term></tig></langSet>
+  <langSet xml:lang="zh-CN"><tig><term></term></tig><tig><term>电磁枪</term></tig></langSet>
+</termEntry>
+<termEntry id="3">
+  <langSet xml:lang="en"><tig><term>Storage Bus</term></tig><tig><term></term></tig></langSet>
+  <langSet xml:lang="zh-CN"><tig><term>存储总线</term></tig><tig><term>总线</term></tig></langSet>
+</termEntry>
+<termEntry id="4">
+  <langSet xml:lang="en"><tig><term></term></tig></langSet>
+  <langSet xml:lang="zh-CN"><tig><term>无源</term></tig></langSet>
+</termEntry>
+</body></text></martif>"#;
+        assert_eq!(
+            read_tbx(tbx, "en", "zh-Hans").unwrap(),
+            vec![
+                Term::new("Reactor", "反应堆"),
+                Term::new("Coilgun", "电磁枪"),
+                Term::new("Storage Bus", "存储总线"),
+            ]
         );
     }
 

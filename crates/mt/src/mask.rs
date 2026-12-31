@@ -78,10 +78,18 @@ impl Masker {
     }
 
     /// 找出全部受保护片段（多个正则命中重叠时取先出现、再取更长的）。
-    fn protected(&self, text: &str) -> Vec<(usize, usize)> {
+    ///
+    /// 本风格记号形态的字面量（如 Brackets 下原文自带的 `⟦0⟧`、XmlTag 下
+    /// 未被占位符规则命中的 `<x id="0"/>`）也须纳入保护：否则它与真记号
+    /// 同形，引擎忠实返回时还原会误判 Duplicate（同号）或 Unknown
+    /// （无对应占位符），整条译文被拒绝。纳入后它拿到自己的记号编号，
+    /// 还原时逐字恢复。另一风格字面量不纳入（还原只认本风格，见
+    /// `token_regex` 说明）。
+    fn protected(&self, text: &str, style: MaskStyle) -> Vec<(usize, usize)> {
         let mut hits: Vec<(usize, usize)> = self
             .patterns
             .iter()
+            .chain(std::iter::once(token_regex(style)))
             .flat_map(|re| re.find_iter(text).map(|m| (m.start(), m.end())))
             .filter(|(s, e)| e > s)
             .collect();
@@ -103,7 +111,7 @@ impl Masker {
             MaskStyle::Brackets => s.to_owned(),
             MaskStyle::XmlTag => xml_escape(s),
         };
-        for (s, e) in self.protected(text) {
+        for (s, e) in self.protected(text, style) {
             out.push_str(&plain(&text[last..s]));
             let n = spans.len();
             match style {
@@ -315,6 +323,44 @@ mod tests {
             to_brackets("字面 ⟦0⟧ 与 <x id=\"1\"/>", MaskStyle::XmlTag),
             "字面 ⟦0⟧ 与 ⟦1⟧"
         );
+    }
+
+    #[test]
+    fn same_style_literal_is_protected_not_a_token_collision() {
+        // Brackets：原文自带 ⟦0⟧ 与真记号同号，忠实返回不得误判 Duplicate；
+        // 字面量拿到自己的编号，还原逐字恢复。
+        let m = masker().mask("字面 ⟦0⟧ 与 [name]", MaskStyle::Brackets);
+        assert_eq!(m.text, "字面 ⟦0⟧ 与 ⟦1⟧");
+        assert_eq!(m.spans, vec!["⟦0⟧", "[name]"]);
+        assert_eq!(
+            Masker::unmask(&m.text, &m, MaskStyle::Brackets).unwrap(),
+            "字面 ⟦0⟧ 与 [name]"
+        );
+        // 无占位符时字面 ⟦5⟧ 不得触发 Unknown；带空格形态逐字保留。
+        let m = masker().mask("字面 ⟦5⟧ 与 ⟦ 7 ⟧", MaskStyle::Brackets);
+        assert_eq!(
+            Masker::unmask(&m.text, &m, MaskStyle::Brackets).unwrap(),
+            "字面 ⟦5⟧ 与 ⟦ 7 ⟧"
+        );
+        // XmlTag：占位符规则未命中的 <x id="0"/> 字面量同理（masker 无标签规则）。
+        let m = masker().mask("字面 <x id=\"0\"/> 与 [name]", MaskStyle::XmlTag);
+        assert_eq!(m.text, "字面 <x id=\"0\"/> 与 <x id=\"1\"/>");
+        assert_eq!(
+            Masker::unmask(&m.text, &m, MaskStyle::XmlTag).unwrap(),
+            "字面 <x id=\"0\"/> 与 [name]"
+        );
+        // 字面记号被占位符整体包含时只算外层一个片段，不重复编号。
+        let m = Masker::new(vec![Regex::new(r"\{[^}]+\}").unwrap()])
+            .mask("{⟦0⟧} 与 {name}", MaskStyle::Brackets);
+        assert_eq!(m.spans, vec!["{⟦0⟧}", "{name}"]);
+        assert_eq!(
+            Masker::unmask(&m.text, &m, MaskStyle::Brackets).unwrap(),
+            "{⟦0⟧} 与 {name}"
+        );
+        // 健康对照：无字面记号时遮罩结果与此前逐字一致。
+        let m = masker().mask("Give [name] %1$s", MaskStyle::Brackets);
+        assert_eq!(m.text, "Give ⟦0⟧ ⟦1⟧");
+        assert_eq!(m.spans, vec!["[name]", "%1$s"]);
     }
 
     #[test]
