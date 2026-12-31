@@ -87,6 +87,8 @@ pub struct Read {
 }
 
 /// 来源文件的大小 + 修改时间，用来判断「文件变了」。
+/// 修改时间取纳秒：只取秒时，同大小文件在同一秒内改写（脚本批量
+/// 生成、解压后立刻修改）指纹不变，stale 判断会漏报。
 pub fn fingerprint(files: &[PathBuf]) -> String {
     let mut parts: Vec<String> = files
         .iter()
@@ -97,8 +99,12 @@ pub fn fingerprint(files: &[PathBuf]) -> String {
                 .ok()?
                 .duration_since(std::time::UNIX_EPOCH)
                 .ok()?
-                .as_secs();
-            Some(format!("{}:{}:{}", p.display(), m.len(), t))
+                .as_nanos();
+            // 路径先规范化再进指纹：导入时传的是用户给的路径（可能带
+            // 符号链接、`.` 或相对段），stale 判断用的是库里存的规范化
+            // source_path，两边路径串不同会让刚导入就误报过期。
+            let shown = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            Some(format!("{}:{}:{}", shown.display(), m.len(), t))
         })
         .collect();
     parts.sort();
@@ -344,7 +350,11 @@ pub fn read_source(store: &Store, reg: &Registry, mod_id: i64, path: &Path) -> R
     if out.files.is_empty() {
         bail!("{} 里没有能对上这个 mod 的译文", path.display());
     }
-    out.fingerprint = fingerprint(&out.files);
+    // 指纹覆盖全部候选文件而非只读进来的那几个：stale 判断时只能
+    // 按同一口径列目录重算，若只算读入文件，英文/外语文件在不在
+    // 列表里会让两次指纹永远对不上。代价是被跳过的文件变化也会
+    // 提示重新读取，重新读取后指纹刷新、提示消失。
+    out.fingerprint = fingerprint(&files);
     Ok(out)
 }
 
@@ -467,8 +477,7 @@ fn stale(v: &VersionRow) -> bool {
     if files.is_empty() {
         return true;
     }
-    // 文件夹里可能有被跳过的英文文件，指纹算法和导入时不同；只对单文件做精确比较。
-    !p.is_dir() && fingerprint(&files) != *fp
+    fingerprint(&files) != *fp
 }
 
 #[derive(Debug, Clone)]
@@ -736,6 +745,83 @@ mod tests {
         assert_eq!(reload(&mut s, &reg, v).unwrap(), 1);
         delete(&s, m, v).unwrap();
         assert!(texts(&s, m, &Ref::Version(v)).is_err());
+    }
+
+    #[test]
+    fn imported_version_stale_when_source_changes() {
+        // 文件夹导入此前 stale 恒为 false：来源文件夹里译文改了、
+        // 新增了文件，界面都不提示重新读取，用户拿旧参考版本对照。
+        let (d, mut s, reg, m) = setup();
+        let other = d.path().join("Other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("English.xml"),
+            "<infotexts language=\"English\"><a>Suit</a></infotexts>",
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("zh.xml"),
+            "<infotexts language=\"Simplified Chinese\"><a>潜水衣</a></infotexts>",
+        )
+        .unwrap();
+        let v = import(&mut s, &reg, m, &other, "小王版").unwrap();
+        let stale_of = |s: &Store| {
+            list(s, m, true)
+                .unwrap()
+                .into_iter()
+                .find(|x| x.r == Ref::Version(v))
+                .unwrap()
+                .stale
+        };
+        assert!(!stale_of(&s), "刚导入不应提示过期");
+        std::fs::write(
+            other.join("zh.xml"),
+            "<infotexts language=\"Simplified Chinese\"><a>潜水衣改版</a></infotexts>",
+        )
+        .unwrap();
+        assert!(stale_of(&s), "文件夹里的译文改了要提示");
+        reload(&mut s, &reg, v).unwrap();
+        assert!(!stale_of(&s), "重新读取后提示消失");
+        std::fs::write(
+            other.join("extra.xml"),
+            "<infotexts language=\"Simplified Chinese\"><c>床铺</c></infotexts>",
+        )
+        .unwrap();
+        assert!(stale_of(&s), "文件夹新增文件要提示");
+        std::fs::remove_file(other.join("extra.xml")).unwrap();
+        assert!(!stale_of(&s), "新增文件删掉后回到导入时状态");
+        std::fs::remove_file(other.join("zh.xml")).unwrap();
+        assert!(stale_of(&s), "译文文件被删要提示");
+
+        // 健康对照：单文件导入的过期判断不变。
+        let f = d.path().join("one.xml");
+        std::fs::write(&f, "<infotexts><b>老潜水服</b></infotexts>").unwrap();
+        let v2 = import(&mut s, &reg, m, &f, "单文件版").unwrap();
+        let stale2 = |s: &Store| {
+            list(s, m, true)
+                .unwrap()
+                .into_iter()
+                .find(|x| x.r == Ref::Version(v2))
+                .unwrap()
+                .stale
+        };
+        assert!(!stale2(&s));
+        std::fs::write(&f, "<infotexts><b>老潜水服改版</b></infotexts>").unwrap();
+        assert!(stale2(&s));
+
+        // 经符号链接路径导入：刚导入不能误报过期。
+        #[cfg(unix)]
+        {
+            let alias = d.path().join("alias.xml");
+            std::os::unix::fs::symlink(&f, &alias).unwrap();
+            let v3 = import(&mut s, &reg, m, &alias, "链接版").unwrap();
+            let w = list(&s, m, true)
+                .unwrap()
+                .into_iter()
+                .find(|x| x.r == Ref::Version(v3))
+                .unwrap();
+            assert!(!w.stale, "符号链接路径导入不应误报过期");
+        }
     }
 
     #[test]
