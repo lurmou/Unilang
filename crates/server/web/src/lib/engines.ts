@@ -231,22 +231,58 @@ export function normalizeBaseUrl(raw: string): string {
   return s;
 }
 
-/** 判断是否为本机或局域网地址（Key 选填）。 */
+/** IPv4 是否为回环 / 私网 / 链路本地 / 未指定地址（与后端 is_local_base_url 同口径）。 */
+function isLocalIpv4(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4) return false;
+  // 后端按 IP 字面量解析，前导零（如 127.000.0.1）不是合法 IPv4，同样拒绝。
+  const octets = parts.map((p) => (/^(0|[1-9]\d{0,2})$/.test(p) ? Number(p) : NaN));
+  if (octets.some((n) => Number.isNaN(n) || n > 255)) return false;
+  const [a, b] = octets as [number, number, number, number];
+  return (
+    a === 127 ||
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 169 && b === 254) ||
+    host === '0.0.0.0'
+  );
+}
+
+/**
+ * 判断是否为本机或局域网地址（Key 选填）。
+ * 判定口径必须与后端 `is_local_base_url` 一致，否则界面说「本地、Key 选填」、
+ * 后端却按远程要求密钥（或反过来）。注意 userinfo 不是主机：
+ * `http://192.168.1.1@evil.example` 的主机是 evil.example，不是局域网。
+ */
 export function isLocal(base?: string | null): boolean {
   if (!base) return false;
   const trimmed = base.trim().toLowerCase();
   const rest = trimmed.replace(/^https?:\/\//, '');
-  const hostPort = rest.split('/')[0] ?? '';
-  const host = hostPort.startsWith('[')
+  const authority = rest.split(/[/?#]/)[0] ?? '';
+  const hostPort = authority.slice(authority.lastIndexOf('@') + 1);
+  const rawHost = hostPort.startsWith('[')
     ? (hostPort.slice(1).split(']')[0] ?? '')
     : (hostPort.split(':')[0] ?? '');
-  if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '0.0.0.0') return true;
-  if (host.startsWith('192.168.') || host.startsWith('10.')) return true;
-  if (host.startsWith('172.')) {
-    const second = Number(host.split('.')[1]);
-    if (second >= 16 && second <= 31) return true;
+  const host = rawHost.replace(/\.+$/, '');
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host.includes(':')) {
+    // IPv6：回环 / 未指定 / 唯一本地 fc00::/7 / 链路本地 fe80::/10 / IPv4-mapped。
+    if (host === '::1' || host === '::') return true;
+    if (/^0(?::0)*:1$/.test(host) || /^0(?::0)*$/.test(host)) return true;
+    const mapped = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped) return isLocalIpv4(mapped[1] as string);
+    const mappedHex = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1] as string, 16);
+      const lo = parseInt(mappedHex[2] as string, 16);
+      return isLocalIpv4(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
+    }
+    if (!/^[0-9a-f:]+$/.test(host)) return false;
+    const first = parseInt(host.split(':')[0] || '0', 16);
+    return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80;
   }
-  return false;
+  return isLocalIpv4(host);
 }
 
 export function localServiceOf(base?: string | null): 'ollama' | 'lmstudio' | null {
