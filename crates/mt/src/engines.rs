@@ -29,6 +29,17 @@ fn bad(msg: impl Into<String>) -> EngineError {
     EngineError::BadResponse(msg.into())
 }
 
+/// 引擎基地址规范化（与大模型侧 `normalize_base_url` 同口径）：去首尾空白与
+/// 尾斜杠，否则拼路径时出现 `//v2/translate` 这类双斜杠（部分代理/网关
+/// 不做路径归一会 404），指纹侧早已把尾斜杠视为同一端点，请求侧须一致。
+/// 空字符串视为未填，回退官方默认端点，而不是拼出相对路径请求。
+fn clean_base(base_url: Option<String>, default: &str) -> String {
+    base_url
+        .map(|u| u.trim().trim_end_matches('/').to_owned())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| default.to_owned())
+}
+
 /// 翻译缓存指纹：自定义端点（代理/自建兼容服务）与官方端点译文来源不同，
 /// 不得共用缓存，端点与地域须进指纹；官方默认端点保持旧指纹（地域不改变官方
 /// 服务的译文），存量缓存不失效。id 与密钥不影响译文，不进指纹。
@@ -62,13 +73,12 @@ pub struct DeepL {
 impl DeepL {
     /// 免费版密钥以 `:fx` 结尾，默认走 api-free 域名。
     pub fn new(id: &str, key: String, base_url: Option<String>) -> DeepL {
-        let base = base_url.unwrap_or_else(|| {
-            if key.ends_with(":fx") {
-                "https://api-free.deepl.com".into()
-            } else {
-                "https://api.deepl.com".into()
-            }
-        });
+        let default = if key.ends_with(":fx") {
+            "https://api-free.deepl.com"
+        } else {
+            "https://api.deepl.com"
+        };
+        let base = clean_base(base_url, default);
         DeepL {
             id: id.into(),
             key,
@@ -161,8 +171,10 @@ impl Microsoft {
             id: id.into(),
             key,
             region,
-            base_url: base_url
-                .unwrap_or_else(|| "https://api.cognitive.microsofttranslator.com".into()),
+            base_url: clean_base(
+                base_url,
+                "https://api.cognitive.microsofttranslator.com",
+            ),
             http: client(),
         }
     }
@@ -242,7 +254,7 @@ impl Google {
         Google {
             id: id.into(),
             key,
-            base_url: base_url.unwrap_or_else(|| "https://translation.googleapis.com".into()),
+            base_url: clean_base(base_url, "https://translation.googleapis.com"),
             http: client(),
         }
     }
@@ -412,11 +424,20 @@ impl Tencent {
         region: Option<String>,
         base_url: Option<String>,
     ) -> Tencent {
-        let base = base_url.unwrap_or_else(|| "https://tmt.tencentcloudapi.com".into());
-        let host = base
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_end_matches('/')
+        let base = clean_base(base_url, "https://tmt.tencentcloudapi.com");
+        // Host 头与 TC3 签名里的 host 必须是 authority 本身：scheme 大小写
+        // 不敏感，路径/查询/userinfo 都不属于 host。旧写法只剥小写 scheme，
+        // `HTTPS://…` 或带路径前缀的代理地址会把整段塞进 Host 头，签名必错。
+        let authority = base
+            .split_once("://")
+            .map_or(base.as_str(), |(_, rest)| rest)
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
+        let host = authority
+            .rsplit('@')
+            .next()
+            .unwrap_or(authority)
             .to_owned();
         Tencent {
             id: id.into(),
@@ -552,7 +573,7 @@ impl Baidu {
             id: id.into(),
             appid,
             key,
-            base_url: base_url.unwrap_or_else(|| "https://fanyi-api.baidu.com".into()),
+            base_url: clean_base(base_url, "https://fanyi-api.baidu.com"),
             http: client(),
         }
     }
@@ -766,6 +787,67 @@ mod tests {
                 Some("https://tmt.tencentcloudapi.com/".into())
             )
             .fingerprint()
+        );
+    }
+
+    #[test]
+    fn base_url_spelling_variants_normalize() {
+        // 尾斜杠/首尾空白：拼路径不得出现双斜杠（修复前
+        // `https://api.deepl.com//v2/translate`），指纹与默认端点一致。
+        let d = DeepL::new("a", "k".into(), Some(" https://api.deepl.com// ".into()));
+        assert_eq!(d.base_url, "https://api.deepl.com");
+        assert_eq!(
+            d.fingerprint(),
+            DeepL::new("a", "k".into(), None).fingerprint()
+        );
+        // 自定义端点的路径前缀保留，只去尾斜杠。
+        assert_eq!(
+            DeepL::new("a", "k".into(), Some("https://proxy.example/deepl/".into())).base_url,
+            "https://proxy.example/deepl"
+        );
+        assert_eq!(
+            Microsoft::new("a", "k".into(), None, Some("https://proxy.example/".into()))
+                .base_url,
+            "https://proxy.example"
+        );
+        assert_eq!(
+            Google::new("a", "k".into(), Some("https://proxy.example//".into())).base_url,
+            "https://proxy.example"
+        );
+        assert_eq!(
+            Baidu::new("a", "app".into(), "k".into(), Some(" https://proxy.example/ ".into()))
+                .base_url,
+            "https://proxy.example"
+        );
+        // 空字符串视为未填，回退官方默认（修复前拼出相对路径请求）。
+        assert_eq!(
+            DeepL::new("a", "k:fx".into(), Some("".into())).base_url,
+            "https://api-free.deepl.com"
+        );
+        assert_eq!(
+            Google::new("a", "k".into(), Some("  ".into())).base_url,
+            "https://translation.googleapis.com"
+        );
+        // 腾讯 host 只取 authority：scheme 大写、路径前缀、端口、userinfo。
+        for (base, host) in [
+            ("https://tmt.tencentcloudapi.com", "tmt.tencentcloudapi.com"),
+            ("HTTPS://tmt.tencentcloudapi.com/", "tmt.tencentcloudapi.com"),
+            ("https://proxy.example/tmt", "proxy.example"),
+            ("https://proxy.example:8443/tmt/", "proxy.example:8443"),
+            ("http://127.0.0.1:8080", "127.0.0.1:8080"),
+            ("https://user@proxy.example/tmt", "proxy.example"),
+        ] {
+            let e = Tencent::new("a", "id".into(), "k".into(), None, Some(base.into()));
+            assert_eq!(e.host, host, "{base}");
+        }
+        // 健康形态不变：无尾斜杠的官方/自定义端点原样保留。
+        assert_eq!(
+            DeepL::new("a", "k".into(), None).base_url,
+            "https://api.deepl.com"
+        );
+        assert_eq!(
+            Tencent::new("a", "id".into(), "k".into(), None, None).host,
+            "tmt.tencentcloudapi.com"
         );
     }
 
