@@ -728,16 +728,19 @@ fn strip_think(s: &str) -> String {
     out
 }
 
-/// 上游 400 且错误信息点名了可选参数（思考控制 / `response_format`）时，
+/// 上游 400 且错误信息点名了可选参数（思考控制 / `response_format` / `temperature`）时，
 /// 把这些字段一并剥离以便重试一次；无关 400 不动请求体、返回 false。
 /// 一并剥离而非只剥点名的那个：上游可能两个都不支持，只剥一个会在
 /// 重试时再吃一个 400，而重试只有一次。
 fn strip_unsupported_params(body: &mut Value, err_body: &str) -> bool {
-    const OPTIONAL: [&str; 4] = [
+    const OPTIONAL: [&str; 5] = [
         "chat_template_kwargs",
         "reasoning_effort",
         "enable_thinking",
         "response_format",
+        // 推理模型（o 系列、GPT-5 等）拒绝非默认 temperature：四条请求路径
+        // 都固定发送 0.2/0.4，不剥离则整批 400 且无重试，探活却能通过。
+        "temperature",
     ];
     if !OPTIONAL.iter().any(|k| err_body.contains(k)) {
         return false;
@@ -746,6 +749,7 @@ fn strip_unsupported_params(body: &mut Value, err_body: &str) -> bool {
         obj.remove("chat_template_kwargs");
         obj.remove("reasoning_effort");
         obj.remove("response_format");
+        obj.remove("temperature");
     }
     true
 }
@@ -1603,22 +1607,25 @@ mod tests {
             "reasoning_effort is not supported",
             "unknown field chat_template_kwargs",
             "enable_thinking not allowed",
+            "Unsupported value: 'temperature' does not support 0.2 with this model. Only the default (1) value is supported.",
+            "Unsupported parameter: 'temperature' is not supported with this model.",
         ] {
             let mut body = json!({
                 "model": "m",
                 "response_format": {"type": "json_object"},
                 "reasoning_effort": "low",
                 "chat_template_kwargs": {"enable_thinking": false},
+                "temperature": 0.2,
             });
             assert!(strip_unsupported_params(&mut body, eb), "{eb}");
             assert_eq!(body, json!({"model": "m"}), "{eb}");
         }
         // 健康形态：无关 400 不动请求体、不触发重试。
-        let mut body = json!({"model": "m", "response_format": {"type": "json_object"}});
+        let mut body = json!({"model": "m", "response_format": {"type": "json_object"}, "temperature": 0.2});
         assert!(!strip_unsupported_params(&mut body, "model not found"));
         assert_eq!(
             body,
-            json!({"model": "m", "response_format": {"type": "json_object"}})
+            json!({"model": "m", "response_format": {"type": "json_object"}, "temperature": 0.2})
         );
     }
 
