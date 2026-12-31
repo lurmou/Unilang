@@ -216,9 +216,21 @@ fn redact_credentials(s: &str) -> String {
                 lower.as_str(),
                 "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
             ) {
-                let sp = skip_spaces(after_word);
-                if after_word[sp..].starts_with(':') {
-                    let vstart = wlen + sp + 1 + skip_spaces(&after_word[sp + 1..]);
+                // 键的表示形态不止 `Name: value`：日志/诊断里还会出现
+                // 键值对形（`cookie=session=...`、`authorization=Basic ...`）
+                // 与 JSON 形（`"cookie": "session=..."`，键带引号）。
+                // 只认冒号时这几类整值原样进日志；敏感键表里又没有
+                // cookie/authorization，兜不住。分隔符认 `:` 与 `=`，
+                // 键后可带一个闭合引号；值仍整段脱敏（cookie 值含
+                // `;` 分隔的后续对、authorization 含 scheme 后凭据，
+                // 按单值截断都会漏后半段）。
+                let mut j = wlen;
+                if rest[j..].starts_with(['"', '\'']) {
+                    j += 1;
+                }
+                j += skip_spaces(&rest[j..]);
+                if rest[j..].starts_with([':', '=']) {
+                    let vstart = j + 1 + skip_spaces(&rest[j + 1..]);
                     let value = &rest[vstart..];
                     if let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\''))
                     {
@@ -606,6 +618,15 @@ mod tests {
             format!("key AIza{secret}"),
             format!("token ghp_{secret}"),
             format!("Cookie: session={secret}"),
+            format!("cookie=unilang_session={secret}; theme=dark"),
+            format!("set-cookie=unilang_session={secret}; Path=/; HttpOnly"),
+            format!("authorization=Basic {secret}"),
+            format!("proxy-authorization=Basic {secret}"),
+            format!("{{\"cookie\": \"unilang_session={secret}\"}}"),
+            format!("{{'cookie': 'unilang_session={secret}'}}"),
+            format!("{{\"set-cookie\": \"unilang_session={secret}; Path=/\"}}"),
+            format!("{{\"authorization\": \"Basic {secret}\"}}"),
+            format!("{{\"proxy-authorization\": \"Basic {secret}\"}}"),
             format!("https://user:{secret}@example.com/v1"),
         ] {
             let clean = redact(&raw);
@@ -649,6 +670,9 @@ mod tests {
         for raw in [
             "token expired, author: bob, key count=3",
             "Authorization header missing",
+            "cookie count=3",
+            "cookies=chocolate",
+            "{\"cookie_count\": 3}",
             "monkey=banana",
             "secret = { env = \"UNILANG_DEEPL_KEY\" }",
             "https://api.deepseek.com/v1",
