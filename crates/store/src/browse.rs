@@ -437,22 +437,38 @@ impl Store {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::<(String, String)>::new();
 
-        // 1) 当前项目已译条目（本 Mod 优先，其次高状态）
+        // 1) 当前项目已译条目（本 Mod 优先，其次高状态）。
+        // 去重必须在 LIMIT 之前：同一 (source, target) 在多个 mod/资源里重复出现很常见，
+        // 先取 2×limit 行再在 Rust 里去重时，重复对占满取回行数会把后面的不同译法
+        // 全部挡在外面（limit=10 时可能只返回 1 条）。用窗口函数按同一排序口径
+        // 给每组重复对编号，只留排第一的那行（代表行与此前首见一致），再 LIMIT。
+        // 排序末尾加 u.id 作确定性 tiebreak：同 mod_rank/state/updated_at 的行
+        // 此前顺序未定义，代表行可能随查询计划漂移。
         let mut st = self.conn.prepare(
-            "SELECT u.source, t.text, r.mod_id, m.name, u.key, t.state
-             FROM unit u
-             JOIN resource r ON r.id = u.resource_id
-             JOIN mod m ON m.id = r.mod_id
-             JOIN translation t ON t.unit_id = u.id AND t.lang = r.target_lang
-             WHERE t.text IS NOT NULL AND trim(t.text) != ''
-               AND (unilang_fold(u.source) LIKE ?1 ESCAPE '\\' OR unilang_fold(t.text) LIKE ?1 ESCAPE '\\')
-             ORDER BY
-               CASE WHEN ?2 IS NOT NULL AND r.mod_id = ?2 THEN 0 ELSE 1 END,
-               CASE t.state WHEN 'final' THEN 0 WHEN 'reviewed' THEN 1 WHEN 'translated' THEN 2 ELSE 3 END,
-               t.updated_at DESC
+            "SELECT source, text, mod_id, mod_name, key, state FROM (
+               SELECT u.source AS source, t.text AS text, r.mod_id AS mod_id,
+                      m.name AS mod_name, u.key AS key, t.state AS state,
+                      CASE WHEN ?2 IS NOT NULL AND r.mod_id = ?2 THEN 0 ELSE 1 END AS mod_rank,
+                      CASE t.state WHEN 'final' THEN 0 WHEN 'reviewed' THEN 1 WHEN 'translated' THEN 2 ELSE 3 END AS state_rank,
+                      t.updated_at AS updated_at, u.id AS unit_id,
+                      ROW_NUMBER() OVER (
+                        PARTITION BY u.source, t.text
+                        ORDER BY
+                          CASE WHEN ?2 IS NOT NULL AND r.mod_id = ?2 THEN 0 ELSE 1 END,
+                          CASE t.state WHEN 'final' THEN 0 WHEN 'reviewed' THEN 1 WHEN 'translated' THEN 2 ELSE 3 END,
+                          t.updated_at DESC, u.id
+                      ) AS rn
+               FROM unit u
+               JOIN resource r ON r.id = u.resource_id
+               JOIN mod m ON m.id = r.mod_id
+               JOIN translation t ON t.unit_id = u.id AND t.lang = r.target_lang
+               WHERE t.text IS NOT NULL AND trim(t.text) != ''
+                 AND (unilang_fold(u.source) LIKE ?1 ESCAPE '\\' OR unilang_fold(t.text) LIKE ?1 ESCAPE '\\')
+             ) WHERE rn = 1
+             ORDER BY mod_rank, state_rank, updated_at DESC, unit_id
              LIMIT ?3",
         )?;
-        let rows = st.query_map(rusqlite::params![pat, mod_id, (lim * 2) as i64], |r| {
+        let rows = st.query_map(rusqlite::params![pat, mod_id, lim as i64], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -485,17 +501,27 @@ impl Store {
             }
         }
 
-        // 2) TM 翻译记忆库补充
+        // 2) TM 翻译记忆库补充。同理先按 (source, target) 去重再 LIMIT：
+        // TM 里同一对可因 game_id 不同存多行。取 lim 行足够——与上面已见集合
+        // 相撞的至多 out.len() 对，剩下的仍能补满 lim（还差 lim - out.len() 条）。
         let mut st_tm = self.conn.prepare(
-            "SELECT source, target, mod_name, key, quality
-             FROM tm_entry
-             WHERE unilang_fold(source) LIKE ?1 ESCAPE '\\' OR unilang_fold(target) LIKE ?1 ESCAPE '\\'
-             ORDER BY
-               CASE quality WHEN 'final' THEN 0 WHEN 'reviewed' THEN 1 WHEN 'human' THEN 2 ELSE 3 END,
-               updated_at DESC
+            "SELECT source, target, mod_name, key, quality FROM (
+               SELECT source, target, mod_name, key, quality,
+                      CASE quality WHEN 'final' THEN 0 WHEN 'reviewed' THEN 1 WHEN 'human' THEN 2 ELSE 3 END AS quality_rank,
+                      updated_at, id,
+                      ROW_NUMBER() OVER (
+                        PARTITION BY source, target
+                        ORDER BY
+                          CASE quality WHEN 'final' THEN 0 WHEN 'reviewed' THEN 1 WHEN 'human' THEN 2 ELSE 3 END,
+                          updated_at DESC, id
+                      ) AS rn
+               FROM tm_entry
+               WHERE unilang_fold(source) LIKE ?1 ESCAPE '\\' OR unilang_fold(target) LIKE ?1 ESCAPE '\\'
+             ) WHERE rn = 1
+             ORDER BY quality_rank, updated_at DESC, id
              LIMIT ?2",
         )?;
-        let tm_rows = st_tm.query_map(rusqlite::params![pat, (lim * 2) as i64], |r| {
+        let tm_rows = st_tm.query_map(rusqlite::params![pat, lim as i64], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -833,5 +859,97 @@ mod tests {
         drop(snap);
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concordance_dedup_happens_before_limit() {
+        // 同一 (source, target) 重复很多次时，去重必须在 LIMIT 之前：
+        // 此前先取 2×limit 行再去重，25 个重复对排在前面会把后面的
+        // 不同译法全部挡住，limit=10 只返回 1 条。
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_game("g", "G").unwrap();
+        let m = s.upsert_mod("g", "M", "/m").unwrap();
+        let r = s
+            .upsert_resource(m, 0, "xml", "en.xml", "zh.xml", "en", "zh")
+            .unwrap();
+        let st = Status::NEW
+            .apply(Event::Import)
+            .unwrap()
+            .apply(Event::Review)
+            .unwrap()
+            .apply(Event::Finalize)
+            .unwrap();
+        let mut seq = 0;
+        let mut add = |source: &str, target: &str| {
+            let id = s
+                .insert_unit(r, seq, &format!("k{seq}"), source, "h")
+                .unwrap();
+            seq += 1;
+            s.put_translation(id, "zh", Some(target), st, Some(Origin::Import))
+                .unwrap();
+        };
+        for _ in 0..25 {
+            add("flux capacitor", "通量电容器");
+        }
+        for i in 0..10 {
+            add(&format!("flux variant {i}"), &format!("变体{i}"));
+        }
+        let hits = s.search_concordance("flux", Some(m), 10).unwrap();
+        assert_eq!(hits.len(), 10, "重复对不得饿死后面的不同译法：{hits:?}");
+        assert_eq!(
+            hits.iter()
+                .filter(|h| h.source == "flux capacitor")
+                .count(),
+            1,
+            "重复对只出现一次"
+        );
+        // 健康对照：limit 大于不同对数时全部返回（1 + 10）。
+        let all = s.search_concordance("flux", Some(m), 100).unwrap();
+        assert_eq!(all.len(), 11);
+
+        // TM 段同理：同一对按 game_id 存多行时不得占满取回行数。
+        for i in 0..25 {
+            s.tm_upsert(&crate::TmNew {
+                source_lang: "en",
+                target_lang: "zh",
+                source: "warp drive",
+                norm: "warp drive",
+                norm_hash: "warp",
+                target: "曲速引擎",
+                game_id: &format!("g{i}"),
+                mod_name: Some("M"),
+                key: Some("k"),
+                quality: "final",
+                origin: "import",
+            })
+            .unwrap();
+        }
+        for i in 0..10 {
+            let src = format!("warp variant {i}");
+            s.tm_upsert(&crate::TmNew {
+                source_lang: "en",
+                target_lang: "zh",
+                source: &src,
+                norm: &src,
+                norm_hash: &format!("warp{i}"),
+                target: &format!("曲速变体{i}"),
+                game_id: "g",
+                mod_name: Some("M"),
+                key: Some("k"),
+                quality: "final",
+                origin: "import",
+            })
+            .unwrap();
+        }
+        let tm_hits = s.search_concordance("warp", Some(m), 10).unwrap();
+        assert_eq!(tm_hits.len(), 10, "TM 重复对不得饿死不同译法：{tm_hits:?}");
+        assert!(tm_hits.iter().all(|h| h.origin == "tm"));
+        assert_eq!(
+            tm_hits
+                .iter()
+                .filter(|h| h.source == "warp drive")
+                .count(),
+            1
+        );
     }
 }
