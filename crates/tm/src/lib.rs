@@ -45,37 +45,71 @@ fn spaceless_script(c: char) -> bool {
 ///
 /// 无空格文字的整句是一个长 token，直接拿去做 FTS 短语查询等于要求候选包含
 /// 整句原文，模糊召回永远零命中。这类 token 改拆成三字片段（与 trigram
-/// 索引的粒度一致）再 OR 召回，之后仍由 `score` 打分过滤；片段多于 `max`
-/// 时沿句均匀抽样，避免只覆盖句首。
+/// 索引的粒度一致）再 OR 召回，之后仍由 `score` 打分过滤。
+///
+/// 抽样预算必须按全部片段统一分配，不能每个 token 各抽 `max` 个再全局截断：
+/// 标点把无空格文本切成多个 token 时，后面的 token 会被截断整段丢掉；
+/// 英文长词占掉前面的名额时，剩下的也只是已抽样片段的前半（句首一半），
+/// 句尾永远召回不到。先定长词占用的名额，余下名额再沿全部片段均匀抽样，
+/// 保证首尾都有覆盖。
 pub fn recall_terms(text: &str, max: usize) -> Vec<String> {
-    let mut words: Vec<String> = Vec::new();
+    if max == 0 {
+        return Vec::new();
+    }
+    // (出现顺序, 词)：长词与三字片段分开收集，最后合并排序。
+    let mut words: Vec<(usize, String)> = Vec::new();
+    let mut grams: Vec<(usize, String)> = Vec::new();
+    let mut seq = 0usize;
     for t in tokens(text) {
         let chars: Vec<char> = t.chars().collect();
         if chars.len() < 3 {
             continue;
         }
         if chars.len() > 3 && chars.iter().any(|&c| spaceless_script(c)) {
-            let grams: Vec<String> = chars
-                .windows(3)
-                .map(|w| w.iter().collect::<String>())
-                .collect();
-            if grams.len() > max && max > 1 {
-                for i in 0..max {
-                    words.push(grams[i * (grams.len() - 1) / (max - 1)].clone());
-                }
-            } else {
-                words.extend(grams);
+            for w in chars.windows(3) {
+                grams.push((seq, w.iter().collect()));
+                seq += 1;
             }
         } else {
-            words.push(t);
+            words.push((seq, t));
+            seq += 1;
         }
     }
-    words.sort_by_key(|w| std::cmp::Reverse(w.chars().count()));
-    words.dedup();
+    // 长词优先：按长度降序（同长按出现顺序），去重后截断到 max。
+    words.sort_by(|a, b| {
+        b.1.chars()
+            .count()
+            .cmp(&a.1.chars().count())
+            .then(a.0.cmp(&b.0))
+    });
     let mut seen = std::collections::HashSet::new();
-    words.retain(|w| seen.insert(w.clone()));
+    words.retain(|(_, w)| seen.insert(w.clone()));
     words.truncate(max);
-    words
+
+    // 片段去重（保留首次出现），再按余下名额沿全部片段均匀抽样。
+    let mut seen = std::collections::HashSet::new();
+    grams.retain(|(_, g)| seen.insert(g.clone()));
+    let budget = max - words.len();
+    let picked: Vec<(usize, String)> = if grams.len() <= budget {
+        grams
+    } else if budget == 0 {
+        Vec::new()
+    } else if budget == 1 {
+        grams.into_iter().take(1).collect()
+    } else {
+        (0..budget)
+            .map(|i| grams[i * (grams.len() - 1) / (budget - 1)].clone())
+            .collect()
+    };
+
+    let mut out: Vec<(usize, String)> = words.into_iter().chain(picked).collect();
+    out.sort_by(|a, b| {
+        b.1.chars()
+            .count()
+            .cmp(&a.1.chars().count())
+            .then(a.0.cmp(&b.0))
+    });
+    out.into_iter().map(|(_, w)| w).collect()
 }
 
 /// 匹配度 0–101，沿用 CAT 工具的习惯：
@@ -195,6 +229,36 @@ mod tests {
             recall_terms("Open the storage bus terminal", 8),
             vec!["terminal", "storage", "open", "the", "bus"]
         );
+    }
+
+    #[test]
+    fn recall_terms_sample_grams_across_all_segments() {
+        // 标点把无空格文本切成多个 token：抽样预算按全部片段统一分配，
+        // 每一段都要有覆盖，不能只剩第一段（修复前第三、四段零覆盖）。
+        let terms = recall_terms(
+            "打开存储总线终端。查看库存数量。确认反应堆状态。检查冷却系统压力",
+            8,
+        );
+        assert_eq!(terms.len(), 8, "{terms:?}");
+        for seg in ["打开存", "库存数", "认反应", "统压力"] {
+            assert!(terms.contains(&seg.to_owned()), "{seg} in {terms:?}");
+        }
+        // 中英混排：英文长词占名额后，余下名额沿全部片段均匀抽样，
+        // 句尾片段不能被截断丢掉（修复前只剩抽样结果的前半）。
+        let mixed = recall_terms(
+            "terminal storage reactor coolant 打开存储总线终端查看库存数量确认反应堆",
+            8,
+        );
+        assert_eq!(mixed.len(), 8, "{mixed:?}");
+        assert!(mixed.contains(&"terminal".to_owned()), "{mixed:?}");
+        assert!(mixed.contains(&"反应堆".to_owned()), "{mixed:?}");
+        // 健康对照：单段无空格文本的均匀抽样与英文长词优先不变；
+        // max 为 0 返回空，max 为 1 取首个片段。
+        let single = recall_terms("打开存储总线终端以查看库存数量", 8);
+        assert!(single.contains(&"打开存".to_owned()), "{single:?}");
+        assert!(single.contains(&"存数量".to_owned()), "{single:?}");
+        assert!(recall_terms("打开存储总线终端", 0).is_empty());
+        assert_eq!(recall_terms("打开存储总线终端", 1), vec!["打开存"]);
     }
 
     #[test]
