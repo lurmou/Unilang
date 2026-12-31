@@ -208,12 +208,16 @@ fn read_json_glossary(trimmed: &str) -> Result<Vec<Term>, TermIoError> {
                 let Some(obj) = item.as_object() else {
                     continue;
                 };
+                // 别名按序取第一个非空字符串：空/纯空白别名不占位，
+                // 否则模板留下的空字段会挡住后面的有效别名（整条丢弃或译文变空）。
                 let pick = |keys: &[&str]| {
-                    keys.iter()
-                        .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
+                    keys.iter().find_map(|k| {
+                        obj.get(*k)
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
                 };
                 let Some(source) = pick(&["source", "src", "原文", "term"]) else {
                     continue;
@@ -243,18 +247,19 @@ fn read_json_glossary(trimmed: &str) -> Result<Vec<Term>, TermIoError> {
                 if let Some(t) = v.as_str() {
                     out.push(Term::new(s, t.trim()));
                 } else if let Some(obj) = v.as_object() {
-                    let target = obj
-                        .get("target")
-                        .or_else(|| obj.get("dst"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .trim();
-                    let note = obj
-                        .get("note")
-                        .or_else(|| obj.get("info"))
-                        .and_then(|x| x.as_str())
-                        .map(|x| x.trim().to_owned())
-                        .filter(|x| !x.is_empty());
+                    // 与数组形同口径：空/纯空白/非字符串的 target、note
+                    // 不挡住后面的 dst、info 别名。
+                    let pick = |keys: &[&str]| {
+                        keys.iter().find_map(|k| {
+                            obj.get(*k)
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                                .map(str::to_owned)
+                        })
+                    };
+                    let target = pick(&["target", "dst"]).unwrap_or_default();
+                    let note = pick(&["note", "info"]);
                     let mut term = Term::new(s, target);
                     term.note = note;
                     out.push(term);
@@ -345,7 +350,12 @@ pub fn read_tbx(
                 "term" => {
                     in_term = false;
                     let v = buf.trim().to_owned();
-                    if let Some(l) = &lang {
+                    // 空 term 不占位：同一 langSet 里排在前面的空/纯空白
+                    // tig 不能挡住后面真正有内容的 term，否则原文整条
+                    // 丢弃、译文变空。取第一个非空 term。
+                    if !v.is_empty()
+                        && let Some(l) = &lang
+                    {
                         if lang_is(l, &sl) && src.is_none() {
                             src = Some(v);
                         } else if lang_is(l, &tl) && tgt.is_none() {
@@ -494,6 +504,39 @@ mod tests {
     }
 
     #[test]
+    fn tbx_empty_first_term_does_not_block_later_term() {
+        // 逐形态：原文空/纯空白在前、译文空在前，都应取同语言后续的
+        // 第一个非空 term；有效 term 在前时仍取它（健康对照）；
+        // 全部为空仍整条丢弃。
+        let tbx = r#"<martif><text><body>
+<termEntry id="1">
+  <langSet xml:lang="en"><tig><term></term></tig><tig><term>Reactor</term></tig></langSet>
+  <langSet xml:lang="zh-CN"><tig><term>反应堆</term></tig></langSet>
+</termEntry>
+<termEntry id="2">
+  <langSet xml:lang="en"><tig><term>   </term></tig><tig><term>Coilgun</term></tig></langSet>
+  <langSet xml:lang="zh-CN"><tig><term></term></tig><tig><term>电磁枪</term></tig></langSet>
+</termEntry>
+<termEntry id="3">
+  <langSet xml:lang="en"><tig><term>Storage Bus</term></tig><tig><term></term></tig></langSet>
+  <langSet xml:lang="zh-CN"><tig><term>存储总线</term></tig><tig><term>总线</term></tig></langSet>
+</termEntry>
+<termEntry id="4">
+  <langSet xml:lang="en"><tig><term></term></tig></langSet>
+  <langSet xml:lang="zh-CN"><tig><term>无源</term></tig></langSet>
+</termEntry>
+</body></text></martif>"#;
+        assert_eq!(
+            read_tbx(tbx, "en", "zh-Hans").unwrap(),
+            vec![
+                Term::new("Reactor", "反应堆"),
+                Term::new("Coilgun", "电磁枪"),
+                Term::new("Storage Bus", "存储总线"),
+            ]
+        );
+    }
+
+    #[test]
     fn flexible_reads_tsv_aliases_and_json() {
         let tsv = "\u{feff}原文\t译文\t备注\nPower Core\t能源核心\t设备\n";
         let a = read_flexible(tsv).unwrap();
@@ -512,5 +555,60 @@ mod tests {
         let c = read_flexible(j_obj).unwrap();
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].target, "电磁枪");
+    }
+
+    #[test]
+    fn flexible_json_empty_alias_does_not_block_valid_alias() {
+        // 数组形：空/纯空白的首选别名不占位，后面的有效别名照常取。
+        let arr = r#"[
+            {"source":"","src":"Reactor","target":"","dst":"反应堆","note":"","info":"设备"},
+            {"source":"  ","原文":"Coilgun","target":" ","译文":"电磁枪"},
+            {"src":"","term":"Husk","dst":"","tgt":"画皮","info":" ","comment":"怪物"}
+        ]"#;
+        let a = read_flexible(arr).unwrap();
+        assert_eq!(a.len(), 3, "{a:?}");
+        assert_eq!(
+            (a[0].source.as_str(), a[0].target.as_str(), a[0].note.as_deref()),
+            ("Reactor", "反应堆", Some("设备"))
+        );
+        assert_eq!(
+            (a[1].source.as_str(), a[1].target.as_str()),
+            ("Coilgun", "电磁枪")
+        );
+        assert_eq!(
+            (a[2].source.as_str(), a[2].target.as_str(), a[2].note.as_deref()),
+            ("Husk", "画皮", Some("怪物"))
+        );
+
+        // 对象形：空/非字符串 target、note 同样不挡 dst、info。
+        let obj = r#"{
+            "Reactor": {"target":"","dst":"反应堆","note":"","info":"设备"},
+            "Coilgun": {"target":3,"dst":"电磁枪","note":null,"info":"武器"}
+        }"#;
+        let b = read_flexible(obj).unwrap();
+        assert_eq!(b.len(), 2, "{b:?}");
+        let by_src = |s: &str| b.iter().find(|t| t.source == s).unwrap();
+        assert_eq!(by_src("Reactor").target, "反应堆");
+        assert_eq!(by_src("Reactor").note.as_deref(), Some("设备"));
+        assert_eq!(by_src("Coilgun").target, "电磁枪");
+        assert_eq!(by_src("Coilgun").note.as_deref(), Some("武器"));
+
+        // 健康对照：首选别名有效时仍优先于后面的别名；全部为空的条目仍跳过，
+        // 非字符串原文别名不挡后续字符串别名（既有口径不变）。
+        let healthy = r#"[
+            {"source":"Reactor","src":"Other","target":"反应堆","dst":"别译"},
+            {"source":"","src":"  "},
+            {"source":3,"src":"Coilgun","dst":"电磁枪"}
+        ]"#;
+        let c = read_flexible(healthy).unwrap();
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert_eq!(
+            (c[0].source.as_str(), c[0].target.as_str()),
+            ("Reactor", "反应堆")
+        );
+        assert_eq!(
+            (c[1].source.as_str(), c[1].target.as_str()),
+            ("Coilgun", "电磁枪")
+        );
     }
 }

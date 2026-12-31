@@ -218,6 +218,21 @@ fn replace_token(s: &str, from: &str, to: &str) -> String {
     out
 }
 
+/// `rename.to` 会被拼进译文相对路径并在 mod 根目录下写文件，必须是安全的
+/// 相对路径片段：空值会让目录段消失（`English/Items.xml` → `/Items.xml`），
+/// `..` 段（含 Windows 会剥掉尾随点/空格的 `.. ` 等点段）会写出 mod 根目录，
+/// `\\` 是 Windows 分隔符（UNC/根相对同理），`:` 是盘符/备用数据流分隔符。
+/// 含 `/` 的多段目标（如 `locales/zh.json`）是合法形态，逐段校验。
+fn valid_rename_to(to: &str) -> bool {
+    !to.is_empty()
+        && !to.contains('\\')
+        && !to.contains(':')
+        && !to.chars().any(|c| c.is_control())
+        && to
+            .split('/')
+            .all(|seg| !seg.is_empty() && !seg.chars().all(|c| c == '.' || c == ' '))
+}
+
 fn build_globs(file: &str, pats: &[String]) -> Result<GlobSet, ProfileError> {
     let mut b = GlobSetBuilder::new();
     for p in pats {
@@ -249,6 +264,13 @@ impl Profile {
                 .ok_or_else(|| invalid(format!("未知格式 `{}`", r.format)))?;
             if r.rename.from.is_empty() || r.rename.from == r.rename.to {
                 return Err(invalid("rename.from 不能为空，且不能等于 rename.to".into()));
+            }
+            if !valid_rename_to(&r.rename.to) {
+                return Err(invalid(format!(
+                    "rename.to {:?} 不是安全的相对路径片段：不能为空，不能含 `\\`、`:` 或控制字符，\
+                     各段不能为空、不能是 `.`/`..` 一类点段",
+                    r.rename.to
+                )));
             }
             if format == FormatKind::XmlKeyed && r.target_template.is_none() {
                 return Err(invalid("xml-keyed 资源必须提供 target_template".into()));
@@ -759,6 +781,54 @@ mod tests {
             xml_root_language("<other language=\"French\">", None).as_deref(),
             Some("French")
         );
+    }
+
+    #[test]
+    fn rename_to_must_stay_inside_mod_root() {
+        // 坏形态：空、父目录段（含尾随空格/多点）、绝对与根相对、UNC、
+        // 盘符与备用数据流、空段、当前目录段都必须在加载时拒绝，
+        // 否则译文会写出 mod 根目录或落到根相对路径。
+        for bad in [
+            "",
+            "..",
+            "../evil",
+            "a/../../evil",
+            "..\\..\\evil",
+            "/abs",
+            "\\\\server\\share",
+            "C:\\evil",
+            "C:evil",
+            "evil:stream",
+            "a//b",
+            "zh/",
+            ".",
+            "a/./b",
+            ".. ",
+            "...",
+            " ",
+        ] {
+            assert!(!valid_rename_to(bad), "{bad:?} 应被拒绝");
+        }
+        // 健康形态：普通语言标记、多段相对路径、含点但不是点段的名字。
+        for good in [
+            "ChineseSimplified",
+            "locales/zh.json",
+            "zh_cn.json",
+            "zh-Hans",
+            "..foo",
+            "foo..",
+            "a/b/c",
+        ] {
+            assert!(valid_rename_to(good), "{good:?} 应被接受");
+        }
+        // 加载入口同样拒绝，而不是只靠辅助函数。
+        for to in ["..", "../evil", ""] {
+            let text = format!(
+                "id='x'\nname='x'\n[[resource]]\nformat='json'\nsource=['*']\n\
+                 rename={{from='English',to='{to}'}}\nsource_lang='en'\ntarget_lang='zh'\n"
+            );
+            assert!(Profile::from_toml("bad.toml", &text).is_err(), "to={to:?}");
+        }
     }
 
     #[test]
