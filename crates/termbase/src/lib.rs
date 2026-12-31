@@ -124,6 +124,41 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// 不用空格分词的文字（汉字、假名、泰文、老挝文、高棉文、缅文）：
+/// 整句没有词间分隔，术语在句中必然与同文字字符相邻。这类字符在
+/// Rust 里同为 alphanumeric，若按整词边界一律拦截，汉字/假名术语
+/// 在整句原文里永远命不中（译文侧 `contains` 已是子串语义、相邻
+/// 汉字算边界，原文侧须同口径）。韩文有空格分词，不在此列。
+fn spaceless_script(c: char) -> bool {
+    matches!(c,
+        '\u{3400}'..='\u{4dbf}'
+        | '\u{4e00}'..='\u{9fff}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{20000}'..='\u{2fa1f}'
+        | '\u{3040}'..='\u{30ff}'
+        | '\u{31f0}'..='\u{31ff}'
+        | '\u{ff66}'..='\u{ff9d}'
+        | '\u{0e00}'..='\u{0eff}'
+        | '\u{1780}'..='\u{17ff}'
+        | '\u{1000}'..='\u{109f}')
+}
+
+/// 命中一侧的边界是否成立：相邻字符不是词字符、是无空格文字字符，
+/// 或术语该侧边缘本身是无空格文字字符（文字系统切换即边界，如
+/// 「使用Bus终端」「open存储终端」）时成立；只有相邻与边缘同为
+/// 有空格文字的词字符（拉丁/西里尔/希腊字母、数字、下划线）时
+/// 才拦截，Busy / Bus2 / my_bus / 使用Business终端 仍不命中。
+/// 无空格文字改为子串语义后复合词内含术语也会命中（「终端」命中
+/// 「终端机」），与译文侧现有子串口径一致，是无空格文字的固有取舍。
+fn boundary_ok(adjacent: Option<char>, edge: Option<char>) -> bool {
+    match adjacent {
+        None => true,
+        Some(c) => {
+            !is_word(c) || spaceless_script(c) || edge.is_some_and(spaceless_script)
+        }
+    }
+}
+
 /// 词干变化的英文复数形态（在 -s / -es 之外补充）：
 /// - 辅音 + y → ies（Battery → Batteries、City → Cities）。元音 + y
 ///   只加 -s（Day → Days），已有 -s 模式覆盖，不生成 ies。
@@ -326,8 +361,14 @@ impl Matcher {
             let Some((s, e)) = orig_range(m.start(), m.end()) else {
                 continue;
             };
-            let before_ok = text[..s].chars().next_back().is_none_or(|c| !is_word(c));
-            let after_ok = text[e..].chars().next().is_none_or(|c| !is_word(c));
+            let before_ok = boundary_ok(
+                text[..s].chars().next_back(),
+                text[s..e].chars().next(),
+            );
+            let after_ok = boundary_ok(
+                text[e..].chars().next(),
+                text[s..e].chars().next_back(),
+            );
             if !before_ok || !after_ok {
                 continue;
             }
@@ -610,6 +651,60 @@ mod tests {
         // 针首/尾是非词字符时该侧不要求边界，健康形态不变。
         let mt = m(vec![Term::new("Language", "C++"), Term::new("Runtime", ".NET")]);
         assert!(check(&mt, "Language Runtime", "C++ 与 x.NET").is_empty());
+    }
+
+    #[test]
+    fn find_spaceless_script_terms_in_sentence() {
+        // 修复前：is_word 把汉字/假名/泰文都算词字符，整词边界过滤
+        // 使无空格文字术语在整句里永远命不中，术语注入与合规检查
+        // 静默漏报；译文侧 contains 却已认「使用Bus终端」，两侧不对称。
+        let mt = m(vec![Term::new("存储终端", "storage terminal")]);
+        for src in [
+            "存储终端已打开",
+            "请打开存储终端",
+            "打开存储终端查看库存",
+            // 健康形态不变：标点相邻、孤立出现原本就命中。
+            "「存储终端」",
+            "存储终端。",
+            "存储终端",
+            // 文字系统切换即边界。
+            "open存储终端",
+            "存储终端2",
+        ] {
+            assert_eq!(mt.find(src).len(), 1, "{src}");
+        }
+        // 合规检查随之恢复：原文句中出现术语、译文没用规定译法要报。
+        let v = check(&mt, "打开存储终端查看库存", "open the terminal");
+        assert_eq!(v.len(), 1);
+        assert!(matches!(v[0], Violation::Missing { .. }));
+        assert!(check(&mt, "打开存储终端查看库存", "storage terminal").is_empty());
+
+        // 英文术语嵌在汉字句中同样命中（与译文侧同口径）。
+        let mt = m(vec![Term::new("Bus", "总线")]);
+        for src in ["使用Bus终端", "Bus终端", "使用Bus", "Connect Bus now"] {
+            assert_eq!(mt.find(src).len(), 1, "{src}");
+        }
+        // 健康对照：有空格文字的词内子串仍拦截，放宽不能连带放过
+        // 相邻的拉丁字母/数字/下划线那一侧。
+        for src in ["Busy", "Bus2", "my_bus", "使用Business终端", "Busé"] {
+            assert!(mt.find(src).is_empty(), "{src}");
+        }
+
+        // 假名后接助词、泰文/老挝文/高棉文/缅文整句同理。
+        for (term, src) in [
+            ("ストレージ", "ストレージを開く"),
+            ("เทอร์มินัล", "เปิดเทอร์มินัล"),
+            ("ສະຖານີ", "ເປີດສະຖານີ"),
+            ("ស្ថានីយ", "បើកស្ថានីយ"),
+            ("ဂိတ်", "ဂိတ်ကိုဖွင့်"),
+        ] {
+            let mt = m(vec![Term::new(term, "terminal")]);
+            assert_eq!(mt.find(src).len(), 1, "{term} in {src}");
+        }
+
+        // 子串语义的固有取舍：复合词内含术语也命中，与译文侧一致。
+        let mt = m(vec![Term::new("终端", "terminal")]);
+        assert_eq!(mt.find("终端机已启动").len(), 1);
     }
 
     #[test]
