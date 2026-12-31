@@ -5468,6 +5468,7 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "thiserror 2.0.24",
+ "unilang-core",
  "unilang-formats",
  "unilang-sync",
 ]

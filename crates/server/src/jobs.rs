@@ -118,19 +118,6 @@ pub enum JobKind {
     },
 }
 
-/// mod 名字里只留字母数字和 `-_`，用作导出目录名。
-fn safe_name(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
 fn exports_dir(paths: &Paths) -> PathBuf {
     paths
         .backups
@@ -844,7 +831,8 @@ fn run(
             } else {
                 let dir = match out {
                     Some(o) => PathBuf::from(o),
-                    None => exports_dir(paths).join(safe_name(&m.name)),
+                    None => exports_dir(paths)
+                        .join(ops::deliver::export_dir_name(&m.name, *mod_id)),
                 };
                 ops::deliver::MirrorOut::Dir(dir)
             };
@@ -887,7 +875,7 @@ fn run(
                 Some(o) => PathBuf::from(o),
                 None => exports_dir(paths)
                     .join("paratranz")
-                    .join(safe_name(&m.name)),
+                    .join(ops::deliver::export_dir_name(&m.name, *mod_id)),
             };
             let r = ops::paratranz::export(store, *mod_id, &dir)?;
             let mut v: Vec<String> = r

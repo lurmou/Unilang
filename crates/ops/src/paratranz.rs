@@ -78,6 +78,25 @@ fn unique_pt_path(used: &mut std::collections::HashSet<String>, source_path: &st
     unreachable!()
 }
 
+/// 导出相对路径的规范化：按 `/` 与 `\\` 切段，丢掉空段与 `.`/`..`
+/// （段尾的点与空格先剥掉后 `..` 自然成空段），每段再剥掉尾随的
+/// 点与空格——Windows 创建文件/目录时会剥掉段尾的 ASCII 点与空格，
+/// `Texts.` 与 `Texts` 在磁盘上是同一个目录。规范化必须在挑唯一名
+/// 之前做：先挑名再过滤，`Texts/./English.xml` 与 `Texts/English.xml`
+/// 挑到的是两个不同的名字，过滤后却落到同一个文件上互相覆盖。
+fn sanitize_rel(source_path: &str) -> String {
+    let segs: Vec<&str> = source_path
+        .split(['/', '\\'])
+        .map(|s| s.trim_end_matches(['.', ' ']))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.is_empty() {
+        "unnamed".to_owned()
+    } else {
+        segs.join("/")
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExportReport {
     pub files: Vec<(PathBuf, usize)>,
@@ -106,10 +125,10 @@ pub fn export(store: &Store, mod_id: i64, out: &Path) -> Result<ExportReport> {
         if items.is_empty() {
             continue;
         }
-        // source_path 来自 mod 结构，`..` 之类片段不能让导出写到 out 外面。
-        let path = unique_pt_path(&mut used, &r.source_path)
+        // source_path 来自 mod 结构，先规范化再挑唯一名（见 sanitize_rel）：
+        // `..` 之类片段不能让导出写到 out 外面，异写法也不能互相覆盖。
+        let path = unique_pt_path(&mut used, &sanitize_rel(&r.source_path))
             .split('/')
-            .filter(|s| !matches!(*s, "" | "." | ".."))
             .fold(out.to_path_buf(), |a, s| a.join(s));
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("创建 {}", dir.display()))?;
@@ -586,5 +605,64 @@ mod tests {
         }
         keys.sort();
         assert_eq!(keys, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn export_odd_path_spellings_do_not_overwrite() {
+        // 修复前：唯一名在未规范化的 source_path 上挑，`./`、`//` 等异写法
+        // 挑到不同名字、过滤后却落到同一文件，后写覆盖先写；
+        // `Texts.` 在 Windows 上与 `Texts` 是同一目录，同样覆盖。
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_game("g", "G").unwrap();
+        let m = s.upsert_mod("g", "M", "root").unwrap();
+        for (path, key, src) in [
+            ("Texts/English.xml", "a", "Suit"),
+            ("Texts/./English.xml", "b", "Helmet"),
+            ("Texts//English.xml", "c", "Bed"),
+            ("Texts./English.xml", "d", "Door"),
+            ("Texts/sub/../English.xml", "e", "Lamp"),
+            // 健康对照：正常路径的导出名不变。
+            ("Texts/French.xml", "f", "Chaise"),
+        ] {
+            let r = s
+                .upsert_resource(m, 0, "xml", path, path, "en", "zh-Hans")
+                .unwrap();
+            s.insert_unit(r, 0, key, src, "h").unwrap();
+        }
+        let out = d.path().join("pt");
+        let rep = export(&s, m, &out).unwrap();
+        assert_eq!(rep.files.len(), 6);
+        let mut names: Vec<String> = rep
+            .files
+            .iter()
+            .map(|(p, _)| {
+                p.strip_prefix(&out)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "Texts/English (2).json",
+                "Texts/English (3).json",
+                "Texts/English.json",
+                "Texts/English.xml.json",
+                "Texts/French.json",
+                "Texts/sub/English.json",
+            ]
+        );
+        // 六份内容都在，没有被覆盖掉的。
+        let mut keys = Vec::new();
+        for (p, _) in &rep.files {
+            let v: Value =
+                serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+            keys.push(v[0]["key"].as_str().unwrap().to_owned());
+        }
+        keys.sort();
+        assert_eq!(keys, ["a", "b", "c", "d", "e", "f"]);
     }
 }
