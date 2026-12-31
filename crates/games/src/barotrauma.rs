@@ -297,16 +297,14 @@ impl GameMeta for BarotraumaMeta {
 }
 
 /// Barotrauma 的语言名 → 规范标签。
+///
+/// 与全仓同一口径委托 `unilang_core::lang::canonical`（架构文档：语言标签
+/// 统一用 canonical），不在这里维护第二张小表：此前只认六种语言名，
+/// `German`/`French` 等本体语言名原样小写保留、代码形态 `zh-Hans`/`pt-BR`
+/// 也被小写化，与调用方 canonical 后的 `de`/`fr`/`zh-Hans`/`pt-BR` 永远
+/// 对不上，个人模式的源/目标文件筛选与官译导入会整批漏掉这些文本。
 pub fn lang_tag(name: &str) -> String {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "english" => "en".into(),
-        "simplified chinese" | "chinese simplified" | "schinese" => "zh-Hans".into(),
-        "traditional chinese" | "chinese traditional" | "tchinese" => "zh-Hant".into(),
-        "japanese" => "ja".into(),
-        "korean" => "ko".into(),
-        "russian" => "ru".into(),
-        other => other.to_owned(),
-    }
+    unilang_core::lang::canonical(name)
 }
 
 struct Package {
@@ -1023,7 +1021,7 @@ mod tests {
         };
         w(
             "Content/ContentPackages/Vanilla.xml",
-            "<contentpackage name=\"Vanilla\" corepackage=\"true\" gameversion=\"1.15.33.2\">\n  <Text file=\"Content/Texts/English.xml\" />\n  <Text file=\"Content/Texts/Chinese.xml\" />\n</contentpackage>",
+            "<contentpackage name=\"Vanilla\" corepackage=\"true\" gameversion=\"1.15.33.2\">\n  <Text file=\"Content/Texts/English.xml\" />\n  <Text file=\"Content/Texts/Chinese.xml\" />\n  <Text file=\"Content/Texts/German.xml\" />\n</contentpackage>",
         );
         w(
             "Content/Texts/English.xml",
@@ -1032,6 +1030,10 @@ mod tests {
         w(
             "Content/Texts/Chinese.xml",
             "<infotexts language=\"Simplified Chinese\"><v.k>本</v.k></infotexts>",
+        );
+        w(
+            "Content/Texts/German.xml",
+            "<infotexts language=\"German\"><v.k>本</v.k></infotexts>",
         );
         w(
             "LocalMods/A/filelist.xml",
@@ -1088,6 +1090,16 @@ mod tests {
                     lang: "zh-Hans".into()
                 },
             ]
+        );
+        // 本体德语文本的 language="German" 须归一成 de，
+        // 否则与调用方 canonical 后的源/目标标签对不上、整批漏检。
+        assert!(
+            mods[0]
+                .texts
+                .iter()
+                .any(|t| t.rel == "Content/Texts/German.xml" && t.lang == "de"),
+            "{:?}",
+            mods[0].texts
         );
         assert_eq!(mods[0].root, d.path());
         assert_eq!(g.game_version.as_deref(), Some("1.15.33.2"));
@@ -1147,6 +1159,51 @@ mod tests {
         let b = g.pack_text_path(&mods[2], "Loc/English.xml");
         assert_eq!(a, "Texts/001_Mod_A/Texts_English.xml");
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn lang_tag_matches_canonical_for_all_name_and_code_forms() {
+        // 修复前：lang_tag 只认六种语言名，其余名称原样小写保留，
+        // 代码形态还会被小写化，与 canonical 的输出对不上。
+        for (name, want) in [
+            // 此前漏掉的语言名（本体/Steam 语言名全集与 canonical 同表）。
+            ("German", "de"),
+            ("French", "fr"),
+            ("Spanish", "es"),
+            ("Polish", "pl"),
+            ("Turkish", "tr"),
+            ("Italian", "it"),
+            ("Portuguese Brazil", "pt-BR"),
+            ("Brazilian", "pt-BR"),
+            ("Ukrainian", "uk"),
+            ("Czech", "cs"),
+            ("Swedish", "sv"),
+            ("Koreana", "ko"),
+            // 无分隔/下划线连写的中文名。
+            ("SimplifiedChinese", "zh-Hans"),
+            ("ChineseSimplified", "zh-Hans"),
+            ("simplified_chinese", "zh-Hans"),
+            ("TraditionalChinese", "zh-Hant"),
+            // 代码形态：规范大小写与地区归一，不再被小写化。
+            ("zh-Hans", "zh-Hans"),
+            ("zh-CN", "zh-Hans"),
+            ("zh-TW", "zh-Hant"),
+            ("pt-BR", "pt-BR"),
+            ("en-US", "en"),
+            ("de-DE", "de"),
+            // 健康对照：此前已认的六种与未知语言不变。
+            ("English", "en"),
+            ("Simplified Chinese", "zh-Hans"),
+            ("Traditional Chinese", "zh-Hant"),
+            ("Japanese", "ja"),
+            ("Korean", "ko"),
+            ("Russian", "ru"),
+            ("Klingon", "klingon"),
+            ("", ""),
+        ] {
+            assert_eq!(lang_tag(name), want, "{name}");
+            assert_eq!(lang_tag(name), unilang_core::lang::canonical(name), "{name}");
+        }
     }
 
     #[test]

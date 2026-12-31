@@ -114,13 +114,18 @@ impl State {
             0
         } else {
             let want = unilang_core::lang::canonical(declared);
-            let exact = tu
-                .tuvs
-                .iter()
-                .position(|(l, _)| unilang_core::lang::canonical(l) == want);
+            // 空 seg 不占源位：排在前面的空源 tuv 不能挡住同语言后面
+            // 有内容的 tuv，否则整条 tu 被静默丢弃。精确与前缀两档
+            // 都只在非空候选里选，精确优先的口径不变。
+            let exact = tu.tuvs.iter().position(|(l, s)| {
+                !s.is_empty() && unilang_core::lang::canonical(l) == want
+            });
             // 归一后仍不等时退到前缀关系（de 与 de-AT、pt 与 pt-BR）；
             // 精确命中优先，所以 pt 与 pt-BR 同时存在时不会误选。
-            let prefix = tu.tuvs.iter().position(|(l, _)| {
+            let prefix = tu.tuvs.iter().position(|(l, s)| {
+                if s.is_empty() {
+                    return false;
+                }
                 let c = unilang_core::lang::canonical(l);
                 c.starts_with(&format!("{want}-")) || want.starts_with(&format!("{c}-"))
             });
@@ -401,6 +406,48 @@ mod tests {
         assert!(u.is_empty());
         // 源 seg 为空不生成条目（与空译文对称）。
         let u = read(&tmx(Some("en"), "", &[("en", ""), ("zh", "你好")])).unwrap();
+        assert!(u.is_empty());
+    }
+
+    #[test]
+    fn empty_first_source_tuv_does_not_block_later_source() {
+        // 空的精确源在前、有效精确源在后：取有效者，不整条丢弃。
+        let u = read(&tmx(
+            Some("en"),
+            "",
+            &[("en", ""), ("en", "Reactor"), ("zh", "反应堆")],
+        ))
+        .unwrap();
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].source, "Reactor");
+        // 空的精确源在前、只有地区变体有内容：退到前缀候选。
+        // 用 pt/pt-BR 测这一档：canonical 保留两者的区分（en-GB、
+        // de-AT 会被归一成 en、de，走的是精确档而非前缀档）。
+        let u = read(&tmx(
+            Some("pt"),
+            "",
+            &[("pt", ""), ("pt-BR", "Reator"), ("zh", "反应堆")],
+        ))
+        .unwrap();
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].source_lang, "pt-BR");
+        assert_eq!(u[0].source, "Reator");
+        // 健康对照：有效精确源仍优先于排在前面的地区变体；
+        // 源候选全部为空仍整条跳过。
+        let u = read(&tmx(
+            Some("pt"),
+            "",
+            &[("pt-BR", "Reator BR"), ("pt", "Reator"), ("zh", "反应堆")],
+        ))
+        .unwrap();
+        assert_eq!(u[0].source_lang, "pt");
+        assert_eq!(u[0].source, "Reator");
+        let u = read(&tmx(
+            Some("en"),
+            "",
+            &[("en", ""), ("en-GB", ""), ("zh", "反应堆")],
+        ))
+        .unwrap();
         assert!(u.is_empty());
     }
 
