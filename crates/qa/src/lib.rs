@@ -348,7 +348,9 @@ fn find_foreign_residual(source: &str, target: &str, pats: &[Regex]) -> Option<S
     }
     let mut cleaned = target.to_owned();
     for re in pats {
-        cleaned = re.replace_all(&cleaned, " ").into_owned();
+        // 占位符是断行符：换成哨兵而不是空格，否则它与周围空格拼成的
+        // 纯空白间隔会被下面的分词当作普通标点间隔、不再断行。
+        cleaned = re.replace_all(&cleaned, "\u{1}").into_owned();
     }
     let is_word_char = |c: char| c.is_ascii_alphanumeric() || c == '\'' || c == '-';
     let src_words: Vec<String> = source
@@ -367,9 +369,31 @@ fn find_foreign_residual(source: &str, target: &str, pats: &[Regex]) -> Option<S
             .or_default()
             .push(i);
     }
+    // 按词的字节区间分词，再看相邻词之间的间隔决定是否断行。不能用
+    // split 逐分隔符切：连续分隔符（`, `、双空格、`: `）产生的空串
+    // 会把 run 冲掉，残留短语连原文标点一起抄过来反而检不出。间隔
+    // 里只有标点/空白时不断行；间隔含字母（中文、假名、西里尔字母
+    // 等已译文本）或占位符哨兵时断行，被中文隔开的碎片不拼成一条。
+    // 单字母、数字、全大写缩写词本身仍是断行符，与此前一致。
     let mut runs: Vec<Vec<&str>> = Vec::new();
     let mut run: Vec<&str> = Vec::new();
-    for raw in cleaned.split(|c: char| !is_word_char(c)) {
+    let mut last_end: Option<usize> = None;
+    let mut tokens: Vec<(usize, usize)> = Vec::new();
+    let mut token_start: Option<usize> = None;
+    for (i, c) in cleaned.char_indices() {
+        if is_word_char(c) {
+            if token_start.is_none() {
+                token_start = Some(i);
+            }
+        } else if let Some(s) = token_start.take() {
+            tokens.push((s, i));
+        }
+    }
+    if let Some(s) = token_start {
+        tokens.push((s, cleaned.len()));
+    }
+    for (start, end) in tokens {
+        let raw = &cleaned[start..end];
         let letters = raw.chars().filter(|c| c.is_ascii_alphabetic()).count();
         let all_upper = letters > 0
             && raw
@@ -377,10 +401,19 @@ fn find_foreign_residual(source: &str, target: &str, pats: &[Regex]) -> Option<S
                 .filter(|c| c.is_ascii_alphabetic())
                 .all(|c| c.is_ascii_uppercase());
         if letters >= 2 && !all_upper {
+            if !run.is_empty()
+                && let Some(prev) = last_end
+                && cleaned[prev..start]
+                    .chars()
+                    .any(|c| c.is_alphabetic() || c == '\u{1}')
+            {
+                runs.push(std::mem::take(&mut run));
+            }
             run.push(raw);
         } else if !run.is_empty() {
             runs.push(std::mem::take(&mut run));
         }
+        last_end = Some(end);
     }
     if !run.is_empty() {
         runs.push(run);
@@ -796,6 +829,67 @@ mod tests {
             None
         );
         assert_eq!(find_foreign_residual(src, "警告：反应堆核心现在过热。", &[]), None);
+    }
+
+    #[test]
+    fn foreign_residual_survives_punctuation_gaps_but_not_translated_gaps() {
+        // 残留短语连原文标点一起抄过来时，词间是连续分隔符（逗号+空格、
+        // 双空格、冒号+空格、句号+换行）：此前 split 产生的空串把 run
+        // 冲成两段、各不足四词，整段残留漏检。
+        let src = "Warning: the reactor core, is overheating badly today.";
+        for tgt in [
+            "警告：the reactor core, is overheating badly 今天。",
+            "警告：the  reactor core is overheating badly 今天。",
+            "警告：the reactor: core is overheating badly 今天。",
+            "警告：the reactor core.\nis overheating badly 今天。",
+        ] {
+            assert_eq!(
+                find_foreign_residual(src, tgt, &[]).as_deref(),
+                Some("the reactor core is overheating badly"),
+                "{tgt}"
+            );
+        }
+        // 健康对照：无标点、单个分隔符的既有形态结果不变。
+        for tgt in [
+            "警告：the reactor core is overheating badly 今天。",
+            "警告：the reactor core,is overheating badly 今天。",
+        ] {
+            assert_eq!(
+                find_foreign_residual(src, tgt, &[]).as_deref(),
+                Some("the reactor core is overheating badly"),
+                "{tgt}"
+            );
+        }
+        // 被已译文本隔开的碎片不拼成一条：两段各两词、拼起来正好是
+        // 原文四词序列，也不能报。西里尔字母间隔同理。
+        assert_eq!(
+            find_foreign_residual(src, "警告 the reactor 警告 core is 今天。", &[]),
+            None
+        );
+        assert_eq!(
+            find_foreign_residual(src, "警告 the reactor ядро core is 今天。", &[]),
+            None
+        );
+        // 占位符仍是断行符：占位符两侧的碎片不合并。
+        let pats = vec![Regex::new(r"\{[a-z]+\}").unwrap()];
+        assert_eq!(
+            find_foreign_residual(src, "警告 the reactor {name} core is 今天。", &pats),
+            None
+        );
+        // 健康对照：三词短语与全大写断行不变。
+        assert_eq!(
+            find_foreign_residual(src, "警告 Alpha the reactor core 现在。", &[]),
+            None
+        );
+        assert_eq!(
+            find_foreign_residual(
+                "Warning: the reactor core is overheating right now.",
+                "警告 HUD the reactor core is overheating 现在。",
+                &[]
+            )
+            .as_deref(),
+            Some("the reactor core is overheating")
+        );
     }
 
     #[test]
