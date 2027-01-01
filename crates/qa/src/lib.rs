@@ -147,10 +147,16 @@ fn fmt_diff(src: &BTreeMap<String, usize>, tgt: &BTreeMap<String, usize>) -> Str
 }
 
 fn is_invisible_or_ctrl(c: char) -> bool {
+    // U+2060 WORD JOINER 与已收的 U+FEFF 同属零宽格式符（FEFF 的
+    // 现代替代），漏收会让它成为唯一能混进译文的零宽字符。控制符
+    // 用 char::is_control 的 Cc 全集（00-1F + 7F-9F）：此前只认
+    // <0x20，DEL 与 C1 区（NEL、CSI 等）全漏，check 不报、autofix
+    // 不剔。双向控制符（202A-202E、2066-2069、200E/200F）不在此列：
+    // RTL 译文有合法用途，收紧须单独决策。
     matches!(
         c,
-        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{00AD}'
-    ) || ((c as u32) < 0x20 && !matches!(c, '\n' | '\r' | '\t'))
+        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}'
+    ) || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
 /// 译文相对原文多出的不可见字符（按字符取多重集差，码点升序）。
@@ -905,6 +911,10 @@ mod tests {
             e("extra-zwsp", "a\u{200D}b", 6),
             e("more-same", "a\u{200B}b", 7),
             e("nul", "hy\u{00AD}phen", 8),
+            e("wj", "Oxygen", 9),
+            e("del-c1", "Oxygen", 10),
+            e("wj-same", "a\u{2060}b", 11),
+            e("wj-more", "a\u{2060}b", 12),
         ];
         let tgt = vec![
             e("same-zwj", "船员 \u{1F468}\u{200D}\u{1F469}", 1),
@@ -915,6 +925,10 @@ mod tests {
             e("extra-zwsp", "甲\u{200D}乙\u{200B}\u{200B}\u{200B}", 6),
             e("more-same", "甲\u{200B}乙\u{200B}丙\u{200B}", 7),
             e("nul", "连\u{0000}字", 8),
+            e("wj", "氧\u{2060}气", 9),
+            e("del-c1", "氧\u{007F}气\u{0085}体\u{009B}", 10),
+            e("wj-same", "甲\u{2060}乙", 11),
+            e("wj-more", "甲\u{2060}乙\u{2060}丙", 12),
         ];
         let f = check(&src, &tgt, &[], &[], None, Options::default());
         let keys: Vec<_> = f
@@ -924,7 +938,10 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            vec!["extra-bel", "bel-only", "extra-zwsp", "more-same", "nul"]
+            vec![
+                "extra-bel", "bel-only", "extra-zwsp", "more-same", "nul", "wj", "del-c1",
+                "wj-more",
+            ]
         );
         let detail = |key: &str| {
             f.iter()
@@ -971,12 +988,15 @@ mod tests {
             ("a\u{200B}b", "甲\u{200B}乙\u{200B}丙\u{200B}", "甲\u{200B}乙丙"),
             ("hy\u{00AD}phen", "连\u{0000}字", "连字"),
             ("Oxygen", "氧\u{200B}气", "氧气"),
+            ("Oxygen", "氧\u{2060}气\u{007F}\u{0085}\u{009B}", "氧气"),
+            ("a\u{2060}b", "甲\u{2060}乙\u{2060}丙", "甲\u{2060}乙丙"),
         ] {
             assert_eq!(autofix(src, tgt).as_deref(), Some(want), "{src:?} / {tgt:?}");
         }
         // 健康对照：同字符同数量、译文更少都不动。
         assert_eq!(autofix("a\u{200B}b", "甲\u{200B}乙"), None);
         assert_eq!(autofix("a\u{200B}\u{200B}b", "甲\u{200B}乙"), None);
+        assert_eq!(autofix("a\u{2060}b", "甲\u{2060}乙"), None);
     }
 
     #[test]
