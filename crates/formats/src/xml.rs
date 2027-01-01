@@ -56,14 +56,14 @@ pub(crate) fn parse(text: &str) -> Result<XmlDoc, FormatError> {
     let mut spans = Vec::new();
     let mut root_end = None;
     let mut root_empty = None;
-    // 元素栈：true 表示透明容器（或根）。
-    let mut stack: Vec<bool> = Vec::new();
+    // 元素栈：(是否透明容器或根, 元素名)。名字用于 EOF 未闭合时定位残缺处。
+    let mut stack: Vec<(bool, String)> = Vec::new();
     let mut open: Option<Open> = None;
     // 根元素本身是 <Override> 时，其子条目在游戏里同样是覆盖条目。
     let mut root_is_override = false;
     let mut seen = HashSet::new();
     // 当前位置能否开始一个条目：在根里、且根到这里之间全是透明容器。
-    let entry_level = |stack: &[bool]| !stack.is_empty() && stack.iter().all(|c| *c);
+    let entry_level = |stack: &[(bool, String)]| !stack.is_empty() && stack.iter().all(|c| c.0);
 
     let syntax = |pos: usize, msg: String| FormatError::Syntax {
         line: line_of(text, pos + off),
@@ -81,15 +81,15 @@ pub(crate) fn parse(text: &str) -> Result<XmlDoc, FormatError> {
                 let name = e.name().into_inner();
                 if let Some(o) = open.as_mut() {
                     o.nested = true;
-                    stack.push(false);
+                    stack.push((false, name.to_owned()));
                 } else if stack.is_empty() || (entry_level(&stack) && is_container(name)) {
                     // 根元素，或根下的透明容器。
                     if stack.is_empty() {
                         root_is_override = is_container(name);
                     }
-                    stack.push(true);
+                    stack.push((true, name.to_owned()));
                 } else if entry_level(&stack) {
-                    stack.push(false);
+                    stack.push((false, name.to_owned()));
                     open = Some(Open {
                         key: name.to_owned(),
                         // 栈里除根外还有透明容器（或根本身是 Override）即覆盖条目。
@@ -101,7 +101,7 @@ pub(crate) fn parse(text: &str) -> Result<XmlDoc, FormatError> {
                         comment: false,
                     });
                 } else {
-                    stack.push(false);
+                    stack.push((false, name.to_owned()));
                 }
             }
             Event::End(_) => {
@@ -186,6 +186,19 @@ pub(crate) fn parse(text: &str) -> Result<XmlDoc, FormatError> {
             Event::Eof => break,
             _ => {}
         }
+    }
+
+    // quick-xml 在 EOF 时不校验元素是否全部闭合：根/容器/条目未闭合的截断
+    // 文件会静默返回部分条目，未闭合条目连 skipped 都不进。导入侧据此把
+    // 缺失条目标 obsolete、导出侧产出残缺文件，故此处必须报错。
+    if let Some((_, name)) = stack.last() {
+        return Err(syntax(
+            body.len(),
+            format!(
+                "文件结束时元素 <{name}> 未闭合（共 {} 个未闭合元素），文件可能被截断",
+                stack.len()
+            ),
+        ));
     }
 
     Ok(XmlDoc {
@@ -585,6 +598,62 @@ mod tests {
     fn reports_syntax_line() {
         let err = parse("<r>\n<a>x</b>\n</r>").err().unwrap();
         assert!(matches!(err, FormatError::Syntax { line: 2, .. }), "{err}");
+    }
+
+    #[test]
+    fn rejects_truncated_unclosed_elements() {
+        // 元素层级未闭合（quick-xml EOF 不报错）：一律 Syntax，不得静默收部分条目。
+        for src in [
+            "<r><a>1</a>",                       // 根未闭合
+            "<r><a>1</a><b>par",                 // 条目未闭合
+            "<r><Override><a>1</a>",             // 容器未闭合
+            "<r><a><x>1</x>",                    // 嵌套条目未闭合
+            "<r><a><![CDATA[x]]>",               // CDATA 闭合但条目未闭合
+            "\u{feff}<?xml version=\"1.0\"?>\n<r>\n<a>1</a>", // BOM+声明后截断
+        ] {
+            let err = parse(src).err().unwrap();
+            assert!(matches!(err, FormatError::Syntax { .. }), "{src}: {err}");
+        }
+        // 错误定位到 EOF 行、报出最内层未闭合元素名。
+        let err = parse("<r>\n<a>1</a>\n<b>par").err().unwrap();
+        assert!(matches!(err, FormatError::Syntax { line: 3, .. }), "{err}");
+        assert!(err.to_string().contains("<b>"), "{err}");
+        // write 对截断文件更新已有 key 也必须报错，而非 splice 成功。
+        assert!(matches!(
+            write("<r><a>1</a>", &[("a".into(), "2".into())]),
+            Err(FormatError::Syntax { .. })
+        ));
+        // 回归锁定：标签内部截断本就报错（quick-xml），不得被新检查掩盖。
+        for src in ["<r><a", "<r><a k=\"x", "<r><!-- x", "<r><a><![CDATA[x"] {
+            assert!(
+                matches!(parse(src), Err(FormatError::Syntax { .. })),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn closed_forms_still_parse() {
+        // 健康对照：闭合形态不得误报。
+        for (src, want) in [
+            ("<r><a>1</a></r>", vec![("a", "1")]),
+            ("<r></r>", vec![]),
+            ("<r><a></a><b/></r>", vec![("a", ""), ("b", "")]),
+            ("<infotexts/>", vec![]),
+            ("<infotexts language=\"English\"/>", vec![]),
+            (
+                "<r><Override><a>1</a></Override></r>\n<!-- tail -->\n",
+                vec![("a", "1")],
+            ),
+            (
+                "<r note=\"a > b\"><a>x &amp; &lt;y&gt;</a></r>",
+                vec![("a", "x & <y>")],
+            ),
+        ] {
+            let d = parse(src).unwrap();
+            assert_eq!(kv(&d.parsed), want, "{src}");
+        }
+        assert_eq!(parse(SAMPLE).unwrap().parsed.entries.len(), 4);
     }
 }
 
