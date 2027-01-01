@@ -227,8 +227,25 @@ pub fn import_tmx(store: &mut Store, text: &str, game_id: &str) -> Result<(usize
     })
 }
 
+/// TMX 导出语言校验：空、`und`（含 `und-*`）与 `*all*` 都不是可导出的具体语言。
+/// TMX 1.4b 的 header `srclang` 须为语言代码（`*all*` 表示任意语言作源，与本导出
+/// 单一源语言、逐条写 `xml:lang` 的形态不符）；空串与 `und` 写出的文件导入侧
+/// 匹配不到任何条目，只会得到「导出成功、内容为空/不可用」的假象。校验在查库与
+/// 写文件之前失败（见 issue #170 第 4 条；导入侧处理仍待实机验证队列消化）。
+fn validate_export_lang(role: &str, lang: &str) -> Result<()> {
+    let primary = lang.split('-').next().unwrap_or_default();
+    if lang.is_empty() || primary == "und" || lang == "*all*" {
+        anyhow::bail!(
+            "TMX 导出{role}语言无效：`{lang}`（须为具体语言代码，不能为空、und 或 *all*）"
+        );
+    }
+    Ok(())
+}
+
 pub fn export_tmx(store: &Store, source_lang: &str, target_lang: &str) -> Result<(String, usize)> {
     let (sl, tl) = (canonical(source_lang), canonical(target_lang));
+    validate_export_lang("源", &sl)?;
+    validate_export_lang("目标", &tl)?;
     let hits = store.tm_all(&sl, &tl)?;
     let units: Vec<_> = hits
         .iter()
@@ -357,5 +374,36 @@ mod tests {
         );
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].hit.source, "src-5");
+    }
+
+    #[test]
+    fn export_tmx_rejects_placeholder_langs() {
+        let store = Store::open_in_memory().unwrap();
+        // 空/纯空白、und（含大小写与地区后缀）、*all* 作源或目标都须在写文件前报错，
+        // 不能写出 srclang 为空/占位、导入侧匹配不到条目的文件。
+        for (src, tgt) in [
+            ("", "zh-Hans"),
+            ("  ", "zh-Hans"),
+            ("und", "zh-Hans"),
+            ("UND", "zh-Hans"),
+            ("und-US", "zh-Hans"),
+            ("*all*", "zh-Hans"),
+            ("en", ""),
+            ("en", " "),
+            ("en", "und"),
+            ("en", "*all*"),
+        ] {
+            assert!(
+                export_tmx(&store, src, tgt).is_err(),
+                "src={src:?} tgt={tgt:?} 应报错"
+            );
+        }
+        // 健康对照：具体语言对照常导出（空库导出 0 条、header srclang 为源语言）。
+        let (xml, n) = export_tmx(&store, "en", "zh-Hans").unwrap();
+        assert_eq!(n, 0);
+        assert!(xml.contains("srclang=\"en\""), "{xml}");
+        // 地区后缀与未知语言标签不被误拒（canonical 归一后仍是具体语言）。
+        assert!(export_tmx(&store, "en-US", "pt-BR").is_ok());
+        assert!(export_tmx(&store, "sr-Latn", "zh-Hant").is_ok());
     }
 }
