@@ -21,6 +21,31 @@ struct Doc {
     file_end: usize,
 }
 
+/// 引号值后跟行内注释时，返回引号内部的结束位置（相对 `trimmed_val`）。
+///
+/// 只认无歧义形态：开头的双引号有配对的未转义闭引号，且闭引号之后
+/// 只有空白或 `;`/`#` 注释。未引号值的行内注释不处理——`;`/`#` 可能
+/// 是译文正文的一部分；闭引号后跟其他文本时也不处理，保持旧口径。
+fn quoted_inner_end(trimmed_val: &str) -> Option<usize> {
+    let bytes = trimmed_val.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => {
+                let tail = trimmed_val[i + 1..].trim();
+                return (tail.is_empty() || tail.starts_with(';') || tail.starts_with('#'))
+                    .then_some(i);
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 fn parse_doc(text: &str) -> Result<Doc, FormatError> {
     let mut parsed = Parsed::default();
     let mut value_ranges: HashMap<String, (Range<usize>, bool)> = HashMap::new();
@@ -84,17 +109,23 @@ fn parse_doc(text: &str) -> Result<Doc, FormatError> {
         let lead_ws = val_slice.len() - val_slice.trim_start().len();
         let trimmed_val = val_slice.trim();
         let val_abs_start = line_start + eq_rel + 1 + lead_ws;
-        let (range, quoted, value) =
-            if trimmed_val.len() >= 2 && trimmed_val.starts_with('"') && trimmed_val.ends_with('"')
-            {
-                let inner_start = val_abs_start + 1;
-                let inner_end = val_abs_start + trimmed_val.len() - 1;
-                let v = text[inner_start..inner_end].replace("\\\"", "\"");
-                (inner_start..inner_end, true, v)
-            } else {
-                let end = val_abs_start + trimmed_val.len();
-                (val_abs_start..end, false, trimmed_val.to_owned())
-            };
+        let (range, quoted, value) = if let Some(inner_end_rel) = quoted_inner_end(trimmed_val) {
+            let inner_start = val_abs_start + 1;
+            let inner_end = val_abs_start + inner_end_rel;
+            let v = text[inner_start..inner_end].replace("\\\"", "\"");
+            (inner_start..inner_end, true, v)
+        } else if trimmed_val.len() >= 2
+            && trimmed_val.starts_with('"')
+            && trimmed_val.ends_with('"')
+        {
+            let inner_start = val_abs_start + 1;
+            let inner_end = val_abs_start + trimmed_val.len() - 1;
+            let v = text[inner_start..inner_end].replace("\\\"", "\"");
+            (inner_start..inner_end, true, v)
+        } else {
+            let end = val_abs_start + trimmed_val.len();
+            (val_abs_start..end, false, trimmed_val.to_owned())
+        };
 
         if seen.insert(full_key.clone()) {
             value_ranges.insert(full_key.clone(), (range, quoted));
@@ -530,5 +561,48 @@ mod tests {
         let out = write_one("[Items]\nshield=\"Oak Shield\"\n", "Items.shield", " 橡木盾");
         assert!(out.text.contains("shield=\" 橡木盾\""));
         assert_eq!(value_at(&out.text, 0), " 橡木盾");
+    }
+
+    #[test]
+    fn quoted_value_with_trailing_comment() {
+        // 修复前：`"Iron Sword" ; 注释` 整段被当未引号值，译文被污染，
+        // 写回时值区间覆盖整段、行内注释被删掉。
+        for (src, want) in [
+            ("sword=\"Iron Sword\" ; starter\n", "Iron Sword"),
+            ("sword=\"Iron Sword\" # starter\n", "Iron Sword"),
+            ("sword=\"Iron Sword\";starter\n", "Iron Sword"),
+            ("sword=\"Iron Sword\"\t# starter\n", "Iron Sword"),
+            ("sword=\"\" ; empty\n", ""),
+            ("sword=\"a \\\"b\\\" c\" ; note\n", "a \"b\" c"),
+            ("sword=\"a ; b\" ; note\n", "a ; b"),
+            ("sword=\"a # b\" # note\n", "a # b"),
+            ("sword=\" v \" ; note\n", " v "),
+            ("sword=\"Iron Sword\" ; say \"hi\"\n", "Iron Sword"),
+        ] {
+            let p = parse(src).unwrap();
+            assert_eq!(p.entries[0].value, want, "{src:?}");
+        }
+        // 写回只换引号内部，注释原样保留；新值含引号仍转义。
+        let out = write(
+            "[Items]\nsword=\"Iron Sword\" ; starter\n",
+            &[("Items.sword".into(), "铁\"剑".into())],
+        )
+        .unwrap();
+        assert_eq!(out.updated, 1);
+        assert_eq!(out.text, "[Items]\nsword=\"铁\\\"剑\" ; starter\n");
+        assert_eq!(parse(&out.text).unwrap().entries[0].value, "铁\"剑");
+        // 健康形态不变：无注释引号值、未引号值里的 ;/# 是正文、
+        // 闭引号后跟非注释文本与未闭合引号保持旧口径整段作值。
+        for (src, want) in [
+            ("sword=\"Iron Sword\"\n", "Iron Sword"),
+            ("sword=Iron Sword ; starter\n", "Iron Sword ; starter"),
+            ("sword=\"Iron Sword\" junk\n", "\"Iron Sword\" junk"),
+            ("sword=\"Iron Sword\"x ; note\n", "\"Iron Sword\"x ; note"),
+            ("sword=\"Iron Sword ; note\n", "\"Iron Sword ; note"),
+            ("sword=\"a\" \"b\"\n", "a\" \"b"),
+        ] {
+            let p = parse(src).unwrap();
+            assert_eq!(p.entries[0].value, want, "{src:?}");
+        }
     }
 }
