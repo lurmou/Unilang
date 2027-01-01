@@ -306,4 +306,124 @@ mod tests {
         assert_eq!(pack.entries[&h].target, "manual");
         assert_eq!(pack.entries[&h].tier, HubSourceTier::Manual);
     }
+
+    #[test]
+    fn export_hub_pack_populates_rows_with_precedence_and_no_source_strings() {
+        use unilang_core::{Origin, State, Status};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("hub_export.sqlite");
+        let store = Store::open(&db).unwrap();
+        store.upsert_game("demo", "Demo Game").unwrap();
+        let mod_id = store.upsert_mod("demo", "Sample Mod", "sample_root").unwrap();
+        let res_id = store
+            .upsert_resource(mod_id, 0, "xml", "en.xml", "zh.xml", "en", "zh-Hans")
+            .unwrap();
+
+        let status = |state: State| Status {
+            state,
+            locked: false,
+            doubt: false,
+            has_text: true,
+        };
+
+        // Populate duplicate sources across units to verify Manual > Llm > Mt precedence.
+        let u_mt = store
+            .insert_unit(res_id, 0, "k_mt", "Secret door phrase", "h1")
+            .unwrap();
+        let u_llm = store
+            .insert_unit(res_id, 1, "k_llm", "Secret door phrase", "h1")
+            .unwrap();
+        let u_manual = store
+            .insert_unit(res_id, 2, "k_manual", "Secret door phrase", "h1")
+            .unwrap();
+        let u_llm_only = store
+            .insert_unit(res_id, 3, "k_llm_only", "Reactor core warning", "h2")
+            .unwrap();
+        let u_draft = store
+            .insert_unit(res_id, 4, "k_draft", "Draft only source", "h3")
+            .unwrap();
+
+        store
+            .put_translation(
+                u_mt,
+                "zh-Hans",
+                Some("密门机翻"),
+                status(State::Translated),
+                Some(Origin::Mt),
+            )
+            .unwrap();
+        store
+            .put_translation(
+                u_llm,
+                "zh-Hans",
+                Some("密门模型"),
+                status(State::Translated),
+                Some(Origin::Llm),
+            )
+            .unwrap();
+        store
+            .put_translation(
+                u_manual,
+                "zh-Hans",
+                Some("暗门"),
+                status(State::Reviewed),
+                Some(Origin::Human),
+            )
+            .unwrap();
+        store
+            .put_translation(
+                u_llm_only,
+                "zh-Hans",
+                Some("反应堆核心警告"),
+                status(State::Translated),
+                Some(Origin::Llm),
+            )
+            .unwrap();
+        store
+            .put_translation(
+                u_draft,
+                "zh-Hans",
+                Some("不应导出草稿"),
+                status(State::Draft),
+                Some(Origin::Mt),
+            )
+            .unwrap();
+        drop(store);
+
+        let pack = export_hub_pack(&db, "demo", "zh-Hans", "987654", Some("sample_root"))
+            .unwrap();
+        assert_eq!(pack.version, 1);
+        assert_eq!(pack.game_id, "demo");
+        assert_eq!(pack.workshop_id, "987654");
+        assert_eq!(pack.target_lang, "zh-Hans");
+        assert_eq!(pack.entries.len(), 2);
+
+        let h_door = compute_source_hash("Secret door phrase");
+        let h_core = compute_source_hash("Reactor core warning");
+        assert_eq!(pack.entries[&h_door].target, "暗门");
+        assert_eq!(pack.entries[&h_door].tier, HubSourceTier::Manual);
+        assert_eq!(pack.entries[&h_core].target, "反应堆核心警告");
+        assert_eq!(pack.entries[&h_core].tier, HubSourceTier::Llm);
+
+        for k in pack.entries.keys() {
+            assert_eq!(k.len(), 16, "source_hash must be 16 hex chars: {k}");
+            assert!(k.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        }
+
+        let json = serde_json::to_string(&pack).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(val["version"], 1);
+        assert!(val["entries"].is_object());
+        for forbidden_src in [
+            "Secret door phrase",
+            "Reactor core warning",
+            "Draft only source",
+        ] {
+            assert!(
+                !json.contains(forbidden_src),
+                "exported HubPack must not leak source string: {forbidden_src}"
+            );
+        }
+    }
 }

@@ -3703,6 +3703,21 @@ mod tests {
     }
 
     #[test]
+    fn barotrauma_profile_strips_glued_placeholder_suffix_edge_cases() {
+        // Barotrauma/generic profiles share normalize_cjk_post for CJK targets.
+        for (input, lang, expected) in [
+            ("Watch out for /GUARD/s!", "zh-Hans", "Watch out for /GUARD/!"),
+            ("发现/GUARD/s在附近。", "zh-Hans", "发现/GUARD/在附近。"),
+            ("发现/GUARD/秒，快跑。", "zh-Hans", "发现/GUARD/，快跑。"),
+            ("发现/GUARD/秒钟！", "zh-Hans", "发现/GUARD/！"),
+            ("發現/GUARD/秒鐘！", "zh-Hant", "發現/GUARD/！"),
+            ("持续12秒", "zh-Hans", "持续12秒"),
+        ] {
+            assert_eq!(normalize_cjk_post(input, lang), expected, "{input} ({lang})");
+        }
+    }
+
+    #[test]
     fn normalize_cjk_post_strips_leaked_english_article_before_cjk_term() {
         assert_eq!(normalize_cjk_post("The 王国", "zh-Hans"), "王国");
         assert_eq!(
