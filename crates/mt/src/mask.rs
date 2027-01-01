@@ -79,17 +79,26 @@ impl Masker {
 
     /// 找出全部受保护片段（多个正则命中重叠时取先出现、再取更长的）。
     ///
-    /// 本风格记号形态的字面量（如 Brackets 下原文自带的 `⟦0⟧`、XmlTag 下
-    /// 未被占位符规则命中的 `<x id="0"/>`）也须纳入保护：否则它与真记号
-    /// 同形，引擎忠实返回时还原会误判 Duplicate（同号）或 Unknown
-    /// （无对应占位符），整条译文被拒绝。纳入后它拿到自己的记号编号，
-    /// 还原时逐字恢复。另一风格字面量不纳入（还原只认本风格，见
-    /// `token_regex` 说明）。
-    fn protected(&self, text: &str, style: MaskStyle) -> Vec<(usize, usize)> {
+    /// 两种记号形态的字面量（原文自带的 `⟦0⟧`、未被占位符规则命中的
+    /// `<x id="0"/>`）都须纳入保护，与本次遮罩风格无关：
+    /// - 本风格字面量不保护会与真记号同形，引擎忠实返回时还原误判
+    ///   Duplicate（同号）或 Unknown（无对应占位符），整条译文被拒绝；
+    /// - 另一风格字面量不保护则两种风格的 `spans` 编号不一致。机翻候选
+    ///   会经 `to_brackets` 转成 Brackets 记号交给大模型精修，而大模型
+    ///   侧原文按 Brackets 遮罩：XmlTag 候选里的字面 `⟦0⟧` 与转换出的
+    ///   `⟦0⟧` 撞号、或字面 `<x id="0"/>` 转换出的编号在大模型侧无对应
+    ///   片段，忠实沿用候选的精修结果会被还原拒绝。
+    ///
+    /// 两种都纳入后 `spans` 与风格无关、编号逐一对应，字面量拿到自己的
+    /// 编号，还原时逐字恢复。
+    fn protected(&self, text: &str) -> Vec<(usize, usize)> {
         let mut hits: Vec<(usize, usize)> = self
             .patterns
             .iter()
-            .chain(std::iter::once(token_regex(style)))
+            .chain([
+                token_regex(MaskStyle::Brackets),
+                token_regex(MaskStyle::XmlTag),
+            ])
             .flat_map(|re| re.find_iter(text).map(|m| (m.start(), m.end())))
             .filter(|(s, e)| e > s)
             .collect();
@@ -111,7 +120,7 @@ impl Masker {
             MaskStyle::Brackets => s.to_owned(),
             MaskStyle::XmlTag => xml_escape(s),
         };
-        for (s, e) in self.protected(text, style) {
+        for (s, e) in self.protected(text) {
             out.push_str(&plain(&text[last..s]));
             let n = spans.len();
             match style {
@@ -195,11 +204,12 @@ pub fn to_brackets(raw: &str, style: MaskStyle) -> String {
     out
 }
 
-/// 只识别本风格的记号，容忍引擎插入的空格与 `<x id="0"></x>` 写法。
+/// 还原只识别本风格的记号，容忍引擎插入的空格与 `<x id="0"></x>` 写法。
 ///
-/// 另一种风格的记号形态在原文里只是普通文本（如 XmlTag 引擎下原文自带的
-/// `⟦0⟧` 装饰括号、Brackets 引擎下未被遮罩规则命中的 `<x id="0"/>` 字面量），
-/// 不能当成占位符消费：否则忠实返回的译文会被误判 Duplicate/Unknown 整条拒绝。
+/// 原文自带的两种记号形态字面量在遮罩时都已被保护成记号（见
+/// `Masker::protected`），不会以字面形态出现在引擎输出里；译文里若仍
+/// 出现另一风格的字面形态，只能是引擎自行生成，按普通文本保留、不消费，
+/// 否则会被误判 Duplicate/Unknown 整条拒绝。
 fn token_regex(style: MaskStyle) -> &'static Regex {
     use std::sync::OnceLock;
     static BRACKETS: OnceLock<Regex> = OnceLock::new();
@@ -280,22 +290,47 @@ mod tests {
     }
 
     #[test]
-    fn other_style_literal_is_not_a_token() {
-        // XmlTag 风格：原文自带的 ⟦0⟧ 是普通文本，引擎忠实返回时不能误判 Duplicate。
+    fn other_style_literal_is_protected_and_spans_align_across_styles() {
+        // 另一风格字面量同样纳入保护：两种风格的 spans 逐一对应，
+        // XmlTag 候选经 to_brackets 转换后与大模型侧 Brackets 遮罩同号。
         let m = masker().mask("字面 ⟦0⟧ 与 [name]", MaskStyle::XmlTag);
-        assert_eq!(m.text, "字面 ⟦0⟧ 与 <x id=\"0\"/>");
+        assert_eq!(m.text, "字面 <x id=\"0\"/> 与 <x id=\"1\"/>");
+        assert_eq!(m.spans, vec!["⟦0⟧", "[name]"]);
         assert_eq!(
             Masker::unmask(&m.text, &m, MaskStyle::XmlTag).unwrap(),
             "字面 ⟦0⟧ 与 [name]"
         );
-        // Brackets 风格：未被遮罩规则命中的 <x id="0"/> 字面量同理。
         let m = masker().mask("字面 <x id=\"0\"/> 与 [name]", MaskStyle::Brackets);
-        assert_eq!(m.text, "字面 <x id=\"0\"/> 与 ⟦0⟧");
+        assert_eq!(m.text, "字面 ⟦0⟧ 与 ⟦1⟧");
+        assert_eq!(m.spans, vec!["<x id=\"0\"/>", "[name]"]);
         assert_eq!(
             Masker::unmask(&m.text, &m, MaskStyle::Brackets).unwrap(),
             "字面 <x id=\"0\"/> 与 [name]"
         );
-        // 没有占位符时，另一风格的字面量也不能触发 Unknown。
+        // 逐形态：spans 与风格无关，忠实返回的 XmlTag 候选转换后
+        // 恰好是大模型侧的 Brackets 遮罩文本，还原逐字恢复原文。
+        for src in [
+            "字面 ⟦0⟧ 与 [name]",
+            "字面 ⟦5⟧ 与 [name]",
+            "字面 ⟦ 7 ⟧ 与 [name]",
+            "只有 ⟦3⟧",
+            "字面 <x id=\"0\"/> 与 [name]",
+            "只有 <x id=\"2\"/>",
+            "⟦0⟧ 和 ⟦0⟧ 与 [name]",
+            "Give [name] %1$s",
+        ] {
+            let xml = masker().mask(src, MaskStyle::XmlTag);
+            let brackets = masker().mask(src, MaskStyle::Brackets);
+            assert_eq!(xml.spans, brackets.spans, "{src}");
+            let candidate = to_brackets(&xml.text, MaskStyle::XmlTag);
+            assert_eq!(candidate, brackets.text, "{src}");
+            assert_eq!(
+                Masker::unmask(&candidate, &brackets, MaskStyle::Brackets).unwrap(),
+                src
+            );
+        }
+        // 没有占位符时，引擎自行生成的另一风格字面量仍按普通文本保留，
+        // 不能触发 Unknown（遮罩过的原文不会以字面形态回来）。
         let empty = Masked {
             text: String::new(),
             spans: vec![],
@@ -313,8 +348,8 @@ mod tests {
             Masker::unmask("<x id=\"5\"/>", &empty, MaskStyle::XmlTag),
             Err(MaskError::Unknown(5))
         );
-        // to_brackets 同口径：Brackets 输入里的 <x> 字面量不改写成记号，
-        // XmlTag 输入只转换 <x> 记号、字面 ⟦0⟧ 原样保留。
+        // to_brackets 本身只转换记号、不重编号面文本；编号对齐靠遮罩时
+        // 把字面量保护成记号（上），不是靠转换时猜测。
         assert_eq!(
             to_brackets("字面 <x id=\"0\"/> 与 ⟦0⟧", MaskStyle::Brackets),
             "字面 <x id=\"0\"/> 与 ⟦0⟧"
