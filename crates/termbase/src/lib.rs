@@ -473,21 +473,14 @@ fn contains_outside_canonical(hay: &str, needle: &str, canonical: &str) -> bool 
     // Strip occurrences of the canonical target first so a forbidden substring
     // contained inside the canonical translation itself never triggers a false
     // positive (while standalone wrong occurrences elsewhere still do).
-    let scrubbed = if canonical.is_ascii() {
-        let lower_hay = hay.to_ascii_lowercase();
-        let lower_can = canonical.to_ascii_lowercase();
-        let mut out = String::with_capacity(hay.len());
-        let mut i = 0;
-        while let Some(pos) = lower_hay[i..].find(&lower_can) {
-            out.push_str(&hay[i..i + pos]);
-            out.push(' ');
-            i += pos + lower_can.len();
-        }
-        out.push_str(&hay[i..]);
-        out
-    } else {
-        hay.replace(canonical, " ")
-    };
+    // 擦除必须与 contains 同一 fold_case 口径：此前非 ASCII 规定译法
+    // 走精确大小写 replace，译文写异大小写形态（energy核心、
+    // ÉNERGIE CORE）时 contains 判定规定译法在场、擦除却擦不掉，
+    // 禁用词在规定译法内部被误报 Forbidden。折叠后擦除再交给
+    // contains（其内部再折叠为恒等），ASCII/非 ASCII 一条路径。
+    // 擦除不查词边界是既有语义（规定译法作更长词子串时也擦），
+    // 本次不改变。
+    let scrubbed = fold_case(hay).replace(&fold_case(canonical), " ");
     contains(&scrubbed, needle)
 }
 
@@ -1064,5 +1057,32 @@ mod tests {
                 .any(|x| matches!(x, Violation::Forbidden { used, .. } if used == "哔")),
             "{mixed:?}"
         );
+
+        // 非 ASCII 规定译法异大小写形态：contains 按折叠判定在场，
+        // 擦除也须按折叠，否则禁用词在规定译法内部误报 Forbidden。
+        // 健康对照：精确大小写、独立禁用词、混排独立禁用词。
+        for (canonical, forbidden, good, bad) in [
+            ("Energy核心", "Energy", "energy核心", "energy核心 energy"),
+            ("Énergie Core", "énergie", "ÉNERGIE CORE", "ÉNERGIE CORE énergie"),
+            ("ΟΔΟΣ核心", "οδος", "οδος核心", "οδος核心 οδος"),
+        ] {
+            let mut t = Term::new("Src", canonical);
+            t.forbidden = vec![forbidden.into()];
+            let mt = m(vec![t]);
+            assert!(check(&mt, "Src", good).is_empty(), "{canonical} / {good}");
+            assert!(check(&mt, "Src", canonical).is_empty(), "{canonical}");
+            let v = check(&mt, "Src", bad);
+            assert!(
+                v.iter()
+                    .any(|x| matches!(x, Violation::Forbidden { .. })),
+                "{canonical} / {bad}: {v:?}"
+            );
+            let v = check(&mt, "Src", forbidden);
+            assert!(
+                v.iter()
+                    .any(|x| matches!(x, Violation::Forbidden { .. })),
+                "{canonical} / standalone {forbidden}: {v:?}"
+            );
+        }
     }
 }
