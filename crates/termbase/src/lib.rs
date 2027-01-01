@@ -431,36 +431,29 @@ pub enum Violation {
 }
 
 fn contains(hay: &str, needle: &str) -> bool {
-    if !needle.is_ascii() {
-        // 非 ASCII 规定/禁用译法同样大小写不敏感（法语 `Énergie` 在
-        // 译文里写成 `énergie` 是用对了，不是缺失）；子串语义不变，
-        // 汉字译法无大小写、折叠后逐字不变。
-        return fold_case(hay).contains(&fold_case(needle));
-    }
-    // ASCII 术语按整词判定，不能裸子串：规定译法 "Bus" 不能被 "Business"
-    // 冒充，禁用译法 "core" 也不能在 "score" 里误报。相邻的 ASCII 字母数字
-    // 或下划线说明命中只是更长标识符的一部分；相邻汉字仍算边界（中文译文里
-    // "使用Bus终端" 是正常写法）。针首/尾是非词字符（如 "C++"、".NET"）时
-    // 该侧不要求边界，保持原有子串语义。
-    let hay = hay.to_ascii_lowercase();
-    let needle = needle.to_ascii_lowercase();
+    // 译文侧与原文侧 `find` 同一整词口径：大小写折叠后逐处查找，
+    // 两侧边界走 `boundary_ok`（相邻无空格文字或针边缘为无空格
+    // 文字即边界，相邻其他字母数字/下划线拦截）。此前 ASCII 针只
+    // 拦 ASCII 相邻字符、非 ASCII 针纯子串：规定译法 "Bus" 会被
+    // "Busé"/"ΩBus" 冒充，法语 "Énergie" 会被 "Énergies" 冒充，
+    // 禁用译法同理误报。针首/尾是非词字符（如 "C++"、".NET"）时
+    // 该侧不要求边界，保持原有子串语义；汉字针边缘为无空格文字，
+    // 子串语义不变（"核心" 仍命中 "反应堆核心"）。
+    let hay = fold_case(hay);
+    let needle = fold_case(needle);
     if needle.is_empty() {
         return true;
     }
-    let is_ascii_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let first_is_word = needle.chars().next().is_some_and(is_ascii_word);
-    let last_is_word = needle.chars().next_back().is_some_and(is_ascii_word);
+    let first = needle.chars().next();
+    let last = needle.chars().next_back();
     let mut from = 0;
     while let Some(off) = hay[from..].find(&needle) {
         let start = from + off;
         let end = start + needle.len();
-        let before_ok = !first_is_word
-            || hay[..start]
-                .chars()
-                .next_back()
-                .is_none_or(|c| !is_ascii_word(c));
+        let before_ok = !first.is_some_and(is_word)
+            || boundary_ok(hay[..start].chars().next_back(), first);
         let after_ok =
-            !last_is_word || hay[end..].chars().next().is_none_or(|c| !is_ascii_word(c));
+            !last.is_some_and(is_word) || boundary_ok(hay[end..].chars().next(), last);
         if before_ok && after_ok {
             return true;
         }
@@ -630,7 +623,18 @@ mod tests {
         // 规定译法是 ASCII 时，词内子串不算用对：Business 里的 Bus、
         // Bus2 / my_bus 里的 Bus 都不能冒充。
         let mt = m(vec![Term::new("Bus", "Bus")]);
-        for bad in ["Business 终端", "Bus2 型号", "my_bus 标识"] {
+        for bad in [
+            "Business 终端",
+            "Bus2 型号",
+            "my_bus 标识",
+            // 相邻非 ASCII 字母同样是词内子串：原文侧 find 早已
+            // 拦截 Busé，译文侧此前只认 ASCII 相邻字符而放行。
+            "Busé 终端",
+            "éBus 终端",
+            "ΩBus",
+            "BusΩ",
+            "яBus",
+        ] {
             let v = check(&mt, "Bus", bad);
             assert_eq!(v.len(), 1, "{bad}");
             assert!(matches!(v[0], Violation::Missing { .. }), "{bad}");
@@ -992,5 +996,17 @@ mod tests {
         // 健康对照：汉字规定译法子串语义不变。
         let mt = m(vec![Term::new("Core", "核心")]);
         assert!(check(&mt, "Core", "反应堆核心").is_empty());
+        // 非 ASCII 针同样要整词边界：Énergies/xÉnergie 里的
+        // Énergie 只是更长词的一部分，不能冒充规定译法；独立
+        // 出现、汉字相邻、坏形态后另有真命中仍算用对。
+        let mt = m(vec![Term::new("Energy", "Énergie")]);
+        for bad in ["Énergies", "xÉnergie"] {
+            let v = check(&mt, "Energy", bad);
+            assert_eq!(v.len(), 1, "{bad}");
+            assert!(matches!(v[0], Violation::Missing { .. }), "{bad}");
+        }
+        for good in ["Énergie", "使用Énergie终端", "Énergies Énergie"] {
+            assert!(check(&mt, "Energy", good).is_empty(), "{good}");
+        }
     }
 }
