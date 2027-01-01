@@ -9,5 +9,5 @@ license.workspace = true
 rusqlite = { version = "0.44.0", features = ["bundled", "functions"] }
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
-unilang-core = { version = "0.2.3", path = "../core" }
-unilang-termbase = { version = "0.2.3", path = "../termbase" }
+unilang-core = { version = "0.2.4", path = "../core" }
+unilang-termbase = { version = "0.2.4", path = "../termbase" }

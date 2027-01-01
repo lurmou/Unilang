@@ -11,9 +11,9 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
 thiserror = "2.0.21"
-unilang-core = { version = "0.2.3", path = "../core" }
-unilang-formats = { version = "0.2.3", path = "../formats" }
-unilang-sync = { version = "0.2.3", path = "../sync" }
+unilang-core = { version = "0.2.4", path = "../core" }
+unilang-formats = { version = "0.2.4", path = "../formats" }
+unilang-sync = { version = "0.2.4", path = "../sync" }
 
 [dev-dependencies]
 tempfile = "3.27.0"

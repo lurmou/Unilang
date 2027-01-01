@@ -16,15 +16,15 @@ dirs = "7.0.0"
 rpassword = "7.5.5"
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
-unilang-core = { version = "0.2.3", path = "../core" }
-unilang-formats = { version = "0.2.3", path = "../formats" }
-unilang-games = { version = "0.2.3", path = "../games" }
-unilang-mt = { version = "0.2.3", path = "../mt" }
-unilang-ops = { version = "0.2.3", path = "../ops" }
-unilang-profiles = { version = "0.2.3", path = "../profiles" }
-unilang-qa = { version = "0.2.3", path = "../qa" }
-unilang-server = { version = "0.2.3", path = "../server", default-features = false }
-unilang-store = { version = "0.2.3", path = "../store" }
-unilang-sync = { version = "0.2.3", path = "../sync" }
-unilang-termbase = { version = "0.2.3", path = "../termbase" }
-unilang-tm = { version = "0.2.3", path = "../tm" }
+unilang-core = { version = "0.2.4", path = "../core" }
+unilang-formats = { version = "0.2.4", path = "../formats" }
+unilang-games = { version = "0.2.4", path = "../games" }
+unilang-mt = { version = "0.2.4", path = "../mt" }
+unilang-ops = { version = "0.2.4", path = "../ops" }
+unilang-profiles = { version = "0.2.4", path = "../profiles" }
+unilang-qa = { version = "0.2.4", path = "../qa" }
+unilang-server = { version = "0.2.4", path = "../server", default-features = false }
+unilang-store = { version = "0.2.4", path = "../store" }
+unilang-sync = { version = "0.2.4", path = "../sync" }
+unilang-termbase = { version = "0.2.4", path = "../termbase" }
+unilang-tm = { version = "0.2.4", path = "../tm" }
