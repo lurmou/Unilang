@@ -5404,12 +5404,13 @@ checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
 
 [[package]]
 name = "unilang"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "clap",
  "dirs 7.0.0",
  "rpassword",
+ "serde_json",
  "tokio",
  "unilang-core",
  "unilang-formats",
@@ -5427,16 +5428,17 @@ dependencies = [
 
 [[package]]
 name = "unilang-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "blake3",
  "serde",
+ "sha2 0.11.3",
  "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "unilang-desktop"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -5451,7 +5453,7 @@ dependencies = [
 
 [[package]]
 name = "unilang-formats"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "quick-xml 0.43.0",
  "serde_json",
@@ -5460,7 +5462,7 @@ dependencies = [
 
 [[package]]
 name = "unilang-games"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "quick-xml 0.43.0",
  "serde",
@@ -5475,7 +5477,7 @@ dependencies = [
 
 [[package]]
 name = "unilang-mt"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "hex",
@@ -5496,12 +5498,13 @@ dependencies = [
 
 [[package]]
 name = "unilang-ops"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-trait",
  "dirs 7.0.0",
  "regex",
+ "reqwest",
  "serde_json",
  "tempfile",
  "tokio",
@@ -5521,7 +5524,7 @@ dependencies = [
 
 [[package]]
 name = "unilang-profiles"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "globset",
  "regex",
@@ -5534,7 +5537,7 @@ dependencies = [
 
 [[package]]
 name = "unilang-qa"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "regex",
  "unilang-formats",
@@ -5543,7 +5546,7 @@ dependencies = [
 
 [[package]]
 name = "unilang-server"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -5576,7 +5579,7 @@ dependencies = [
 
 [[package]]
 name = "unilang-store"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "rusqlite",
  "serde",
@@ -5587,7 +5590,7 @@ dependencies = [
 
 [[package]]
 name = "unilang-sync"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "blake3",
  "reqwest",
@@ -5602,7 +5605,7 @@ dependencies = [
 
 [[package]]
 name = "unilang-termbase"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aho-corasick",
  "csv",
@@ -5615,7 +5618,7 @@ dependencies = [
 
 [[package]]
 name = "unilang-tm"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "quick-xml 0.43.0",
  "strsim",

@@ -542,11 +542,8 @@ fn run_kenshi_sync_job(
         .ok()
         .flatten()
         .or_else(|| st.reg.get("kenshi").ok().and_then(|p| p.llm_brief.clone()));
-    let matcher = with_kenshi_core_terms(
-        terms::matcher(&store, "kenshi", None, &Langs::new("en", "zh-Hans"))
-            .unwrap_or_else(|_| Arc::new(Matcher::new(Vec::new()))),
-        "zh-Hans",
-    );
+    let matcher = terms::matcher(&store, "kenshi", None, &Langs::new("en", "zh-Hans"))
+        .unwrap_or_else(|_| Arc::new(Matcher::new(Vec::new())));
     type UnitIndex = HashMap<String, (i64, String)>;
     let mut mod_res_cache: HashMap<String, (i64, UnitIndex)> = HashMap::new();
     let mut entry_unit_ids: HashMap<String, i64> = HashMap::new();
@@ -843,11 +840,9 @@ fn run_kenshi_sync_job(
                 let m = masker.mask(&entry.text, MaskStyle::Brackets);
                 let (term_masked, slots) = mask_proper_noun_terms(&m.text, &matcher);
                 let raw = if !slots.is_empty() {
-                    if let Some(res) = rt.block_on(translate_free_with_chunking(
-                        &term_masked,
-                        "en",
-                        "zh-Hans",
-                    )) && let Some(restored) = unmask_proper_noun_terms(&res, &slots)
+                    if let Some(res) =
+                        rt.block_on(translate_free_with_chunking(&term_masked, "en", "zh-Hans"))
+                        && let Some(restored) = unmask_proper_noun_terms(&res, &slots)
                     {
                         Some(restored)
                     } else {
@@ -1003,133 +998,6 @@ pub struct UnitsTranslateReq {
     pub units: Vec<StreamUnitIn>,
     #[serde(default)]
     pub options: UnitsTranslateOptions,
-}
-
-/// Merge core Kenshi terminology and common mistranslation traps for CJK targets
-/// (`zh-Hans`, `zh-Hant`, `ja`, `ko`) into a `Matcher` in memory without mutating
-/// the SQLite termbase or overriding user terms.
-fn with_kenshi_core_terms(base: Arc<Matcher>, target_lang: &str) -> Arc<Matcher> {
-    const ZH_HANS: &[(&str, &str, &[&str])] = &[
-        ("cats", "凯特币", &["猫"]),
-        ("Skeleton", "骨人", &["骷髅"]),
-        ("Beak Thing", "喙嘴兽", &["鸟嘴怪", "长着鸟嘴的家伙"]),
-        ("Shek", "沙克", &["谢克"]),
-        ("Hiver", "蜂巢族", &["蜂巢人"]),
-        ("Mongrel", "蒙格勒", &["杂种镇", "孟格尔"]),
-        ("Meitou", "铭刀", &["梅图"]),
-        ("Holy Nation", "圣国", &["神圣国"]),
-        ("High Paladin", "高阶圣骑士", &["大帕拉丁"]),
-        ("Paladin", "圣骑士", &["帕拉丁"]),
-        ("Tengu's Vault", "天狗的地牢", &["天狗宝库"]),
-        ("Tengu Vault", "天狗的地牢", &["天狗宝库"]),
-        ("Beep", "哔噗", &["哔"]),
-        ("Foodcube", "食物块", &["食物方块"]),
-        ("Okran", "奥克兰", &["奥克朗"]),
-        ("Narko", "纳尔科", &["纳科"]),
-        ("Tech Hunter", "科技猎人", &[]),
-        ("Fog Islands", "雾岛", &[]),
-        ("Black Desert", "黑沙漠", &[]),
-        ("Lord Phoenix", "凤凰领主", &[]),
-        ("Bonedog", "骨犬", &["骨狗"]),
-        ("Crab Raider", "螃蟹掠夺者", &[]),
-        ("Starving Bandit", "饥饿强盗", &[]),
-        ("Dust Bandit", "沙尘强盗", &[]),
-        ("The Hub", "枢纽城", &[]),
-    ];
-    const ZH_HANT: &[(&str, &str, &[&str])] = &[
-        ("cats", "凱特幣", &["貓"]),
-        ("Skeleton", "骨人", &["骷髏"]),
-        ("Beak Thing", "喙嘴獸", &["鳥嘴怪"]),
-        ("Shek", "沙克", &["謝克"]),
-        ("Hiver", "蜂巢族", &["蜂巢人"]),
-        ("Mongrel", "蒙格勒", &["雜種鎮", "孟格爾"]),
-        ("Meitou", "銘刀", &["梅圖"]),
-        ("Holy Nation", "聖國", &["神聖國"]),
-        ("High Paladin", "高階聖騎士", &["大帕拉丁"]),
-        ("Paladin", "聖騎士", &["帕拉丁"]),
-        ("United Cities", "聯合城", &[]),
-        ("Tengu's Vault", "天狗的地牢", &["天狗寶庫"]),
-        ("Tengu Vault", "天狗的地牢", &["天狗寶庫"]),
-        ("Beep", "嗶噗", &["嗶"]),
-        ("Foodcube", "食物塊", &["食物方塊"]),
-        ("Okran", "奧克蘭", &[]),
-        ("The Hub", "樞紐城", &[]),
-        ("Fog Islands", "霧島", &[]),
-        ("Black Desert", "黑沙漠", &[]),
-        ("Dust Bandit", "沙塵強盜", &[]),
-    ];
-    const JA: &[(&str, &str, &[&str])] = &[
-        ("cats", "キャット", &["猫", "ネコ"]),
-        ("Skeleton", "スケルトン", &["骸骨", "ガイコツ"]),
-        ("Beak Thing", "ビークシング", &["くちばし"]),
-        ("Shek", "シェク", &[]),
-        ("Hiver", "ハイブ", &["巣箱"]),
-        ("Mongrel", "モングレル", &["雑種"]),
-        ("Meitou", "メイトウ", &["銘刀"]),
-        ("Holy Nation", "ホーリーネーション", &[]),
-        ("High Paladin", "ハイパラディン", &[]),
-        ("United Cities", "都市連合", &[]),
-        ("Tengu's Vault", "テングの金庫", &[]),
-        ("Beep", "ビープ", &["ビープ音"]),
-        ("The Hub", "ハブ", &[]),
-        ("Fog Islands", "フォグアイランド", &[]),
-        ("Black Desert", "ブラックデザート", &[]),
-        ("Dust Bandit", "ダスト盗賊", &[]),
-    ];
-    const KO: &[(&str, &str, &[&str])] = &[
-        ("cats", "캣", &["고양이"]),
-        ("Skeleton", "스켈레톤", &["해골"]),
-        ("Beak Thing", "비크 씽", &["부리"]),
-        ("Shek", "셰크", &["쉑"]),
-        ("Hiver", "하이브", &["벌집"]),
-        ("Mongrel", "몽그렐", &["잡종"]),
-        ("Meitou", "메이토", &[]),
-        ("Holy Nation", "홀리 네이션", &[]),
-        ("United Cities", "연합 도시", &[]),
-        ("Beep", "비프", &["삐"]),
-        ("The Hub", "허브", &[]),
-        ("Fog Islands", "안개 섬", &[]),
-        ("Black Desert", "검은 사막", &[]),
-    ];
-    let core: &[(&str, &str, &[&str])] = match target_lang {
-        "zh-Hans" => ZH_HANS,
-        "zh-Hant" => ZH_HANT,
-        "ja" => JA,
-        "ko" => KO,
-        _ => return base,
-    };
-    let mut terms = base.terms().to_vec();
-    let mut idx_by_lower: HashMap<String, usize> = terms
-        .iter()
-        .enumerate()
-        .map(|(i, t)| (t.source.trim().to_ascii_lowercase(), i))
-        .collect();
-    for &(src, dst, forbidden) in core {
-        let key = src.to_ascii_lowercase();
-        if let Some(&idx) = idx_by_lower.get(&key) {
-            for &f in forbidden {
-                if !terms[idx].forbidden.iter().any(|x| x == f) {
-                    terms[idx].forbidden.push(f.to_owned());
-                }
-            }
-        } else {
-            let mut term = Term::new(src, dst);
-            term.forbidden = forbidden.iter().map(|s| (*s).to_owned()).collect();
-            idx_by_lower.insert(key, terms.len());
-            terms.push(term);
-        }
-    }
-    if let Some(&cats_idx) = idx_by_lower.get("cats")
-        && !terms
-            .iter()
-            .any(|t| t.source.trim() == "Cat" && t.case_sensitive)
-    {
-        let mut singular_cat = Term::new("Cat", terms[cats_idx].target.clone());
-        singular_cat.forbidden = terms[cats_idx].forbidden.clone();
-        singular_cat.case_sensitive = true;
-        terms.push(singular_cat);
-    }
-    Arc::new(Matcher::new(terms))
 }
 
 fn is_cjk_target_lang(target_lang: &str) -> bool {
@@ -1361,7 +1229,10 @@ fn mask_proper_noun_terms(text: &str, matcher: &Matcher) -> (String, Vec<(String
             .filter(|c| c.is_ascii_alphabetic())
             .all(|c| c.is_ascii_uppercase());
         let matched = &text[h.range.start..h.range.end];
-        let matched_starts_upper = matched.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+        let matched_starts_upper = matched
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase());
         let has_forbidden = !term.forbidden.is_empty() && src_len >= 3;
         let is_single_proper = !is_multi_word
             && starts_upper
@@ -1517,20 +1388,140 @@ fn repair_mt_forbidden_terms(matcher: &Matcher, source: &str, translated: &str) 
     out
 }
 
-/// Normalize stray ASCII spaces and punctuation around CJK characters after MT.
-/// Conservative by design: preserves Korean word spacing, decimals (`1.5`),
-/// ellipses (`...`), filenames (`.mod`), and tag/placeholder tokens.
+/// Strip a glued lowercase English plural suffix `s` (or MT-mistranslated CJK
+/// second unit `秒`/`秒钟`/`秒鐘` caused by reading trailing `s` as seconds)
+/// immediately following a slash-delimited placeholder token
+/// (`/[A-Z0-9_]{2,}/s` -> `/[A-Z0-9_]{2,}/`).
+fn strip_glued_placeholder_plural(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut last = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            let mut j = i + 1;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_uppercase() || bytes[j].is_ascii_digit() || bytes[j] == b'_')
+            {
+                j += 1;
+            }
+            if j >= i + 3 && j < bytes.len() && bytes[j] == b'/' {
+                let after = j + 1;
+                let rest = &text[after..];
+                let strip_len = if let Some(after_s) = rest.strip_prefix('s') {
+                    let after_s_ok = after_s
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+                    if after_s_ok { Some(1) } else { None }
+                } else {
+                    ["秒钟", "秒鐘", "秒"]
+                        .into_iter()
+                        .find(|suf| rest.starts_with(suf))
+                        .map(str::len)
+                };
+                if let Some(len) = strip_len {
+                    out.push_str(&text[last..after]);
+                    last = after + len;
+                    i = after + len;
+                    continue;
+                }
+                i = after;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if last == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// Strip a leaked English article (`The`/`the`/`An`/`an`/`A`/`a`) followed by
+/// whitespace directly before a CJK character (e.g. after unmasking `The XUT0X`
+/// -> `The ...`). Uppercase `A` is stripped only when not preceded by an ASCII
+/// word (so `Option A ...` stays intact).
+fn strip_leaked_article_before_cjk(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut matched_len = 0usize;
+        for art in ["The", "the", "An", "an", "A", "a"] {
+            if !text[i..].starts_with(art) {
+                continue;
+            }
+            let after_art = i + art.len();
+            let prev_char = text[..i].chars().next_back();
+            let prev_is_word = prev_char.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            if prev_is_word {
+                continue;
+            }
+            // For single uppercase 'A', guard against labels like "Option A <CJK>".
+            if art == "A" {
+                let prev_non_space = text[..i].trim_end().chars().next_back();
+                if prev_non_space.is_some_and(|c| c.is_ascii_alphanumeric()) {
+                    continue;
+                }
+            }
+            let ws_len = text[after_art..]
+                .bytes()
+                .take_while(|b| *b == b' ' || *b == b'\t')
+                .count();
+            if ws_len == 0 {
+                continue;
+            }
+            if text[after_art + ws_len..]
+                .chars()
+                .next()
+                .is_some_and(is_zh_ja_char)
+            {
+                matched_len = art.len() + ws_len;
+                break;
+            }
+        }
+        if matched_len > 0 {
+            i += matched_len;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Normalize stray ASCII spaces, leaked English articles before CJK terms,
+/// glued placeholder plural suffixes (`/TOKEN/s`), and punctuation around CJK
+/// characters after MT. Conservative by design: preserves Korean word spacing,
+/// decimals (`1.5`), ellipses (`...`), filenames (`.mod`), and tag/placeholder tokens.
 fn normalize_cjk_post(text: &str, target_lang: &str) -> String {
     let canon = unilang_core::lang::canonical(target_lang);
     if !matches!(canon.as_str(), "zh-Hans" | "zh-Hant" | "ja") {
         return text.to_owned();
     }
+    let text = strip_glued_placeholder_plural(text);
+    let text = strip_leaked_article_before_cjk(&text);
     let chars: Vec<char> = text.chars().collect();
     let is_cjk_open_punct = |c: char| matches!(c, '（' | '【' | '《' | '「' | '『' | '“' | '‘');
     let is_cjk_close_punct = |c: char| {
         matches!(
             c,
-            '，' | '。' | '！' | '？' | '；' | '：' | '、' | '）' | '】' | '》' | '」' | '』' | '”' | '’'
+            '，' | '。'
+                | '！'
+                | '？'
+                | '；'
+                | '：'
+                | '、'
+                | '）'
+                | '】'
+                | '》'
+                | '」'
+                | '』'
+                | '”'
+                | '’'
         )
     };
     let mut out = String::with_capacity(text.len());
@@ -1944,13 +1935,8 @@ pub(crate) async fn v1_units_translate(
                 .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
             let langs = Langs::new(&source_lang, &target_lang);
-            let base_matcher = terms::matcher(&store, &game_id, Some(mod_id), &langs)
+            let matcher = terms::matcher(&store, &game_id, Some(mod_id), &langs)
                 .unwrap_or_else(|_| Arc::new(Matcher::new(Vec::new())));
-            let matcher = if game_id == "kenshi" {
-                with_kenshi_core_terms(base_matcher, &target_lang)
-            } else {
-                base_matcher
-            };
 
             let mut existing_units: HashMap<String, (i64, String, i64)> = store
                 .units(res_id)
@@ -2700,7 +2686,10 @@ fn collect_chunk_examples(
 fn is_skipped_lowercase_homonym(matcher: &Matcher, source: &str, term_source: &str) -> bool {
     let trimmed = term_source.trim();
     if trimmed.contains(' ')
-        || !trimmed.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        || !trimmed
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
     {
         return false;
     }
@@ -2720,7 +2709,11 @@ fn is_skipped_lowercase_homonym(matcher: &Matcher, source: &str, term_source: &s
             }
             saw_hit = true;
             let matched = &source[h.range.start..h.range.end];
-            if matched.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+            if matched
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase())
+            {
                 return false;
             }
         }
@@ -2893,6 +2886,8 @@ pub struct TermsImportItem {
     pub note: Option<String>,
     #[serde(default)]
     pub forbidden: Vec<String>,
+    #[serde(default)]
+    pub case_sensitive: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2937,6 +2932,7 @@ pub(crate) async fn v1_terms_import(State(st): S, Json(req): Json<TermsImportReq
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .collect();
+            term.case_sensitive = item.case_sensitive;
             match store.term_insert_if_absent(&scope, "en", &target_lang, &term) {
                 Ok(true) => inserted += 1,
                 Ok(false) => {
@@ -3326,9 +3322,7 @@ mod tests {
         assert!(unmask_proper_noun_terms("一名 XUT0X 袭击了圣地。", &slots).is_none());
         assert!(unmask_proper_noun_terms("一名 XUT0X 袭击了 XUT1X 和 XUT9X。", &slots).is_none());
         // Duplicated token -> also corruption (doc contract), not two replacements.
-        assert!(
-            unmask_proper_noun_terms("XUT0X 和 XUT0X 袭击了 XUT1X。", &slots).is_none()
-        );
+        assert!(unmask_proper_noun_terms("XUT0X 和 XUT0X 袭击了 XUT1X。", &slots).is_none());
         // Lowercase token from MT still restores exactly once.
         assert_eq!(
             unmask_proper_noun_terms("一名 xut0x 袭击了 XUT1X。", &slots).as_deref(),
@@ -3390,8 +3384,16 @@ mod tests {
             "{:?}",
             masked.spans
         );
-        assert!(masked.spans.contains(&"%s".to_owned()), "{:?}", masked.spans);
-        assert!(masked.spans.contains(&"%d".to_owned()), "{:?}", masked.spans);
+        assert!(
+            masked.spans.contains(&"%s".to_owned()),
+            "{:?}",
+            masked.spans
+        );
+        assert!(
+            masked.spans.contains(&"%d".to_owned()),
+            "{:?}",
+            masked.spans
+        );
         assert!(
             masked.spans.contains(&"<color=#ff0000>".to_owned()),
             "{:?}",
@@ -3440,7 +3442,10 @@ mod tests {
 
     #[test]
     fn sentinels_preserved_detects_swallowed_and_duplicated_tokens() {
-        assert!(sentinels_preserved("你好 ⟦0⟧ 和 XUT1X", "Hello ⟦0⟧ and XUT1X"));
+        assert!(sentinels_preserved(
+            "你好 ⟦0⟧ 和 XUT1X",
+            "Hello ⟦0⟧ and XUT1X"
+        ));
         assert!(sentinels_preserved("A ⟦0⟧ XUT0X", "甲 ⟦0⟧ xut0x"));
         assert!(!sentinels_preserved("A ⟦0⟧ XUT0X", "甲 XUT0X"));
         assert!(!sentinels_preserved("A ⟦0⟧ XUT0X", "甲 ⟦0⟧"));
@@ -3523,7 +3528,10 @@ mod tests {
         assert!(masked.contains("Squin"));
         assert_eq!(
             unmask_proper_noun_terms(
-                &masked.replace("A katana forged by", "一把由").replace(" in ", "在").replace(" under ", "于"),
+                &masked
+                    .replace("A katana forged by", "一把由")
+                    .replace(" in ", "在")
+                    .replace(" under ", "于"),
                 &slots
             ),
             Some("一把由克洛斯在蒙格勒于Light在Squin.".to_owned())
@@ -3537,8 +3545,14 @@ mod tests {
             "沙克战士，你好！等一下。"
         );
         // Preserves ellipsis, decimals, filenames, and Korean word spacing.
-        assert_eq!(normalize_cjk_post("等等... 版本1.5 foo.mod", "zh-Hans"), "等等... 版本1.5 foo.mod");
-        assert_eq!(normalize_cjk_post("안녕하세요 세계", "ko"), "안녕하세요 세계");
+        assert_eq!(
+            normalize_cjk_post("等等... 版本1.5 foo.mod", "zh-Hans"),
+            "等等... 版本1.5 foo.mod"
+        );
+        assert_eq!(
+            normalize_cjk_post("안녕하세요 세계", "ko"),
+            "안녕하세요 세계"
+        );
     }
 
     #[test]
@@ -3655,23 +3669,73 @@ mod tests {
     }
 
     #[test]
-    fn kenshi_core_terms_handle_capitalized_singular_cat_without_matching_animal_or_catun() {
-        let mut user_cats = Term::new("Cats", "开特币");
-        user_cats.forbidden = vec!["猫".into(), "猫咪".into()];
-        let base = Arc::new(Matcher::new(vec![user_cats]));
-        let matcher = with_kenshi_core_terms(base, "zh-Hans");
+    fn normalize_cjk_post_strips_glued_placeholder_plural_suffix() {
+        assert_eq!(
+            normalize_cjk_post("一群/GUARD/s正在巡逻。", "zh-Hans"),
+            "一群/GUARD/正在巡逻。"
+        );
+        assert_eq!(
+            normalize_cjk_post("通知 /ALLY_1/s 和 /FOE/s!", "zh-Hans"),
+            "通知 /ALLY_1/ 和 /FOE/!"
+        );
+        // Must not alter words starting with s after a token or short slash-delimited options.
+        assert_eq!(
+            normalize_cjk_post("路径 /DIR/sub 与 A/B/C", "zh-Hans"),
+            "路径 /DIR/sub 与 A/B/C"
+        );
+        // Strip MT-mistranslated CJK "秒"/"秒钟"/"秒鐘" glued after placeholder tokens.
+        assert_eq!(normalize_cjk_post("/GUARD/秒", "zh-Hans"), "/GUARD/");
+        assert_eq!(
+            normalize_cjk_post("一群/GUARD/秒正在巡逻。", "zh-Hans"),
+            "一群/GUARD/正在巡逻。"
+        );
+        assert_eq!(normalize_cjk_post("/GUARD/秒钟", "zh-Hans"), "/GUARD/");
+        assert_eq!(normalize_cjk_post("/GUARD/秒鐘", "zh-Hant"), "/GUARD/");
+        // Must not harm genuine duration strings or unrelated placeholders.
+        assert_eq!(
+            normalize_cjk_post("持续5秒，冷却10秒钟", "zh-Hans"),
+            "持续5秒，冷却10秒钟"
+        );
+        assert_eq!(
+            normalize_cjk_post("/GREASY/ thieves", "zh-Hans"),
+            "/GREASY/ thieves"
+        );
+    }
 
-        // Capitalized singular "Cat" inherits user's "Cats" target and gets masked.
-        let (masked, slots) =
-            mask_proper_noun_terms("Traders count every single Cat before leaving.", &matcher);
-        assert_eq!(slots.len(), 1, "{slots:?}");
-        assert_eq!(slots[0].1, "开特币");
-        assert!(masked.contains("XUT0X"));
+    #[test]
+    fn barotrauma_profile_strips_glued_placeholder_suffix_edge_cases() {
+        // Barotrauma/generic profiles share normalize_cjk_post for CJK targets.
+        for (input, lang, expected) in [
+            ("Watch out for /GUARD/s!", "zh-Hans", "Watch out for /GUARD/!"),
+            ("发现/GUARD/s在附近。", "zh-Hans", "发现/GUARD/在附近。"),
+            ("发现/GUARD/秒，快跑。", "zh-Hans", "发现/GUARD/，快跑。"),
+            ("发现/GUARD/秒钟！", "zh-Hans", "发现/GUARD/！"),
+            ("發現/GUARD/秒鐘！", "zh-Hant", "發現/GUARD/！"),
+            ("持续12秒", "zh-Hans", "持续12秒"),
+        ] {
+            assert_eq!(normalize_cjk_post(input, lang), expected, "{input} ({lang})");
+        }
+    }
 
-        // Lowercase animal "cat" and place name "Catun" do NOT falsely match singular "Cat".
-        let (animal, animal_slots) =
-            mask_proper_noun_terms("A small cat slept near Catun.", &matcher);
-        assert!(animal_slots.is_empty(), "{animal_slots:?}");
-        assert_eq!(animal, "A small cat slept near Catun.");
+    #[test]
+    fn normalize_cjk_post_strips_leaked_english_article_before_cjk_term() {
+        assert_eq!(normalize_cjk_post("The 王国", "zh-Hans"), "王国");
+        assert_eq!(
+            normalize_cjk_post("在 the 王国 巡逻", "zh-Hans"),
+            "在王国巡逻"
+        );
+        assert_eq!(
+            normalize_cjk_post("他遇到了一名 a 守卫。", "zh-Hans"),
+            "他遇到了一名守卫。"
+        );
+        // Preserves English phrases and label letters like "Option A".
+        assert_eq!(
+            normalize_cjk_post("The Great Hall", "zh-Hans"),
+            "The Great Hall"
+        );
+        assert_eq!(
+            normalize_cjk_post("Option A 选项", "zh-Hans"),
+            "Option A 选项"
+        );
     }
 }

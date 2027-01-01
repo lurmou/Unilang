@@ -37,6 +37,7 @@ async fn start() -> T {
         scheduler: false,
         password: None,
         idle_exit_min: None,
+        register_ecosystem: false,
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move { serve(cfg, Some(tx)).await.unwrap() });
@@ -815,6 +816,7 @@ async fn auth_per_ip_ratelimit_and_per_device_sessions() {
         scheduler: false,
         password: Some(hash),
         idle_exit_min: None,
+        register_ecosystem: false,
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move { serve(cfg, Some(tx)).await.unwrap() });
@@ -963,6 +965,7 @@ async fn local_client_bidirectional_cloud_sync() {
         scheduler: false,
         password: Some("sync-secret".into()),
         idle_exit_min: None,
+        register_ecosystem: false,
     };
     let (rtx, rrx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move { serve(rcfg, Some(rtx)).await.unwrap() });

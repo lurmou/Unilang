@@ -13,7 +13,10 @@ use unilang_store::Store;
 #[derive(Parser)]
 #[command(name = "unilang", version, about = "Unilang：多游戏 mod 汉化工具")]
 struct Cli {
-    /// 数据库路径（默认：系统数据目录/Unilang/unilang.db，可用 UNILANG_DB 覆盖）
+    /// 数据目录（存放 server.json / 默认 unilang.db / engines.toml，可用 UNILANG_DATA_DIR 覆盖）
+    #[arg(long, global = true, env = "UNILANG_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    /// 数据库路径（默认：数据目录/unilang.db，可用 UNILANG_DB 覆盖）
     #[arg(long, global = true, env = "UNILANG_DB")]
     db: Option<PathBuf>,
     /// 额外的游戏配置目录（同 id 覆盖内置配置）
@@ -128,6 +131,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: TmCmd,
     },
+    /// Translation Hub：只读导出静态包
+    Hub {
+        #[command(subcommand)]
+        cmd: HubCmd,
+    },
     /// 用 TM 精确匹配填充未翻译 / 需复核的条目（结果为草稿）
     Pretranslate { mod_id: i64 },
     /// 用机翻引擎 + 大模型批量翻译未翻译 / 需复核的条目（结果为草稿）
@@ -221,6 +229,28 @@ enum Cmd {
         /// 启动后用浏览器打开界面
         #[arg(long)]
         open: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum HubCmd {
+    /// 从本地数据库只读导出 Hub 静态 JSON 包（不包含原文）
+    Export {
+        /// 游戏 ID
+        #[arg(long, short)]
+        game: String,
+        /// 目标语言（如 zh-Hans）
+        #[arg(long, default_value = "zh-Hans")]
+        lang: String,
+        /// 创意工坊 ID（写入包元数据；未传 --mod-ref 时同时作为过滤条件）
+        #[arg(long)]
+        workshop_id: String,
+        /// 可选：按 mod root URI 或名称过滤（用于未记录 workshop_id 的外部导入 mod）
+        #[arg(long)]
+        mod_ref: Option<String>,
+        /// 输出 JSON 文件路径
+        #[arg(long, short)]
+        out: PathBuf,
     },
 }
 
@@ -393,7 +423,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             .ok()
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(unilang_server::DEFAULT_PORT),
-        password: std::env::var("UNILANG_PASSWORD").ok().filter(|s| !s.is_empty()),
+        password: std::env::var("UNILANG_PASSWORD")
+            .ok()
+            .filter(|s| !s.is_empty()),
         idle_exit_min: std::env::var("UNILANG_IDLE_EXIT_MIN")
             .ok()
             .and_then(|v| v.parse::<u64>().ok()),
@@ -750,6 +782,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             idle_exit_min,
             open,
         } => run_serve(
+            cli.data_dir,
             cli.db,
             cli.engines,
             cli.profiles,
@@ -787,6 +820,39 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 return Ok(ExitCode::from(1));
             }
         }
+        Cmd::Hub { cmd } => match cmd {
+            HubCmd::Export {
+                game,
+                lang,
+                workshop_id,
+                mod_ref,
+                out,
+            } => {
+                let path = db_path(cli.db)?;
+                let pack = ops::hub_client::export_hub_pack(
+                    &path,
+                    &game,
+                    &lang,
+                    &workshop_id,
+                    mod_ref.as_deref(),
+                )?;
+                let json = serde_json::to_string_pretty(&pack).context("序列化 HubPack 失败")?;
+                if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("创建输出目录 {}", parent.display()))?;
+                }
+                std::fs::write(&out, json.as_bytes())
+                    .with_context(|| format!("写入 {}", out.display()))?;
+                println!(
+                    "已导出 {} 条（{}/{}/{}）到 {}",
+                    pack.entries.len(),
+                    pack.game_id,
+                    pack.workshop_id,
+                    pack.target_lang,
+                    out.display()
+                );
+            }
+        },
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1062,6 +1128,7 @@ fn backup_dir() -> Result<PathBuf> {
 
 #[allow(clippy::too_many_arguments)]
 fn run_serve(
+    explicit_data_dir: Option<PathBuf>,
     db: Option<PathBuf>,
     engines: Option<PathBuf>,
     profiles: Option<PathBuf>,
@@ -1071,19 +1138,31 @@ fn run_serve(
     idle_exit_min: Option<u64>,
     open: bool,
 ) -> Result<()> {
-    let data_dir = ops::env::data_dir()?;
+    let isolated = explicit_data_dir.is_some();
+    let data_dir = ops::env::resolve_data_dir(explicit_data_dir)?;
     let has_pwd = password.as_deref().is_some_and(|s| !s.trim().is_empty());
     let is_remote = host != "127.0.0.1" && host != "localhost" && host != "::1";
+    let resolved_db = match db {
+        Some(p) => p,
+        None if isolated => data_dir.join("unilang.db"),
+        None => default_db()?,
+    };
+    let resolved_engines = match engines {
+        Some(p) => p,
+        None if isolated => data_dir.join("engines.toml"),
+        None => engines_path(None)?,
+    };
     let cfg = unilang_server::ServeConfig {
         host: host.clone(),
         port,
-        db: db_path(db)?,
-        engines: engines_path(engines)?,
+        db: resolved_db,
+        engines: resolved_engines,
         data_dir,
         profiles,
         scheduler: true,
         password,
         idle_exit_min,
+        register_ecosystem: !isolated,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
