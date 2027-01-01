@@ -102,13 +102,18 @@ impl HttpHub {
             Err(_) => return read_cached_pack(&cache_path),
         };
 
-        if let Some(parent) = cache_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&cache_path, &body);
-        if let Some(etag) = new_etag {
-            let _ = std::fs::write(&etag_path, etag);
-        }
+        let cache_path_w = cache_path.clone();
+        let etag_path_w = etag_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(parent) = cache_path_w.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&cache_path_w, &body);
+            if let Some(etag) = new_etag {
+                let _ = std::fs::write(&etag_path_w, etag);
+            }
+        })
+        .await;
 
         Some(pack)
     }
