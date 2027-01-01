@@ -209,13 +209,16 @@ pub fn check(
                 let fp = fingerprint(&root, &rels)
                     .with_context(|| format!("读取 {}", root.display()))?;
                 if src.fingerprint.as_deref() != Some(fp.as_str()) {
-                    if src.fingerprint.is_some() || first {
-                        let r = import_found(store, profile, &root, Some(&m.name), &found)?;
-                        let counts = (r.added, r.changed, r.removed);
-                        store.add_mod_version(m.id, &fp, src.local_time_updated, counts)?;
-                        if src.fingerprint.is_some() {
-                            changes.push(Change::Reimported(Box::new(r)));
-                        }
+                    // 指纹为空不等于已同步：首次检查时目录缺失会登记一行空指纹，
+                    // 目录恢复后若只推进指纹不导入，缺失期间的原文变化会被静默
+                    // 吞掉、译文与原文从此对不上。故空指纹一律先增量导入再推进；
+                    // 只有首次登记的基线导入不报 Reimported（已有 Tracked）。
+                    let had_fingerprint = src.fingerprint.is_some();
+                    let r = import_found(store, profile, &root, Some(&m.name), &found)?;
+                    let counts = (r.added, r.changed, r.removed);
+                    store.add_mod_version(m.id, &fp, src.local_time_updated, counts)?;
+                    if had_fingerprint || !first {
+                        changes.push(Change::Reimported(Box::new(r)));
                     }
                     src.fingerprint = Some(fp);
                     if opts.pretranslate {
@@ -454,6 +457,68 @@ mod tests {
             matches!(&find(&r, broken)[..], [Change::Failed(_)]),
             "坏 mod 每轮如实报，不挡别人"
         );
+    }
+
+    #[test]
+    fn missing_first_check_then_return_reimports() {
+        // 修复前：首次检查时目录缺失登记空指纹行，目录带着新版原文恢复后
+        // 只推进指纹不导入，缺失期间的变化被静默吞掉。
+        let d = tempfile::tempdir().unwrap();
+        let (mut s, reg, m, id) = setup(d.path());
+        let opts = Options {
+            steam_root: Some(d.path().join("nosteam")),
+            ..Default::default()
+        };
+        std::fs::remove_dir_all(&m).unwrap();
+        let r = check(&mut s, &reg, None, &opts).unwrap();
+        assert!(matches!(
+            r.mods[0].changes[..],
+            [Change::Tracked, Change::LocalMissing]
+        ));
+        assert!(s.mod_source(id).unwrap().unwrap().fingerprint.is_none());
+        assert_eq!(s.mod_versions(id).unwrap().len(), 0);
+
+        // 目录带着新版原文恢复：必须增量导入并报告，而不是当基线吞掉。
+        std::fs::create_dir_all(m.join("Texts")).unwrap();
+        std::fs::write(m.join("Texts/English.xml"), EN2).unwrap();
+        let r = check(&mut s, &reg, None, &opts).unwrap();
+        let Change::Reimported(imp) = &r.mods[0].changes[0] else {
+            panic!("{:?}", r.mods[0].changes)
+        };
+        assert_eq!((imp.added, imp.changed, imp.removed), (1, 1, 1));
+        assert_eq!(s.mod_versions(id).unwrap().len(), 1);
+        assert_eq!(crate::status(&s).unwrap()[0].counts.obsolete, 1);
+
+        // 健康对照：同步后再查无变化、无报告。
+        let r = check(&mut s, &reg, None, &opts).unwrap();
+        assert!(r.mods.is_empty(), "没有变化就没有报告");
+    }
+
+    #[test]
+    fn missing_first_check_then_return_unchanged_syncs_baseline() {
+        // 目录缺失期间原文没变：恢复后仍要把基线指纹与版本登记上，
+        // 导入计数为零，之后不再重复报告。
+        let d = tempfile::tempdir().unwrap();
+        let (mut s, reg, m, id) = setup(d.path());
+        let opts = Options {
+            steam_root: Some(d.path().join("nosteam")),
+            ..Default::default()
+        };
+        std::fs::remove_dir_all(&m).unwrap();
+        check(&mut s, &reg, None, &opts).unwrap();
+
+        std::fs::create_dir_all(m.join("Texts")).unwrap();
+        std::fs::write(m.join("Texts/English.xml"), EN1).unwrap();
+        let r = check(&mut s, &reg, None, &opts).unwrap();
+        let Change::Reimported(imp) = &r.mods[0].changes[0] else {
+            panic!("{:?}", r.mods[0].changes)
+        };
+        assert_eq!((imp.added, imp.changed, imp.removed), (0, 0, 0));
+        assert!(s.mod_source(id).unwrap().unwrap().fingerprint.is_some());
+        assert_eq!(s.mod_versions(id).unwrap().len(), 1);
+
+        let r = check(&mut s, &reg, None, &opts).unwrap();
+        assert!(r.mods.is_empty(), "没有变化就没有报告");
     }
 
     #[test]
