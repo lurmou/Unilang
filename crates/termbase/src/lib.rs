@@ -457,7 +457,8 @@ fn contains(hay: &str, needle: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        from = start + 1;
+        // 按首字符字节长推进：+1 会落在多字节字符内部，下轮切片 panic。
+        from = start + hay[start..].chars().next().map_or(1, |c| c.len_utf8());
     }
     false
 }
