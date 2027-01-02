@@ -1376,12 +1376,55 @@ fn repair_mt_forbidden_terms(matcher: &Matcher, source: &str, translated: &str) 
     }
     let mut out = translated.to_owned();
     for term in matcher.relevant(source) {
-        if term.forbidden.is_empty() || out.contains(&term.target) {
+        if term.forbidden.is_empty() || term.target.is_empty() {
             continue;
         }
-        for bad in &term.forbidden {
-            if !bad.is_empty() && out.contains(bad.as_str()) {
-                out = out.replace(bad.as_str(), &term.target);
+        out = replace_forbidden_outside_target(&out, &term.target, &term.forbidden);
+    }
+    out
+}
+
+/// Replace forbidden phrases with `target`, occurrence by occurrence.
+///
+/// A single left-to-right scan decides each position by the longest match
+/// starting there: a canonical `target` occurrence is copied verbatim (so a
+/// forbidden substring contained inside the canonical translation is never
+/// corrupted), a forbidden occurrence is replaced, and inserted text is
+/// never rescanned. The previous whole-string guard skipped the term
+/// entirely whenever `target` appeared anywhere, so a translation with one
+/// correct occurrence and one forbidden occurrence kept the forbidden one;
+/// sequential `str::replace` per forbidden phrase also depended on list
+/// order (a shorter phrase listed first consumed the head of a longer one).
+fn replace_forbidden_outside_target(text: &str, target: &str, forbidden: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let target_len = rest.starts_with(target).then_some(target.len());
+        let bad_len = forbidden
+            .iter()
+            .filter(|bad| !bad.is_empty() && rest.starts_with(bad.as_str()))
+            .map(|bad| bad.len())
+            .max();
+        match (target_len, bad_len) {
+            // A forbidden phrase strictly longer than the target at the
+            // same start is the exact mistranslation present in the text;
+            // an equal-length match is the target itself.
+            (Some(t), Some(b)) if b > t => {
+                out.push_str(target);
+                rest = &rest[b..];
+            }
+            (Some(t), _) => {
+                out.push_str(&rest[..t]);
+                rest = &rest[t..];
+            }
+            (None, Some(b)) => {
+                out.push_str(target);
+                rest = &rest[b..];
+            }
+            (None, None) => {
+                let c = rest.chars().next().expect("rest is non-empty");
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
             }
         }
     }
@@ -3618,6 +3661,64 @@ mod tests {
         assert!(
             echo_warnings.iter().any(|w| w.starts_with("SanityCheck:")),
             "{echo_warnings:?}"
+        );
+    }
+
+    #[test]
+    fn repair_forbidden_terms_is_occurrence_wise_not_whole_string() {
+        let mut cats = Term::new("cats", "凯特币");
+        cats.forbidden = vec!["猫咪".into(), "猫".into()];
+        let matcher = Matcher::new(vec![cats]);
+        let repair = |translated: &str| {
+            repair_mt_forbidden_terms(&matcher, "Pay cats now.", translated)
+        };
+        // Healthy forms unchanged: forbidden only, target only, neither.
+        assert_eq!(repair("现在支付 200 猫咪。"), "现在支付 200 凯特币。");
+        assert_eq!(repair("现在支付 200 凯特币。"), "现在支付 200 凯特币。");
+        assert_eq!(repair("现在支付 200 金币。"), "现在支付 200 金币。");
+        // One correct occurrence must not shield a forbidden one elsewhere
+        // (either order, and repeated forbidden occurrences).
+        assert_eq!(repair("凯特币和猫咪"), "凯特币和凯特币");
+        assert_eq!(repair("猫咪和凯特币"), "凯特币和凯特币");
+        assert_eq!(repair("猫咪、猫、凯特币"), "凯特币、凯特币、凯特币");
+
+        // Forbidden substring inside the canonical target: the canonical
+        // occurrence stays intact, a standalone forbidden one is repaired,
+        // and inserted target text is not rescanned.
+        let mut coin = Term::new("coin", "猫咪币");
+        coin.forbidden = vec!["猫咪".into()];
+        let matcher = Matcher::new(vec![coin]);
+        assert_eq!(
+            repair_mt_forbidden_terms(&matcher, "coin", "猫咪币"),
+            "猫咪币"
+        );
+        assert_eq!(
+            repair_mt_forbidden_terms(&matcher, "coin", "猫咪币与猫咪"),
+            "猫咪币与猫咪币"
+        );
+
+        // List order must not matter: the longest forbidden phrase at a
+        // position wins even when a shorter prefix is listed first.
+        let mut cats = Term::new("cats", "凯特币");
+        cats.forbidden = vec!["猫".into(), "猫咪".into()];
+        let matcher = Matcher::new(vec![cats]);
+        assert_eq!(
+            repair_mt_forbidden_terms(&matcher, "cats", "猫咪"),
+            "凯特币"
+        );
+
+        // A forbidden phrase longer than the target at the same start is
+        // still the exact mistranslation and gets replaced whole.
+        let mut coin = Term::new("coin", "金币");
+        coin.forbidden = vec!["金币派".into()];
+        let matcher = Matcher::new(vec![coin]);
+        assert_eq!(
+            repair_mt_forbidden_terms(&matcher, "coin", "金币派"),
+            "金币"
+        );
+        assert_eq!(
+            repair_mt_forbidden_terms(&matcher, "coin", "金币"),
+            "金币"
         );
     }
 
