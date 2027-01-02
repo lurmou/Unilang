@@ -33,25 +33,43 @@ pub(crate) type S = State<Arc<AppState>>;
 
 pub(crate) struct ApiError(pub(crate) StatusCode, pub(crate) String);
 
+/// 消息里是否独立出现某个状态码数字（前后都不是数字）。
+/// 裸子串会把任务 id `eco-1429`、版本号 `1429` 里的 `429` 误认成限流。
+fn contains_status_code(lower: &str, code: &str) -> bool {
+    let bytes = lower.as_bytes();
+    lower.match_indices(code).any(|(i, _)| {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+        let end = i + code.len();
+        let next_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+        prev_ok && next_ok
+    })
+}
+
 fn classify_error(status: StatusCode, msg: &str) -> (&'static str, bool) {
+    // 处理器明确给出的状态优先于消息嗅探：404「没有任务 eco-1429」是确定性的
+    // 不存在，不能被 id 里的数字串改判成可重试的限流。消息嗅探只服务于
+    // anyhow 包装成 400、StoreError 包装成 500 的上游错误。
+    match status {
+        StatusCode::NOT_FOUND => return ("NOT_FOUND", false),
+        StatusCode::UNAUTHORIZED => return ("UNAUTHORIZED", false),
+        StatusCode::TOO_MANY_REQUESTS => return ("RATE_LIMITED", true),
+        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => {
+            return ("TIMEOUT", true);
+        }
+        _ => {}
+    }
     let lower = msg.to_ascii_lowercase();
-    if status == StatusCode::TOO_MANY_REQUESTS
-        || lower.contains("429")
+    if contains_status_code(&lower, "429")
         || lower.contains("rate limit")
         || msg.contains("限流")
         || msg.contains("过于频繁")
     {
         return ("RATE_LIMITED", true);
     }
-    if status == StatusCode::REQUEST_TIMEOUT
-        || status == StatusCode::GATEWAY_TIMEOUT
-        || lower.contains("timed out")
-        || lower.contains("timeout")
-        || msg.contains("超时")
-    {
+    if lower.contains("timed out") || lower.contains("timeout") || msg.contains("超时") {
         return ("TIMEOUT", true);
     }
-    if status == StatusCode::UNAUTHORIZED || lower.contains("401") || msg.contains("令牌") {
+    if contains_status_code(&lower, "401") || msg.contains("令牌") {
         return ("UNAUTHORIZED", false);
     }
     if lower.contains("api key") || lower.contains("invalid_api_key") || msg.contains("密钥") {
@@ -63,9 +81,6 @@ fn classify_error(status: StatusCode, msg: &str) -> (&'static str, bool) {
         || msg.contains("正在运行")
     {
         return ("FILE_LOCKED", true);
-    }
-    if status == StatusCode::NOT_FOUND {
-        return ("NOT_FOUND", false);
     }
     if status.is_server_error() {
         return ("INTERNAL", true);
@@ -3060,5 +3075,84 @@ mod loopback_guard_tests {
             true
         ));
         assert!(origin_ok(&headers(&[]), port, false));
+    }
+}
+
+#[cfg(test)]
+mod classify_error_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_status_wins_over_message_digits() {
+        // 坏形态：任务 id 是自增序号，含 429/401 的 id 必然出现；
+        // 404 不能被改判成可重试的限流或未授权。
+        assert_eq!(
+            classify_error(StatusCode::NOT_FOUND, "没有任务 eco-1429"),
+            ("NOT_FOUND", false)
+        );
+        assert_eq!(
+            classify_error(StatusCode::NOT_FOUND, "没有任务 eco-4012"),
+            ("NOT_FOUND", false)
+        );
+        assert_eq!(
+            classify_error(StatusCode::UNAUTHORIZED, "上游返回 429"),
+            ("UNAUTHORIZED", false)
+        );
+        assert_eq!(
+            classify_error(StatusCode::REQUEST_TIMEOUT, "任务 eco-429 超时"),
+            ("TIMEOUT", true)
+        );
+        // 健康对照：明确状态照常分类。
+        assert_eq!(
+            classify_error(StatusCode::TOO_MANY_REQUESTS, "慢一点"),
+            ("RATE_LIMITED", true)
+        );
+        assert_eq!(
+            classify_error(StatusCode::NOT_FOUND, "没有这个模组"),
+            ("NOT_FOUND", false)
+        );
+    }
+
+    #[test]
+    fn message_status_code_needs_digit_boundaries() {
+        // 坏形态：更长数字串里的 429/401 不是状态码。
+        assert_eq!(
+            classify_error(StatusCode::BAD_REQUEST, "未知版本 1429"),
+            ("VALIDATION", false)
+        );
+        assert_eq!(
+            classify_error(StatusCode::BAD_REQUEST, "条目 42901 不存在"),
+            ("VALIDATION", false)
+        );
+        assert_eq!(
+            classify_error(StatusCode::BAD_REQUEST, "条目 14012 不存在"),
+            ("VALIDATION", false)
+        );
+        // 健康对照：anyhow 包装的上游错误里独立出现的状态码仍被识别。
+        assert_eq!(
+            classify_error(StatusCode::BAD_REQUEST, "上游 HTTP 429 Too Many Requests"),
+            ("RATE_LIMITED", true)
+        );
+        assert_eq!(
+            classify_error(StatusCode::BAD_REQUEST, "上游 (401) Unauthorized"),
+            ("UNAUTHORIZED", false)
+        );
+        assert_eq!(
+            classify_error(StatusCode::INTERNAL_SERVER_ERROR, "上游 status=429"),
+            ("RATE_LIMITED", true)
+        );
+        // 其余消息嗅探与兜底不变。
+        assert_eq!(
+            classify_error(StatusCode::BAD_REQUEST, "rate limit exceeded"),
+            ("RATE_LIMITED", true)
+        );
+        assert_eq!(
+            classify_error(StatusCode::INTERNAL_SERVER_ERROR, "database is locked"),
+            ("FILE_LOCKED", true)
+        );
+        assert_eq!(
+            classify_error(StatusCode::INTERNAL_SERVER_ERROR, "未知错误"),
+            ("INTERNAL", true)
+        );
     }
 }
