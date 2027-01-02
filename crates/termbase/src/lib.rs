@@ -40,7 +40,12 @@ impl Term {
         self.approved && !self.target.trim().is_empty() && !self.source.trim().is_empty()
     }
 
-    fn key(&self) -> (bool, String) {
+    /// Term identity for layering and deduplication: case-sensitive terms
+    /// keep their exact (trimmed) spelling, insensitive terms fold case.
+    /// Every consumer that deduplicates terms must use this key rather
+    /// than folding the source itself, or coexisting sensitive and
+    /// insensitive terms with the same spelling collapse into one.
+    pub fn identity_key(&self) -> (bool, String) {
         // 与 Matcher 的 trim 口径一致：首尾空白不算另一条术语，否则
         // 分层覆盖会因空白形态不同而漏掉。敏感标记必须进键：敏感术语
         // 的拼写恰好等于折叠形态（全小写 `core`）或与宽层不敏感术语
@@ -93,7 +98,7 @@ pub fn resolve(layers: &[Vec<Term>]) -> Vec<Term> {
                 let lower = fold_case(t.source.trim());
                 map.retain(|_, existing| fold_case(existing.source.trim()) != lower);
             }
-            map.insert(t.key(), t.clone());
+            map.insert(t.identity_key(), t.clone());
         }
     }
     map.into_values().collect()

@@ -2679,8 +2679,8 @@ fn collect_batch_terms(matcher: &Matcher, texts: &[&str], max_terms: usize) -> B
     let mut seen = HashSet::new();
     for text in texts {
         for t in matcher.relevant(text) {
-            let key = t.source.to_ascii_lowercase();
-            if key.is_empty() || !seen.insert(key) {
+            let key = t.identity_key();
+            if key.1.is_empty() || !seen.insert(key) {
                 continue;
             }
             terms.push((t.source.clone(), t.target.clone()));
@@ -3334,6 +3334,54 @@ mod tests {
             "{issues:?}"
         );
         assert!(qa_check_termbase(&matcher, "2000 'cats per day.", "每天 2000 开币。").is_empty());
+    }
+
+    #[test]
+    fn collect_batch_terms_keeps_case_distinct_term_identities() {
+        // A case-sensitive term and an insensitive term with the same
+        // spelling coexist by design (see termbase layering): both must be
+        // injected, with their own targets and forbidden lists. Folding the
+        // source for deduplication dropped whichever came second.
+        let mut sensitive = Term::new("Core", "核心-敏感");
+        sensitive.case_sensitive = true;
+        sensitive.forbidden = vec!["芯".into()];
+        let mut insensitive = Term::new("core", "核心-不敏感");
+        insensitive.forbidden = vec!["核".into()];
+        let matcher = Matcher::new(vec![sensitive, insensitive]);
+        let (matched, forbidden) = collect_batch_terms(&matcher, &["Core core"], 24);
+        assert_eq!(
+            matched,
+            vec![
+                ("Core".into(), "核心-敏感".into()),
+                ("core".into(), "核心-不敏感".into()),
+            ]
+        );
+        assert_eq!(
+            forbidden,
+            vec![
+                ("Core".into(), vec!["芯".into()]),
+                ("core".into(), vec!["核".into()]),
+            ]
+        );
+
+        // Two case-sensitive spellings are distinct terms too.
+        let mut upper = Term::new("CORE", "大写");
+        upper.case_sensitive = true;
+        let mut title = Term::new("Core", "首字母大写");
+        title.case_sensitive = true;
+        let matcher = Matcher::new(vec![title, upper]);
+        let (matched, _) = collect_batch_terms(&matcher, &["Core CORE"], 24);
+        assert_eq!(matched.len(), 2, "{matched:?}");
+
+        // Healthy form unchanged: insensitive duplicates differing only in
+        // case still deduplicate to the first entry.
+        let matcher = Matcher::new(vec![
+            Term::new("Holy Nation", "圣国"),
+            Term::new("holy nation", "重复"),
+        ]);
+        let (matched, _) =
+            collect_batch_terms(&matcher, &["Holy Nation holy nation"], 24);
+        assert_eq!(matched, vec![("Holy Nation".into(), "圣国".into())]);
     }
 
     #[test]
