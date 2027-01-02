@@ -79,7 +79,7 @@ fn build_unit_ai_context(
     let mut seen = std::collections::HashSet::new();
     let mut terms = Vec::new();
     for t in matcher.relevant(&view.source) {
-        if terms.len() < max_terms && seen.insert(t.source.to_lowercase()) {
+        if terms.len() < max_terms && seen.insert(t.identity_key()) {
             terms.push((t.source.clone(), t.target.clone()));
         }
     }
